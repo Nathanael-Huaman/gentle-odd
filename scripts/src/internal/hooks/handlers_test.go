@@ -1094,3 +1094,45 @@ func TestPreToolUseRDD4RCorrections_RISK001_002_003_005_REL001(t *testing.T) {
 		}
 	}
 }
+
+func TestPreToolUseEnvSplitStringAndFlags(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initHookRepo(t)
+	t.Setenv(runner.EnvChild, "")
+
+	for _, cmd := range []string{
+		"env -S sh -u -c 'rm -rf /'",
+		"env env -S sh -u -c 'rm -rf /'",
+		"env env -S sh -C -c 'rm -rf /'",
+		"env env -S sh -u -c 'cat .env'",
+		"env {-i,-v} -S sh -u -c 'rm -rf /'",
+		"env - env -S 'rm -rf /'",
+		"env - env -S 'cat .env'",
+		"env -P /usr/bin env -S 'rm -rf /'",
+		"env -P /usr/bin -S 'rm -rf /'",
+		"env -P /usr/bin env -S 'cat .env'",
+		"env -a fake env -S 'rm -rf /'",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "force_ask" {
+			t.Errorf("expected parent force_ask for %q, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"env -S sh -u -c 'echo hello'",
+		"env - env -S 'echo hello'",
+		"env -P /usr/bin env -S 'cat src/main.go'",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected parent allow for %q, got %+v", cmd, out)
+		}
+	}
+}

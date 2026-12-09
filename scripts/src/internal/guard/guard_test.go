@@ -1290,3 +1290,83 @@ func TestASTGuardRDD4RCorrections_RISK001_002_003_005_REL001(t *testing.T) {
 		}
 	}
 }
+
+func TestASTGuardEnvSplitStringAndFlags(t *testing.T) {
+	destructive := []string{
+		"env -S sh -u -c 'rm -rf /'",
+		"env env -S sh -u -c 'rm -rf /'",
+		"env env -S sh -C -c 'rm -rf /'",
+		"env {-i,-v} -S sh -u -c 'rm -rf /'",
+		"env - env -S 'rm -rf /'",
+		"env -P /usr/bin env -S 'rm -rf /'",
+		"env -P /usr/bin -S 'rm -rf /'",
+		"env -a fake env -S 'rm -rf /'",
+		"env -P/usr/bin env -S 'rm -rf /'",
+		"env --argv0=fake env -S 'rm -rf /'",
+		"env --argv0 fake env -S 'rm -rf /'",
+		"env -iS sh -u -c 'rm -rf /'",
+		"env --split-string=sh -u -c 'rm -rf /'",
+		"env --split-string sh -u -c 'rm -rf /'",
+		"env -Ssh -u -c 'rm -rf /'",
+		"env -P /usr/bin rm -rf /",
+		"env - rm -rf /",
+		"env -a fake rm -rf /",
+		"env " + makeLargeBraceList("-i", 70, "-v") + " -S sh -u -c 'rm -rf /'",
+		"env " + makeLargeBraceList("-i", 70, "-v") + " -P /usr/bin env -S 'rm -rf /'",
+		"env " + makeLargeBraceList("-i", 70, "-v") + " - env -S 'rm -rf /'",
+	}
+	for _, cmd := range destructive {
+		matches := RecognizeDestructiveCommands(cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", cmd)
+			continue
+		}
+		if matches[0].Kind != KindFilesystem {
+			t.Errorf("for %q expected kind %q, got %q", cmd, KindFilesystem, matches[0].Kind)
+		}
+	}
+
+	safeDestructive := []string{
+		"env -S sh -u -c 'echo hello'",
+		"env env -S sh -C -c 'echo hello'",
+		"env - env -S 'echo hello'",
+		"env -P /usr/bin env -S 'echo hello'",
+		"env -P /usr/bin -S 'echo hello'",
+		"env -a fake env -S 'echo hello'",
+		"env -S echo env -S 'rm -rf /'",
+	}
+	for _, cmd := range safeDestructive {
+		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
+			t.Errorf("expected NO destructive match for %q, got %+v", cmd, matches)
+		}
+	}
+
+	sensitive := []string{
+		"env env -S sh -u -c 'cat .env'",
+		"env -S sh -u -c 'cat .env'",
+		"env env -S sh -C -c 'cat .env'",
+		"env {-i,-v} -S sh -u -c 'cat .env'",
+		"env - env -S 'cat .env'",
+		"env -P /usr/bin env -S 'cat .env'",
+		"env -P /usr/bin -S 'cat .env'",
+		"env -a fake env -S 'cat .env'",
+		"env --argv0=fake env -S 'cat .env'",
+	}
+	for _, cmd := range sensitive {
+		if _, ok := FindSensitivePathInCommand(cmd); !ok {
+			t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", cmd)
+		}
+	}
+
+	safeSensitive := []string{
+		"env env -S sh -u -c 'cat src/main.go'",
+		"env - env -S 'cat src/main.go'",
+		"env -P /usr/bin env -S 'cat src/main.go'",
+		"env -a fake env -S 'cat src/main.go'",
+	}
+	for _, cmd := range safeSensitive {
+		if got, ok := FindSensitivePathInCommand(cmd); ok {
+			t.Errorf("expected benign env command %q not to trigger sensitive path, got %q", cmd, got)
+		}
+	}
+}
