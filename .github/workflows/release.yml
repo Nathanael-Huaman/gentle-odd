@@ -48,14 +48,16 @@ jobs:
       - name: Resolve release tag
         id: meta
         shell: bash
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
-          if [[ ! "$TAG" =~ ^v ]]; then
-            echo "error: release tag must start with 'v' (got: $TAG)" >&2
+          TAG="$RAW_TAG"
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* || ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "error: release tag must match ^v[0-9A-Za-z._-]+$" >&2
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Cross-compile and package release archives
         shell: bash
