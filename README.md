@@ -2,7 +2,7 @@
 
 ## Overview
 
-Native Antigravity plugin implementing the Organic Driven Development (ODD) engineering methodology ported from [`Gentleman-Programming/gentle-shell`](https://github.com/Gentleman-Programming/gentle-shell) (provider contract `v1.7.0`), backed by a zero-dependency compiled Go binary (`./scripts/gentle-odd`).
+Native Antigravity plugin implementing the Organic Driven Development (ODD) engineering methodology ported from [`Gentleman-Programming/gentle-shell`](https://github.com/Gentleman-Programming/gentle-shell) (provider contract `v1.7.0`), backed by a single compiled Go binary (using `mvdan.cc/sh/v3/syntax` for POSIX/Bash AST security guards) (`./scripts/gentle-odd`).
 
 Gentle ODD brings always-on ODD discipline, synchronous low-latency lifecycle hooks (`~2-5 ms`), proportional routing (`organic` and `full-delegation` modes), per-role model dispatch via `agy -p`, persistent Engram MCP task mirroring, native Receipt-Driven Development (RDD) with 4R lens reviews, Judgment Day blind dual review, and an interactive terminal UI.
 

@@ -1,9 +1,14 @@
 package guard
 
 import (
+	"fmt"
 	"path"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // DestructionKind classifies destructive commands following gentle-shell lib/destructive-command-guard.ts.
@@ -22,38 +27,55 @@ type DestructiveMatch struct {
 	Index  int             `json:"index"`
 }
 
-type token struct {
-	value    string
-	raw      string
-	operator bool
-	index    int
+type parsedWord struct {
+	value          string
+	raw            string
+	hasDynamic     bool
+	hasDollarQuote bool
+	hasGlob        bool
+	hasTilde       bool
+	argIdx         int
+}
+
+var dataCommands = map[string]bool{
+	"grep": true, "egrep": true, "fgrep": true, "rg": true, "ag": true, "ack": true,
+	"echo": true, "printf": true, "cat": true, "head": true, "tail": true, "less": true, "more": true,
+	"wc": true, "sort": true, "uniq": true, "cut": true, "tr": true, "jq": true, "diff": true,
+	"ls": true, "file": true, "stat": true,
 }
 
 var (
-	separators = map[string]bool{
-		";": true, "&&": true, "||": true, "|": true, "&": true, "\n": true, "(": true, ")": true,
-	}
-
-	reservedWords = map[string]bool{
-		"then": true, "else": true, "elif": true, "do": true, "{": true, "!": true, "if": true, "while": true, "until": true,
-	}
-
 	wrappers = map[string]bool{
 		"env": true, "sudo": true, "command": true, "exec": true, "nohup": true, "timeout": true, "xargs": true,
+		"nice": true, "time": true, "stdbuf": true, "unbuffer": true, "builtin": true,
 	}
 
 	wrapperValueOptions = map[string]map[string]bool{
-		"env":     {"-u": true, "--unset": true, "-C": true, "--chdir": true},
+		"env":     {"-u": true, "--unset": true, "-C": true, "--chdir": true, "-S": true, "--split-string": true},
 		"sudo":    {"-u": true, "-g": true, "-h": true, "-p": true, "-C": true, "-D": true, "--user": true, "--group": true, "--host": true, "--prompt": true, "--chdir": true},
 		"timeout": {"-s": true, "--signal": true, "-k": true, "--kill-after": true},
 		"xargs":   {"-n": true, "-I": true, "-P": true, "--max-args": true, "--replace": true, "--max-procs": true},
+		"nice":    {"-n": true, "--adjustment": true},
+		"time":    {"-f": true, "--format": true, "-o": true, "--output": true},
+		"stdbuf":  {"-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true},
+		"exec":    {"-a": true},
 	}
 
-	dataCommands = map[string]bool{
-		"grep": true, "egrep": true, "fgrep": true, "rg": true, "ag": true, "ack": true,
-		"echo": true, "printf": true, "cat": true, "head": true, "tail": true, "less": true, "more": true,
-		"wc": true, "sort": true, "uniq": true, "cut": true, "tr": true, "jq": true, "diff": true,
-		"ls": true, "file": true, "stat": true,
+	pureDataHdocCmds = map[string]bool{
+		"cat": true, "tee": true, "echo": true, "printf": true,
+		"head": true, "tail": true, "wc": true,
+		"grep": true, "egrep": true, "fgrep": true, "rg": true,
+		"sort": true, "cut": true, "tr": true, "diff": true, "cmp": true,
+	}
+
+	pureDataGitSubcommands = map[string]bool{
+		"commit": true, "tag": true, "notes": true,
+	}
+
+	pureDataGHSubcommands = map[string]map[string]bool{
+		"pr":      {"create": true, "edit": true, "comment": true},
+		"issue":   {"create": true, "edit": true, "comment": true},
+		"release": {"create": true, "edit": true, "comment": true},
 	}
 
 	inertCommands = map[string]bool{
@@ -70,146 +92,510 @@ var (
 		"run":   {"view": true, "list": true},
 	}
 
+	executableInterpreters = map[string]bool{
+		"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "fish": true, "ash": true,
+		"csh": true, "tcsh": true, "mksh": true, "env": true, "exec": true, "xargs": true,
+		"psql": true, "mysql": true, "mariadb": true, "sqlite3": true, "sqlcmd": true, "mongosh": true, "redis-cli": true,
+		"python": true, "python2": true, "python3": true, "node": true, "nodejs": true, "deno": true, "bun": true,
+		"ruby": true, "perl": true, "php": true, "osascript": true, "awk": true, "gawk": true, "lua": true,
+		"tclsh": true, "expect": true, "eval": true, "source": true, ".": true,
+	}
+
+	sqlClients = map[string]bool{
+		"psql": true, "mysql": true, "mariadb": true, "sqlite3": true, "sqlcmd": true, "mongosh": true, "redis-cli": true,
+	}
+
+	shellWrappers = map[string]bool{
+		"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "fish": true, "ash": true, "csh": true, "tcsh": true, "mksh": true,
+	}
+
+	pureReadOnlyChildCmds = map[string]bool{
+		"ls": true, "pwd": true, "which": true, "type": true,
+		"wc": true, "head": true, "tail": true, "cat": true, "nl": true,
+		"grep": true, "egrep": true, "fgrep": true,
+		"diff": true, "cmp": true, "comm": true, "cut": true, "tr": true,
+		"basename": true, "dirname": true, "realpath": true, "readlink": true,
+		"echo": true, "true": true, "false": true, "test": true, "[": true,
+		"uname": true, "id": true, "whoami": true, "date": true, "printenv": true,
+		"shasum": true, "sha256sum": true, "md5": true, "md5sum": true, "cksum": true,
+	}
+
+	deniedChildHeads = map[string]bool{
+		"cd": true, "pushd": true, "popd": true, "eval": true, "exec": true, "source": true, ".": true,
+		"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "fish": true, "ash": true,
+		"csh": true, "tcsh": true, "mksh": true,
+		"xargs": true, "env": true, "sudo": true, "gentle-odd": true,
+		"command": true, "nohup": true, "nice": true, "time": true, "timeout": true, "stdbuf": true, "unbuffer": true,
+	}
+
+	gitSafeReadOnlySubcommands = map[string]bool{
+		"status": true, "diff": true, "log": true, "show": true, "rev-parse": true,
+		"ls-files": true, "ls-tree": true, "cat-file": true, "merge-base": true, "describe": true,
+		"rev-list": true, "shortlog": true, "blame": true, "grep": true, "name-rev": true,
+		"for-each-ref": true, "check-ignore": true, "check-attr": true, "version": true, "help": true,
+	}
+
+	allowedChildEnvVars = map[string]bool{
+		"LANG":        true,
+		"LC_ALL":      true,
+		"LC_CTYPE":    true,
+		"LC_COLLATE":  true,
+		"TZ":          true,
+		"NO_COLOR":    true,
+		"FORCE_COLOR": true,
+		"CLICOLOR":    true,
+		"TERM":        true,
+		"CI":          true,
+		"CGO_ENABLED": true,
+		"GOOS":        true,
+		"GOARCH":      true,
+	}
+
 	envAssignRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*=`)
-	heredocRe    = regexp.MustCompile(`<<-?\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)"|([A-Za-z_]\w*))`)
 	dbDropRe     = regexp.MustCompile(`(?i)\b(drop\s+(table|database|schema|index|view)|truncate\s+(table\s+)?\S+)`)
 	dbDeleteNoWh = regexp.MustCompile(`(?i)\bdelete\s+from\s+\S+`)
 	dbWhereRe    = regexp.MustCompile(`(?i)\bwhere\b`)
 )
 
-// blankHeredocs replaces literal heredoc bodies with spaces so prose inside heredocs is never parsed as shell commands.
-func blankHeredocs(command string) string {
-	lines := strings.Split(command, "\n")
-	if len(lines) < 2 {
-		return command
+// parseShellAST parses a shell command using LangBash, falling back to LangPOSIX if needed,
+// and splits any brace expansions inside word literals.
+func parseShellAST(command string) (*syntax.File, error) {
+	pBash := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := pBash.Parse(strings.NewReader(command), "")
+	if err == nil {
+		splitAllBraces(file)
+		return file, nil
 	}
-	out := make([]string, len(lines))
-	copy(out, lines)
-
-	for i := 0; i < len(lines); i++ {
-		m := heredocRe.FindStringSubmatch(lines[i])
-		if m == nil {
-			continue
-		}
-		delim := m[1]
-		if delim == "" {
-			delim = m[2]
-		}
-		if delim == "" {
-			delim = m[3]
-		}
-		for j := i + 1; j < len(lines); j++ {
-			trimmed := strings.TrimLeft(lines[j], "\t")
-			if trimmed == delim {
-				for k := i + 1; k < j; k++ {
-					out[k] = strings.Repeat(" ", len(lines[k]))
-				}
-				i = j
-				break
-			}
-		}
+	pPosix := syntax.NewParser(syntax.Variant(syntax.LangPOSIX))
+	if posixFile, pErr := pPosix.Parse(strings.NewReader(command), ""); pErr == nil {
+		splitAllBraces(posixFile)
+		return posixFile, nil
 	}
-	return strings.Join(out, "\n")
+	return nil, err
 }
 
-// tokenize splits a shell command into tokens while keeping quoted strings intact.
-func tokenize(command string, blank bool) []token {
-	if blank {
-		command = blankHeredocs(command)
+func splitAllBraces(file *syntax.File) {
+	if file == nil {
+		return
 	}
-	var tokens []token
-	n := len(command)
-	i := 0
-	for i < n {
-		c := command[i]
-		if c == ' ' || c == '\t' || c == '\r' {
-			i++
-			continue
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if w, ok := node.(*syntax.Word); ok {
+			syntax.SplitBraces(w)
 		}
-		if c == '\n' {
-			tokens = append(tokens, token{value: "\n", raw: "\n", operator: true, index: i})
-			i++
-			continue
-		}
-		if (c == '&' && i+1 < n && command[i+1] == '&') || (c == '|' && i+1 < n && command[i+1] == '|') {
-			op := command[i : i+2]
-			tokens = append(tokens, token{value: op, raw: op, operator: true, index: i})
-			i += 2
-			continue
-		}
-		if c == ';' || c == '|' || c == '&' || c == '(' || c == ')' {
-			op := command[i : i+1]
-			tokens = append(tokens, token{value: op, raw: op, operator: true, index: i})
-			i++
-			continue
-		}
-
-		start := i
-		var val strings.Builder
-		for i < n {
-			ch := command[i]
-			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' {
-				break
-			}
-			if ch == '\'' {
-				i++
-				for i < n && command[i] != '\'' {
-					val.WriteByte(command[i])
-					i++
-				}
-				if i < n {
-					i++
-				}
-				continue
-			}
-			if ch == '"' {
-				i++
-				for i < n && command[i] != '"' {
-					if command[i] == '\\' && i+1 < n {
-						next := command[i+1]
-						if next == '"' || next == '\\' || next == '$' || next == '`' {
-							val.WriteByte(next)
-							i += 2
-							continue
-						}
-						if next == '\n' {
-							i += 2
-							continue
-						}
-					}
-					val.WriteByte(command[i])
-					i++
-				}
-				if i < n {
-					i++
-				}
-				continue
-			}
-			if ch == '\\' && i+1 < n {
-				val.WriteByte(command[i+1])
-				i += 2
-				continue
-			}
-			val.WriteByte(ch)
-			i++
-		}
-		raw := command[start:i]
-		tokens = append(tokens, token{value: val.String(), raw: raw, operator: false, index: start})
-	}
-	return tokens
+		return true
+	})
 }
 
 func executableName(val string) string {
 	return path.Base(strings.ReplaceAll(val, `\`, "/"))
 }
 
-func headCursor(seg []token) int {
-	cursor := 0
-	for cursor < len(seg) && seg[cursor].raw == seg[cursor].value && reservedWords[seg[cursor].value] {
-		cursor++
+func printNode(n syntax.Node) string {
+	if n == nil {
+		return ""
 	}
-	for cursor < len(seg) {
-		val := seg[cursor].value
+	var buf strings.Builder
+	_ = syntax.NewPrinter().Print(&buf, n)
+	return buf.String()
+}
+
+func isHdocWordQuoted(w *syntax.Word) bool {
+	if w == nil {
+		return false
+	}
+	quoted := false
+	syntax.Walk(w, func(n syntax.Node) bool {
+		if quoted || n == nil {
+			return false
+		}
+		switch p := n.(type) {
+		case *syntax.SglQuoted, *syntax.DblQuoted:
+			quoted = true
+			return false
+		case *syntax.Lit:
+			if strings.ContainsRune(p.Value, '\\') {
+				quoted = true
+				return false
+			}
+		}
+		return true
+	})
+	return quoted
+}
+
+func unescapeUnquotedHdoc(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next == '$' || next == '`' || next == '\\' {
+				b.WriteByte(next)
+				i++
+				continue
+			}
+			if next == '\n' {
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func redirectBodyTexts(r *syntax.Redirect) []string {
+	if r == nil {
+		return nil
+	}
+	if r.Op == syntax.WordHdoc {
+		if r.Word == nil {
+			return nil
+		}
+		expanded := expandWordBraces(r.Word)
+		out := make([]string, 0, len(expanded))
+		for _, pw := range expanded {
+			if pw.value != "" {
+				out = append(out, pw.value)
+			}
+		}
+		return out
+	}
+	if r.Hdoc == nil {
+		return nil
+	}
+	unquoted := (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) && !isHdocWordQuoted(r.Word)
+	if len(r.Hdoc.Parts) == 1 {
+		if lit, ok := r.Hdoc.Parts[0].(*syntax.Lit); ok {
+			val := lit.Value
+			if unquoted {
+				val = unescapeUnquotedHdoc(val)
+			}
+			return []string{val}
+		}
+	}
+	if !unquoted {
+		return []string{printNode(r.Hdoc)}
+	}
+	var b strings.Builder
+	for _, part := range r.Hdoc.Parts {
+		if lit, ok := part.(*syntax.Lit); ok {
+			b.WriteString(unescapeUnquotedHdoc(lit.Value))
+		} else {
+			b.WriteString(printNode(part))
+		}
+	}
+	return []string{b.String()}
+}
+
+func unescapeUnquotedLit(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			if s[i] == '\n' {
+				continue
+			}
+			b.WriteByte(s[i])
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func unescapeDblQuotedLit(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next == '$' || next == '`' || next == '"' || next == '\\' {
+				b.WriteByte(next)
+				i++
+				continue
+			}
+			if next == '\n' {
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hasUnescapedGlob(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '*' || s[i] == '?' || s[i] == '[' {
+			return true
+		}
+	}
+	return false
+}
+
+func unescapeANSIC(s string) string {
+	var b strings.Builder
+	n := len(s)
+	for i := 0; i < n; i++ {
+		if s[i] != '\\' || i+1 >= n {
+			b.WriteByte(s[i])
+			continue
+		}
+		i++
+		switch s[i] {
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'e', 'E':
+			b.WriteByte(0x1b)
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '\\', '\'', '"', '?':
+			b.WriteByte(s[i])
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			j := i + 1
+			for j < n && j < i+3 && isOctalDigit(s[j]) {
+				j++
+			}
+			v, err := strconv.ParseUint(s[i:j], 8, 64)
+			if err == nil {
+				b.WriteByte(byte(v))
+				i = j - 1
+				continue
+			}
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		case 'x':
+			j := i + 1
+			for j < n && j < i+3 && isHexDigit(s[j]) {
+				j++
+			}
+			if j > i+1 {
+				v, err := strconv.ParseUint(s[i+1:j], 16, 8)
+				if err == nil {
+					b.WriteByte(byte(v))
+					i = j - 1
+					continue
+				}
+			}
+			b.WriteString("\\x")
+		case 'u', 'U':
+			maxDigits := 4
+			if s[i] == 'U' {
+				maxDigits = 8
+			}
+			j := i + 1
+			for j < n && j < i+1+maxDigits && isHexDigit(s[j]) {
+				j++
+			}
+			if j > i+1 {
+				v, err := strconv.ParseUint(s[i+1:j], 16, 32)
+				if err == nil && v <= 0x10FFFF {
+					b.WriteRune(rune(v))
+					i = j - 1
+					continue
+				}
+			}
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func isOctalDigit(c byte) bool {
+	return c >= '0' && c <= '7'
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+const maxBraceCartesian = 4096
+
+func expandWordBraces(w *syntax.Word) []parsedWord {
+	if w == nil {
+		return nil
+	}
+	raw := printNode(w)
+	variants := []parsedWord{{raw: raw}}
+
+	var walkParts func(parts []syntax.WordPart, quoted bool, isFirst bool)
+	walkParts = func(parts []syntax.WordPart, quoted bool, isFirst bool) {
+		for idx, part := range parts {
+			switch p := part.(type) {
+			case *syntax.Lit:
+				litVal := p.Value
+				if quoted {
+					litVal = unescapeDblQuotedLit(p.Value)
+				} else {
+					litVal = unescapeUnquotedLit(p.Value)
+				}
+				glob := !quoted && hasUnescapedGlob(p.Value)
+				tilde := !quoted && isFirst && idx == 0 && strings.HasPrefix(p.Value, "~")
+				for vi := range variants {
+					variants[vi].value += litVal
+					variants[vi].hasGlob = variants[vi].hasGlob || glob
+					variants[vi].hasTilde = variants[vi].hasTilde || tilde
+				}
+			case *syntax.SglQuoted:
+				s := p.Value
+				dollar := false
+				if p.Dollar {
+					dollar = true
+					s = unescapeANSIC(p.Value)
+				}
+				for vi := range variants {
+					variants[vi].value += s
+					variants[vi].hasDollarQuote = variants[vi].hasDollarQuote || dollar
+				}
+			case *syntax.DblQuoted:
+				walkParts(p.Parts, true, false)
+			case *syntax.BraceExp:
+				if !p.Sequence && len(p.Elems) > 0 {
+					elemVariants := make([][]parsedWord, len(p.Elems))
+					for ei, elem := range p.Elems {
+						ev := expandWordBraces(elem)
+						if len(ev) == 0 {
+							ev = []parsedWord{{}}
+						}
+						elemVariants[ei] = ev
+					}
+					combine := func(prefix, ev parsedWord) parsedWord {
+						return parsedWord{
+							value:          prefix.value + ev.value,
+							raw:            raw,
+							hasDynamic:     prefix.hasDynamic || ev.hasDynamic,
+							hasDollarQuote: prefix.hasDollarQuote || ev.hasDollarQuote,
+							hasGlob:        prefix.hasGlob || ev.hasGlob,
+							hasTilde:       prefix.hasTilde || (isFirst && idx == 0 && prefix.value == "" && ev.hasTilde),
+						}
+					}
+					var next []parsedWord
+					// Expand single-branch words without cap; cap only multi-brace cartesian growth,
+					// and still include every brace element with representative prefix/suffix.
+					capped := false
+					for vi, prefix := range variants {
+						for ei, evs := range elemVariants {
+							for evi, ev := range evs {
+								if len(variants) == 1 || len(next) < maxBraceCartesian || vi == 0 || (ei == 0 && evi == 0) {
+									next = append(next, combine(prefix, ev))
+								} else {
+									capped = true
+								}
+							}
+						}
+					}
+					_ = capped
+					if len(next) > 0 {
+						variants = next
+					}
+				} else {
+					txt := printNode(p)
+					for vi := range variants {
+						variants[vi].hasDynamic = true
+						variants[vi].value += txt
+					}
+				}
+			default:
+				txt := printNode(p)
+				for vi := range variants {
+					variants[vi].hasDynamic = true
+					variants[vi].value += txt
+				}
+			}
+		}
+	}
+
+	walkParts(w.Parts, false, true)
+	return variants
+}
+
+func parseWord(w *syntax.Word) parsedWord {
+	if w == nil {
+		return parsedWord{}
+	}
+	variants := expandWordBraces(w)
+	if len(variants) == 0 {
+		return parsedWord{}
+	}
+	return variants[0]
+}
+
+func parseCallArgs(words []*syntax.Word) []parsedWord {
+	out := make([]parsedWord, len(words))
+	for i, w := range words {
+		pw := parseWord(w)
+		pw.argIdx = i
+		out[i] = pw
+	}
+	return out
+}
+
+func expandCallArgs(words []*syntax.Word) []parsedWord {
+	out := make([]parsedWord, 0, len(words))
+	for i, w := range words {
+		variants := expandWordBraces(w)
+		if len(variants) == 0 {
+			out = append(out, parsedWord{argIdx: i})
+			continue
+		}
+		for _, v := range variants {
+			v.argIdx = i
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func envFlagTakesNextArg(flag string) bool {
+	if flag == "-u" || flag == "--unset" || flag == "-C" || flag == "--chdir" || flag == "-S" || flag == "--split-string" {
+		return true
+	}
+	if strings.HasPrefix(flag, "--") || !strings.HasPrefix(flag, "-") || len(flag) <= 1 {
+		return false
+	}
+	flags := flag[1:]
+	for j := 0; j < len(flags); j++ {
+		ch := flags[j]
+		if ch == 'u' || ch == 'C' || ch == 'S' {
+			return j == len(flags)-1
+		}
+	}
+	return false
+}
+
+func headCursor(args []parsedWord) int {
+	cursor := 0
+	for cursor < len(args) {
+		val := args[cursor].value
 		if envAssignRe.MatchString(val) {
 			cursor++
 			continue
@@ -220,157 +606,1078 @@ func headCursor(seg []token) int {
 		}
 		cursor++
 		valOpts := wrapperValueOptions[name]
-		for cursor < len(seg) && strings.HasPrefix(seg[cursor].value, "-") {
-			flag := seg[cursor].value
+		for cursor < len(args) && strings.HasPrefix(args[cursor].value, "-") {
+			flag := args[cursor].value
 			cursor++
 			if flag == "--" {
 				break
 			}
-			if valOpts != nil && valOpts[flag] && cursor < len(seg) {
+			takesNext := (valOpts != nil && valOpts[flag]) || (name == "env" && envFlagTakesNextArg(flag))
+			if takesNext && cursor < len(args) {
 				cursor++
 			}
 		}
-		if name == "timeout" && cursor < len(seg) {
-			// Skip duration argument
+		if name == "timeout" && cursor < len(args) {
 			cursor++
 		}
 	}
 	return cursor
 }
 
-func isReadOnlyVCSSegment(seg []token, cursor int, pipedInto bool) bool {
-	if pipedInto || cursor != 0 || len(seg) == 0 {
+func callInterpreterHeads(call *syntax.CallExpr) []string {
+	if call == nil || len(call.Args) == 0 {
+		return nil
+	}
+	args := expandCallArgs(call.Args)
+	var heads []string
+	c := headCursor(args)
+	if c < len(args) {
+		heads = append(heads, executableName(args[c].value))
+	}
+	for _, a := range args {
+		if envAssignRe.MatchString(a.value) {
+			continue
+		}
+		name := executableName(a.value)
+		if c >= len(args) || name == "xargs" {
+			heads = append(heads, name)
+		}
+		break
+	}
+	return heads
+}
+
+func callHasInterpreterOrSQLWord(args []parsedWord, skipDotAfterHead bool) bool {
+	for idx, a := range args {
+		name := executableName(a.value)
+		if skipDotAfterHead && idx > 0 && name == "." {
+			continue
+		}
+		if executableInterpreters[name] || sqlClients[name] {
+			return true
+		}
+	}
+	return false
+}
+
+func isPureDataCall(call *syntax.CallExpr) bool {
+	if call == nil || len(call.Args) == 0 || len(call.Assigns) > 0 {
 		return false
 	}
-	name := seg[0].value
+	args := expandCallArgs(call.Args)
+	for _, a := range args {
+		if a.hasDynamic || a.hasDollarQuote {
+			return false
+		}
+	}
+	c := headCursor(args)
+	if c != 0 || c >= len(args) {
+		return false
+	}
+	if callHasInterpreterOrSQLWord(args, true) {
+		return false
+	}
+	head := executableName(args[0].value)
+	if pureDataHdocCmds[head] {
+		switch head {
+		case "rg":
+			for _, a := range args[1:] {
+				if a.value == "--" {
+					break
+				}
+				if a.value == "--pre" || strings.HasPrefix(a.value, "--pre=") || a.value == "--pre-glob" || strings.HasPrefix(a.value, "--pre-glob=") {
+					return false
+				}
+			}
+		case "sort":
+			for _, a := range args[1:] {
+				if a.value == "--" {
+					break
+				}
+				if matchesLongOptOrPrefix(a.value, "--compress-program", "--com") {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if head == "git" {
+		idx := 1
+		for idx < len(args) {
+			if args[idx].value == "--no-pager" || args[idx].value == "-P" || args[idx].value == "--literal-pathspecs" || args[idx].value == "--no-optional-locks" {
+				idx++
+			} else if args[idx].value == "-C" && idx+1 < len(args) {
+				idx += 2
+			} else {
+				break
+			}
+		}
+		return idx < len(args) && pureDataGitSubcommands[args[idx].value]
+	}
+	if head == "gh" && len(args) >= 3 {
+		sub, ok := pureDataGHSubcommands[args[1].value]
+		return ok && sub[args[2].value]
+	}
+	return false
+}
+
+type hdocFileAnalysis struct {
+	allPureData     bool
+	hasProcSubst    bool
+	hdocsInCmdSubst map[*syntax.Redirect]bool
+	sqlClients      []string
+}
+
+func analyzeHdocFile(file *syntax.File) hdocFileAnalysis {
+	res := hdocFileAnalysis{
+		allPureData:     true,
+		hdocsInCmdSubst: make(map[*syntax.Redirect]bool),
+	}
+	if file == nil {
+		res.allPureData = false
+		return res
+	}
+	sawCall := false
+	seenSQL := make(map[string]bool)
+	seenCmdSubst := make(map[*syntax.CmdSubst]bool)
+
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if node == nil {
+			return false
+		}
+		switch n := node.(type) {
+		case *syntax.ProcSubst:
+			res.hasProcSubst = true
+			res.allPureData = false
+		case *syntax.CmdSubst:
+			if !seenCmdSubst[n] {
+				syntax.Walk(n, func(sub syntax.Node) bool {
+					if cs, ok := sub.(*syntax.CmdSubst); ok {
+						seenCmdSubst[cs] = true
+					}
+					if r, ok := sub.(*syntax.Redirect); ok {
+						res.hdocsInCmdSubst[r] = true
+					}
+					return true
+				})
+			}
+		case *syntax.FuncDecl, *syntax.CoprocClause, *syntax.DeclClause, *syntax.LetClause, *syntax.ArithmCmd, *syntax.TestClause:
+			res.allPureData = false
+		case *syntax.Stmt:
+			if n.Cmd == nil && len(n.Redirs) > 0 {
+				res.allPureData = false
+			}
+		case *syntax.CallExpr:
+			sawCall = true
+			if !isPureDataCall(n) {
+				res.allPureData = false
+			}
+			for _, h := range callInterpreterHeads(n) {
+				if sqlClients[h] && !seenSQL[h] {
+					seenSQL[h] = true
+					res.sqlClients = append(res.sqlClients, h)
+				}
+			}
+		}
+		return true
+	})
+
+	if !sawCall {
+		res.allPureData = false
+	}
+	return res
+}
+
+func (a hdocFileAnalysis) shouldSkipRedirect(r *syntax.Redirect) bool {
+	if r == nil {
+		return true
+	}
+	return a.allPureData && !a.hasProcSubst && !a.hdocsInCmdSubst[r]
+}
+
+func hasCommandWordPrefix(s, prefix string) bool {
+	if !strings.HasPrefix(s, prefix) {
+		return false
+	}
+	if len(s) == len(prefix) {
+		return true
+	}
+	next := s[len(prefix)]
+	return next == ' ' || next == '\t'
+}
+
+func stripSQLLinePrefixes(body string) string {
+	lines := strings.Split(body, "\n")
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		switch {
+		case strings.HasPrefix(trimmed, `\!`):
+			lines[i] = strings.TrimLeft(trimmed[2:], " \t")
+			changed = true
+		case hasCommandWordPrefix(trimmed, ".shell"):
+			lines[i] = strings.TrimLeft(trimmed[len(".shell"):], " \t")
+			changed = true
+		case hasCommandWordPrefix(trimmed, ".system"):
+			lines[i] = strings.TrimLeft(trimmed[len(".system"):], " \t")
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	return strings.Join(lines, "\n")
+}
+
+func shellOptionValueCount(v string) int {
+	if !strings.HasPrefix(v, "--") && (strings.HasPrefix(v, "-") || strings.HasPrefix(v, "+")) && len(v) > 1 {
+		count := 0
+		for i := 1; i < len(v); i++ {
+			if v[i] == 'o' || v[i] == 'O' {
+				count++
+			}
+		}
+		return count
+	}
+	return 0
+}
+
+func isShellOptionFlag(v string) bool {
+	return (strings.HasPrefix(v, "-") && v != "-") || (strings.HasPrefix(v, "+") && v != "+")
+}
+
+func shellDashCPayload(rest []parsedWord) (string, bool) {
+	for i := 0; i < len(rest); i++ {
+		v := rest[i].value
+		if v == "--" || v == "-" {
+			break
+		}
+		if isShellDashCFlag(v) {
+			next := i + 1 + shellOptionValueCount(v)
+			for next < len(rest) {
+				nv := rest[next].value
+				if nv == "--" || nv == "-" {
+					next++
+					if next < len(rest) {
+						return rest[next].value, true
+					}
+					return "", false
+				}
+				if cnt := shellOptionValueCount(nv); cnt > 0 {
+					next += 1 + cnt
+					continue
+				}
+				if isShellOptionFlag(nv) {
+					next++
+					continue
+				}
+				return nv, true
+			}
+			return "", false
+		}
+		i += shellOptionValueCount(v)
+	}
+	return "", false
+}
+
+func isReadOnlyVCSCall(args []parsedWord, cursor int, pipedInto bool) bool {
+	if pipedInto || cursor != 0 || len(args) == 0 {
+		return false
+	}
+	name := args[0].value
 	if name != "git" && name != "gh" {
 		return false
 	}
-	for _, t := range seg {
-		if t.value != t.raw || strings.Contains(t.raw, "$") {
+	for _, a := range args {
+		if a.hasDynamic || a.hasDollarQuote {
 			return false
 		}
 	}
 	if name == "gh" {
-		if len(seg) < 3 {
+		if len(args) < 3 {
 			return false
 		}
-		sub, ok := readOnlyGH[seg[1].value]
-		return ok && sub[seg[2].value]
+		sub, ok := readOnlyGH[args[1].value]
+		return ok && sub[args[2].value]
 	}
 	idx := 1
-	for idx < len(seg) {
-		if seg[idx].value == "--no-pager" {
+	for idx < len(args) {
+		if args[idx].value == "--no-pager" {
 			idx++
-		} else if seg[idx].value == "-C" && idx+1 < len(seg) {
+		} else if args[idx].value == "-C" && idx+1 < len(args) {
 			idx += 2
 		} else {
 			break
 		}
 	}
-	if idx >= len(seg) {
+	if idx >= len(args) {
 		return false
 	}
-	return readOnlyGit[seg[idx].value]
+	return readOnlyGit[args[idx].value]
 }
 
-// RecognizeDestructiveCommands parses a shell command into segments and detects
+// RecognizeDestructiveCommands parses a shell command into an AST and detects
 // recognizable destructive filesystem, git, and database operations.
 func RecognizeDestructiveCommands(command string) []DestructiveMatch {
-	tokens := tokenize(command, true)
-	if len(tokens) == 0 {
+	if strings.TrimSpace(command) == "" {
 		return nil
 	}
-
-	type segment struct {
-		tokens    []token
-		pipedInto bool
-	}
-
-	var segments []segment
-	var cur []token
-	pipedInto := false
-	for _, tok := range tokens {
-		if tok.operator {
-			if len(cur) > 0 {
-				segments = append(segments, segment{tokens: cur, pipedInto: pipedInto})
-				cur = nil
-			}
-			pipedInto = tok.value == "|"
-			continue
-		}
-		cur = append(cur, tok)
-	}
-	if len(cur) > 0 {
-		segments = append(segments, segment{tokens: cur, pipedInto: pipedInto})
-	}
-
-	// If every segment head is a pure data/inert/read-only VCS command, exempt the line.
-	allSafeData := len(segments) > 0
-	for _, seg := range segments {
-		c := headCursor(seg.tokens)
-		if c >= len(seg.tokens) {
-			continue
-		}
-		head := executableName(seg.tokens[c].value)
-		if !dataCommands[head] && !inertCommands[head] && !isReadOnlyVCSSegment(seg.tokens, c, seg.pipedInto) {
-			allSafeData = false
-			break
-		}
-	}
-	if allSafeData {
-		return nil
+	file, err := parseShellAST(command)
+	if err != nil {
+		return fallbackRecognizeDestructiveCommands(command)
 	}
 
 	var matches []DestructiveMatch
-	for _, seg := range segments {
-		c := headCursor(seg.tokens)
-		if c >= len(seg.tokens) {
-			continue
-		}
-		headTok := seg.tokens[c]
-		head := executableName(headTok.value)
-		args := seg.tokens[c+1:]
+	checkedHdocs := make(map[*syntax.Redirect]bool)
+	pipedTargets := make(map[*syntax.Stmt]bool)
+	hdocAnalysis := analyzeHdocFile(file)
 
-		if dataCommands[head] || inertCommands[head] || isReadOnlyVCSSegment(seg.tokens, c, seg.pipedInto) {
-			continue
-		}
-
-		// 1. Filesystem destruction
-		if m, ok := detectFilesystemDestruction(head, headTok.index, args); ok {
-			matches = append(matches, m)
-			continue
-		}
-
-		// 2. Git destruction
-		if head == "git" {
-			if m, ok := detectGitDestruction(headTok.index, args); ok {
-				matches = append(matches, m)
-				continue
+	syntax.Walk(file, func(node syntax.Node) bool {
+		switch n := node.(type) {
+		case *syntax.BinaryCmd:
+			if n.Op == syntax.Pipe || n.Op == syntax.PipeAll {
+				markLeftmostPipedStmt(n.Y, pipedTargets)
 			}
-		}
-
-		// 3. Database destruction (direct SQL CLI invocation or embedded SQL argument)
-		if m, ok := detectDatabaseDestruction(head, headTok.index, args); ok {
-			matches = append(matches, m)
-			continue
-		}
-
-		// 4. Shell sub-invocations like `sh -c "..."` or `bash -c "..."`
-		if head == "sh" || head == "bash" || head == "zsh" {
-			for i := 0; i < len(args)-1; i++ {
-				if args[i].value == "-c" || args[i].value == "-lc" {
-					nested := RecognizeDestructiveCommands(args[i+1].value)
-					matches = append(matches, nested...)
+		case *syntax.Redirect:
+			if (n.Op == syntax.Hdoc || n.Op == syntax.DashHdoc || n.Op == syntax.WordHdoc) && !checkedHdocs[n] {
+				checkedHdocs[n] = true
+				if !hdocAnalysis.shouldSkipRedirect(n) {
+					for _, body := range redirectBodyTexts(n) {
+						matchedDB := false
+						for _, sqlClient := range hdocAnalysis.sqlClients {
+							if m, ok := detectDatabaseDestructionText(sqlClient, int(n.Pos().Offset()), body); ok {
+								matches = append(matches, m)
+								matchedDB = true
+								break
+							}
+						}
+						if !matchedDB {
+							if m, ok := detectDatabaseDestructionText("psql", int(n.Pos().Offset()), body); ok {
+								matches = append(matches, m)
+							}
+						}
+						matches = append(matches, RecognizeDestructiveCommands(stripSQLLinePrefixes(body))...)
+					}
 				}
 			}
 		}
-	}
+		return true
+	})
+
+	// Second pass: inspect every *syntax.CallExpr while letting syntax.Walk descend into CmdSubst/ProcSubst.
+	syntax.Walk(file, func(node syntax.Node) bool {
+		stmt, isStmt := node.(*syntax.Stmt)
+		if !isStmt {
+			return true
+		}
+		call, ok := stmt.Cmd.(*syntax.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		pipedInto := pipedTargets[stmt]
+		perArg := expandCallArgsPerPos(call.Args)
+		if !hasMultiVariantArg(perArg) {
+			args := make([]parsedWord, len(perArg))
+			for i, vs := range perArg {
+				args[i] = vs[0]
+			}
+			matches = append(matches, inspectSingleCallArgs(call, args, pipedInto)...)
+			return true
+		}
+		matches = append(matches, inspectBraceCallExpr(call, perArg, pipedInto)...)
+		return true
+	})
 
 	return matches
 }
 
-func detectFilesystemDestruction(head string, idx int, args []token) (DestructiveMatch, bool) {
+func expandCallArgsPerPos(words []*syntax.Word) [][]parsedWord {
+	perArg := make([][]parsedWord, len(words))
+	for i, w := range words {
+		variants := expandWordBraces(w)
+		if len(variants) == 0 {
+			perArg[i] = []parsedWord{{argIdx: i}}
+			continue
+		}
+		seen := make(map[string]bool, len(variants))
+		deduped := make([]parsedWord, 0, len(variants))
+		for _, v := range variants {
+			v.argIdx = i
+			key := v.value + "\x00" + strconv.FormatBool(v.hasDynamic) + strconv.FormatBool(v.hasDollarQuote)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			deduped = append(deduped, v)
+		}
+		perArg[i] = deduped
+	}
+	return perArg
+}
+
+func hasMultiVariantArg(perArg [][]parsedWord) bool {
+	for _, vs := range perArg {
+		if len(vs) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func shellQuoteValue(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func envSplitStringPayloads(args []parsedWord) []string {
+	cursor := 0
+	for cursor < len(args) {
+		val := args[cursor].value
+		if envAssignRe.MatchString(val) {
+			cursor++
+			continue
+		}
+		name := executableName(val)
+		if name == "env" {
+			break
+		}
+		if !wrappers[name] {
+			return nil
+		}
+		cursor++
+		valOpts := wrapperValueOptions[name]
+		for cursor < len(args) && strings.HasPrefix(args[cursor].value, "-") {
+			flag := args[cursor].value
+			cursor++
+			if flag == "--" {
+				break
+			}
+			if valOpts != nil && valOpts[flag] && cursor < len(args) {
+				cursor++
+			}
+		}
+		if name == "timeout" && cursor < len(args) {
+			cursor++
+		}
+	}
+	if cursor >= len(args) || executableName(args[cursor].value) != "env" {
+		return nil
+	}
+
+	var rawPayloads []string
+	envValOpts := wrapperValueOptions["env"]
+	i := cursor + 1
+	for i < len(args) {
+		v := args[i].value
+		if v == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(v, "-") || v == "-" {
+			break
+		}
+		if v == "--split-string" {
+			if i+1 < len(args) {
+				rawPayloads = append(rawPayloads, args[i+1].value)
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(v, "--split-string=") {
+			rawPayloads = append(rawPayloads, strings.TrimPrefix(v, "--split-string="))
+			i++
+			continue
+		}
+		if strings.HasPrefix(v, "--") {
+			if envValOpts[v] && i+1 < len(args) {
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		flags := v[1:]
+		consumedNext := false
+		for j := 0; j < len(flags); j++ {
+			ch := flags[j]
+			if ch == 'S' {
+				if j+1 < len(flags) {
+					rawPayloads = append(rawPayloads, flags[j+1:])
+				} else if i+1 < len(args) {
+					rawPayloads = append(rawPayloads, args[i+1].value)
+					consumedNext = true
+				}
+				break
+			}
+			if ch == 'u' || ch == 'C' {
+				if j+1 >= len(flags) && i+1 < len(args) {
+					consumedNext = true
+				}
+				break
+			}
+		}
+		if consumedNext {
+			i += 2
+		} else {
+			i++
+		}
+	}
+	if len(rawPayloads) == 0 {
+		return nil
+	}
+	if i >= len(args) {
+		return rawPayloads
+	}
+	quotedRest := make([]string, 0, len(args)-i)
+	for _, a := range args[i:] {
+		quotedRest = append(quotedRest, shellQuoteValue(a.value))
+	}
+	restSuffix := " " + strings.Join(quotedRest, " ")
+	out := make([]string, 0, len(rawPayloads)*2)
+	for _, p := range rawPayloads {
+		out = append(out, p)
+		out = append(out, p+restSuffix)
+	}
+	return out
+}
+
+func envSplitStringPayloadsPerArg(restPerArg [][]parsedWord) []string {
+	var payloads []string
+	seen := make(map[string]bool)
+	addPayload := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			payloads = append(payloads, s)
+		}
+	}
+	envValOpts := wrapperValueOptions["env"]
+	for i := 0; i < len(restPerArg); i++ {
+		if isUnconditionalDashDash(restPerArg[i]) {
+			break
+		}
+		allFlags := true
+		allSkipNext := len(restPerArg[i]) > 0
+		for _, w := range restPerArg[i] {
+			v := w.value
+			if !strings.HasPrefix(v, "-") || v == "-" {
+				allFlags = false
+				allSkipNext = false
+				continue
+			}
+			if v == "--split-string" {
+				if i+1 < len(restPerArg) {
+					for _, nw := range restPerArg[i+1] {
+						addPayload(nw.value)
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(v, "--split-string=") {
+				addPayload(strings.TrimPrefix(v, "--split-string="))
+				allSkipNext = false
+				continue
+			}
+			if strings.HasPrefix(v, "--") {
+				if envValOpts[v] {
+					continue
+				}
+				allSkipNext = false
+				continue
+			}
+			flags := v[1:]
+			takesNext := false
+			for j := 0; j < len(flags); j++ {
+				ch := flags[j]
+				if ch == 'S' {
+					if j+1 < len(flags) {
+						addPayload(flags[j+1:])
+					} else if i+1 < len(restPerArg) {
+						for _, nw := range restPerArg[i+1] {
+							addPayload(nw.value)
+						}
+						takesNext = true
+					}
+					break
+				}
+				if ch == 'u' || ch == 'C' {
+					if j+1 >= len(flags) {
+						takesNext = true
+					}
+					break
+				}
+			}
+			if !takesNext {
+				allSkipNext = false
+			}
+		}
+		if !allFlags {
+			break
+		}
+		if allSkipNext {
+			i++
+		}
+	}
+	return payloads
+}
+
+func inspectSingleCallArgs(call *syntax.CallExpr, args []parsedWord, pipedInto bool) []DestructiveMatch {
+	var matches []DestructiveMatch
+	for _, payload := range envSplitStringPayloads(args) {
+		matches = append(matches, RecognizeDestructiveCommands(payload)...)
+	}
+
+	c := headCursor(args)
+	if c >= len(args) {
+		return matches
+	}
+	head := executableName(args[c].value)
+	argPosIdx := args[c].argIdx
+	if argPosIdx < 0 || argPosIdx >= len(call.Args) {
+		argPosIdx = 0
+	}
+	headIdx := int(call.Args[argPosIdx].Pos().Offset())
+	rest := args[c+1:]
+
+	if dataCommands[head] || inertCommands[head] || isReadOnlyVCSCall(args, c, pipedInto) {
+		return matches
+	}
+
+	if m, ok := detectFilesystemDestruction(head, headIdx, rest); ok {
+		matches = append(matches, m)
+		return matches
+	}
+	if head == "git" {
+		if m, ok := detectGitDestruction(headIdx, rest); ok {
+			matches = append(matches, m)
+			return matches
+		}
+	}
+	if m, ok := detectDatabaseDestruction(head, headIdx, rest); ok {
+		matches = append(matches, m)
+		return matches
+	}
+	if shellWrappers[head] {
+		if payload, ok := shellDashCPayload(rest); ok {
+			matches = append(matches, RecognizeDestructiveCommands(payload)...)
+		}
+	}
+	if head == "eval" && len(rest) > 0 {
+		joined := make([]string, len(rest))
+		for i, a := range rest {
+			joined[i] = a.value
+		}
+		matches = append(matches, RecognizeDestructiveCommands(strings.Join(joined, " "))...)
+	}
+	return matches
+}
+
+func isUnconditionalDashDash(vs []parsedWord) bool {
+	if len(vs) == 0 {
+		return false
+	}
+	for _, v := range vs {
+		if v.value != "--" {
+			return false
+		}
+	}
+	return true
+}
+
+func flattenUnionArgs(perArg [][]parsedWord, stopOnUnconditionalDashDash bool) []parsedWord {
+	var out []parsedWord
+	for _, vs := range perArg {
+		if stopOnUnconditionalDashDash && isUnconditionalDashDash(vs) {
+			break
+		}
+		for _, v := range vs {
+			if stopOnUnconditionalDashDash && v.value == "--" {
+				continue
+			}
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func shellDashCPayloadsPerArg(restPerArg [][]parsedWord) []string {
+	var payloads []string
+	seen := make(map[string]bool)
+	addPayload := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			payloads = append(payloads, s)
+		}
+	}
+
+	for i := 0; i < len(restPerArg); i++ {
+		if isUnconditionalDashDash(restPerArg[i]) {
+			break
+		}
+		hasDashC := false
+		minOptVals := -1
+		skipCounts := make(map[int]bool)
+		for _, w := range restPerArg[i] {
+			cnt := shellOptionValueCount(w.value)
+			if isShellDashCFlag(w.value) {
+				hasDashC = true
+				skipCounts[cnt] = true
+			}
+			if minOptVals == -1 || cnt < minOptVals {
+				minOptVals = cnt
+			}
+		}
+		if hasDashC {
+			for skipOptArgs := range skipCounts {
+				next := i + 1 + skipOptArgs
+				for next < len(restPerArg) {
+					hasEndMarker := false
+					maxOptValCount := 0
+					hasNonFlag := false
+					allFlags := true
+					for _, w := range restPerArg[next] {
+						nv := w.value
+						if nv == "--" || nv == "-" {
+							hasEndMarker = true
+							continue
+						}
+						if cnt := shellOptionValueCount(nv); cnt > 0 {
+							if cnt > maxOptValCount {
+								maxOptValCount = cnt
+							}
+							continue
+						}
+						if isShellOptionFlag(nv) {
+							continue
+						}
+						allFlags = false
+						hasNonFlag = true
+						addPayload(nv)
+					}
+					if hasEndMarker && next+1 < len(restPerArg) {
+						for _, w := range restPerArg[next+1] {
+							addPayload(w.value)
+						}
+					}
+					if maxOptValCount > 0 && next+1+maxOptValCount < len(restPerArg) {
+						for _, w := range restPerArg[next+1+maxOptValCount] {
+							if !isShellOptionFlag(w.value) && w.value != "-" && w.value != "--" {
+								addPayload(w.value)
+							}
+						}
+					}
+					if allFlags || !hasNonFlag {
+						next += 1 + maxOptValCount
+						continue
+					}
+					break
+				}
+			}
+		}
+		if minOptVals > 0 {
+			i += minOptVals
+		}
+	}
+	return payloads
+}
+
+func addWrapperTargets(head string, pos int, perArg [][]parsedWord, targets map[int]bool) {
+	valOpts := wrapperValueOptions[head]
+	nextPos := pos + 1
+	for nextPos < len(perArg) {
+		hasFlag := false
+		hasValueFlag := false
+		hasNonFlag := false
+		for _, fw := range perArg[nextPos] {
+			if strings.HasPrefix(fw.value, "-") {
+				hasFlag = true
+				if valOpts != nil && valOpts[fw.value] {
+					hasValueFlag = true
+				}
+			} else {
+				hasNonFlag = true
+			}
+		}
+		if hasNonFlag {
+			if head == "timeout" && nextPos == pos+1 {
+				targets[nextPos+1] = true
+			} else {
+				targets[nextPos] = true
+			}
+		}
+		if hasValueFlag && nextPos+2 < len(perArg) {
+			targets[nextPos+2] = true
+		}
+		if !hasFlag {
+			break
+		}
+		if hasValueFlag {
+			nextPos += 2
+		} else {
+			nextPos++
+		}
+	}
+	if head == "timeout" && nextPos < len(perArg) {
+		targets[nextPos+1] = true
+	} else if nextPos < len(perArg) {
+		targets[nextPos] = true
+	}
+}
+
+func inspectBraceCallExpr(call *syntax.CallExpr, perArg [][]parsedWord, pipedInto bool) []DestructiveMatch {
+	// Small cartesian products can be checked with exact per-argument combinations.
+	total := 1
+	for _, vs := range perArg {
+		total *= len(vs)
+		if total > 64 {
+			break
+		}
+	}
+	if total <= 64 {
+		var matches []DestructiveMatch
+		buf := make([]parsedWord, len(perArg))
+		var walkCombo func(idx int)
+		walkCombo = func(idx int) {
+			if idx == len(perArg) {
+				matches = append(matches, inspectSingleCallArgs(call, buf, pipedInto)...)
+				return
+			}
+			for _, v := range perArg[idx] {
+				buf[idx] = v
+				walkCombo(idx + 1)
+			}
+		}
+		walkCombo(0)
+		// Also inspect flattened union (e.g. `{rm,-rf} /`).
+		matches = append(matches, inspectSingleCallArgs(call, flattenUnionArgs(perArg, false), pipedInto)...)
+		return matches
+	}
+
+	// For >64 combinations, inspect the flattened union of ALL brace elements at each arg position
+	// without dropping any element beyond 64.
+	var matches []DestructiveMatch
+	visitedPos := make(map[int]bool)
+	var inspectAtPos func(pos int)
+	inspectAtPos = func(pos int) {
+		if pos >= len(perArg) || visitedPos[pos] {
+			return
+		}
+		visitedPos[pos] = true
+
+		headIdx := int(call.Args[pos].Pos().Offset())
+		restPerArg := perArg[pos+1:]
+		rmRest := flattenUnionArgs(restPerArg, true)
+		allRest := flattenUnionArgs(restPerArg, false)
+
+		canSkipEnv := false
+		wrapperSkipTargets := make(map[int]bool)
+
+		for hwi, hw := range perArg[pos] {
+			if envAssignRe.MatchString(hw.value) {
+				canSkipEnv = true
+				continue
+			}
+			head := executableName(hw.value)
+			if wrappers[head] {
+				if head == "env" {
+					for _, p := range envSplitStringPayloadsPerArg(restPerArg) {
+						matches = append(matches, RecognizeDestructiveCommands(p)...)
+					}
+				}
+				addWrapperTargets(head, pos, perArg, wrapperSkipTargets)
+				continue
+			}
+			if dataCommands[head] || inertCommands[head] {
+				continue
+			}
+			samePosSiblings := make([]parsedWord, 0, len(perArg[pos])-1)
+			for sibIdx, sw := range perArg[pos] {
+				if sibIdx != hwi && sw.value != "--" {
+					samePosSiblings = append(samePosSiblings, sw)
+				}
+			}
+			rmRestWithSiblings := append(samePosSiblings, rmRest...)
+			if m, ok := detectFilesystemDestruction(head, headIdx, rmRestWithSiblings); ok {
+				matches = append(matches, m)
+				continue
+			}
+			if head == "git" {
+				// Inspect every plausible subcommand position in restPerArg.
+				for subPos := 0; subPos < len(restPerArg); subPos++ {
+					allFlags := true
+					for _, sw := range restPerArg[subPos] {
+						if !strings.HasPrefix(sw.value, "-") {
+							allFlags = false
+							if !readOnlyGit[sw.value] {
+								subRest := flattenUnionArgs(restPerArg[subPos+1:], false)
+								if m, ok := detectGitDestruction(headIdx, append([]parsedWord{sw}, subRest...)); ok {
+									matches = append(matches, m)
+								}
+							}
+						}
+					}
+					if !allFlags {
+						// Still advance if this position could also be a flag value (e.g. after -C/-c)
+						if subPos == 0 {
+							continue
+						}
+						prevCouldTakeVal := false
+						for _, pw := range restPerArg[subPos-1] {
+							if pw.value == "-C" || pw.value == "-c" || pw.value == "--git-dir" || pw.value == "--work-tree" {
+								prevCouldTakeVal = true
+								break
+							}
+						}
+						if !prevCouldTakeVal {
+							break
+						}
+					}
+				}
+			}
+			if m, ok := detectDatabaseDestruction(head, headIdx, allRest); ok {
+				matches = append(matches, m)
+				continue
+			}
+			if shellWrappers[head] {
+				for _, payload := range shellDashCPayloadsPerArg(restPerArg) {
+					matches = append(matches, RecognizeDestructiveCommands(payload)...)
+				}
+			}
+			if head == "eval" && len(allRest) > 0 {
+				for _, aw := range allRest {
+					matches = append(matches, RecognizeDestructiveCommands(aw.value)...)
+				}
+			}
+		}
+
+		if canSkipEnv {
+			inspectAtPos(pos + 1)
+		}
+		for nextPos := range wrapperSkipTargets {
+			inspectAtPos(nextPos)
+		}
+	}
+
+	inspectAtPos(0)
+	return matches
+}
+
+func collectShellAndEvalPayloadsPerArg(perArg [][]parsedWord) []string {
+	var payloads []string
+	seen := make(map[string]bool)
+	addPayload := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			payloads = append(payloads, s)
+		}
+	}
+	visitedPos := make(map[int]bool)
+	var walkPos func(pos int)
+	walkPos = func(pos int) {
+		if pos >= len(perArg) || visitedPos[pos] {
+			return
+		}
+		visitedPos[pos] = true
+		restPerArg := perArg[pos+1:]
+		canSkipEnv := false
+		wrapperSkipTargets := make(map[int]bool)
+		for _, hw := range perArg[pos] {
+			if envAssignRe.MatchString(hw.value) {
+				canSkipEnv = true
+				continue
+			}
+			head := executableName(hw.value)
+			if wrappers[head] {
+				if head == "env" {
+					for _, p := range envSplitStringPayloadsPerArg(restPerArg) {
+						addPayload(p)
+					}
+				}
+				addWrapperTargets(head, pos, perArg, wrapperSkipTargets)
+				continue
+			}
+			if shellWrappers[head] {
+				for _, p := range shellDashCPayloadsPerArg(restPerArg) {
+					addPayload(p)
+				}
+			}
+			if head == "eval" {
+				for _, aw := range flattenUnionArgs(restPerArg, false) {
+					addPayload(aw.value)
+				}
+			}
+		}
+		if canSkipEnv {
+			walkPos(pos + 1)
+		}
+		for nextPos := range wrapperSkipTargets {
+			walkPos(nextPos)
+		}
+	}
+	walkPos(0)
+	return payloads
+}
+
+func markLeftmostPipedStmt(s *syntax.Stmt, piped map[*syntax.Stmt]bool) {
+	if s == nil {
+		return
+	}
+	piped[s] = true
+	if bin, ok := s.Cmd.(*syntax.BinaryCmd); ok && (bin.Op == syntax.Pipe || bin.Op == syntax.PipeAll) {
+		markLeftmostPipedStmt(bin.X, piped)
+	}
+}
+
+func fallbackRecognizeDestructiveCommands(command string) []DestructiveMatch {
+	var matches []DestructiveMatch
+	// Split on newlines and common delimiters to ensure malformed quotes/parens cannot hide destructive commands.
+	replacer := strings.NewReplacer(";", "\n", "&&", "\n", "||", "\n", "|", "\n", "$(", "\n", "`", "\n")
+	normalized := replacer.Replace(command)
+	for _, line := range strings.Split(normalized, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		words := make([]parsedWord, len(fields))
+		for i, f := range fields {
+			clean := strings.Trim(f, `"'`)
+			words[i] = parsedWord{value: clean, raw: f}
+		}
+		c := headCursor(words)
+		if c >= len(words) {
+			continue
+		}
+		head := executableName(words[c].value)
+		rest := words[c+1:]
+		if m, ok := detectFilesystemDestruction(head, 0, rest); ok {
+			matches = append(matches, m)
+		} else if head == "git" {
+			if m, ok := detectGitDestruction(0, rest); ok {
+				matches = append(matches, m)
+			}
+		} else if m, ok := detectDatabaseDestruction(head, 0, rest); ok {
+			matches = append(matches, m)
+		}
+	}
+	if len(matches) == 0 {
+		if m, ok := detectDatabaseDestructionText("psql", 0, command); ok {
+			matches = append(matches, m)
+		}
+	}
+	return matches
+}
+
+func isShellDashCFlag(arg string) bool {
+	if arg == "-c" || arg == "-lc" {
+		return true
+	}
+	if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+		return strings.ContainsRune(arg[1:], 'c')
+	}
+	return false
+}
+
+func detectFilesystemDestruction(head string, idx int, args []parsedWord) (DestructiveMatch, bool) {
 	switch head {
 	case "rm":
 		recursive := false
@@ -432,8 +1739,7 @@ func detectFilesystemDestruction(head string, idx int, args []token) (Destructiv
 	return DestructiveMatch{}, false
 }
 
-func detectGitDestruction(idx int, args []token) (DestructiveMatch, bool) {
-	// Skip global git flags like -C <dir>, -c k=v, --no-pager, --git-dir=...
+func detectGitDestruction(idx int, args []parsedWord) (DestructiveMatch, bool) {
 	i := 0
 	for i < len(args) {
 		v := args[i].value
@@ -508,27 +1814,30 @@ func detectGitDestruction(idx int, args []token) (DestructiveMatch, bool) {
 	return DestructiveMatch{}, false
 }
 
-func detectDatabaseDestruction(head string, idx int, args []token) (DestructiveMatch, bool) {
-	sqlClients := map[string]bool{
-		"psql": true, "mysql": true, "mariadb": true, "sqlite3": true, "sqlcmd": true, "mongosh": true, "redis-cli": true,
-	}
+func detectDatabaseDestruction(head string, idx int, args []parsedWord) (DestructiveMatch, bool) {
 	if !sqlClients[head] {
-		return DestructiveMatch{}, false
-	}
-	if head == "redis-cli" {
-		for _, a := range args {
-			upper := strings.ToUpper(a.value)
-			if upper == "FLUSHALL" || upper == "FLUSHDB" {
-				return DestructiveMatch{Kind: KindDatabase, Reason: "redis " + upper, Index: idx}, true
-			}
-		}
 		return DestructiveMatch{}, false
 	}
 	joined := make([]string, 0, len(args))
 	for _, a := range args {
 		joined = append(joined, a.value)
 	}
-	full := strings.Join(joined, " ")
+	return detectDatabaseDestructionText(head, idx, strings.Join(joined, " "))
+}
+
+func detectDatabaseDestructionText(head string, idx int, full string) (DestructiveMatch, bool) {
+	if !sqlClients[head] {
+		return DestructiveMatch{}, false
+	}
+	if head == "redis-cli" {
+		for _, word := range strings.Fields(full) {
+			upper := strings.ToUpper(word)
+			if upper == "FLUSHALL" || upper == "FLUSHDB" {
+				return DestructiveMatch{Kind: KindDatabase, Reason: "redis " + upper, Index: idx}, true
+			}
+		}
+		return DestructiveMatch{}, false
+	}
 	if dbDropRe.MatchString(full) {
 		return DestructiveMatch{Kind: KindDatabase, Reason: "destructive SQL DROP/TRUNCATE statement", Index: idx}, true
 	}
@@ -536,4 +1845,1502 @@ func detectDatabaseDestruction(head string, idx int, args []token) (DestructiveM
 		return DestructiveMatch{Kind: KindDatabase, Reason: "unbounded SQL DELETE FROM without WHERE", Index: idx}, true
 	}
 	return DestructiveMatch{}, false
+}
+
+// CheckChildShellMutation enforces a strict AST-based allowlist on child run_command invocations.
+// Regardless of child role (read-only or writer), child shell commands fail closed on parse errors
+// and cannot perform file writes, output redirections (other than /dev/null and pure fd dups),
+// heredocs, here-strings, process substitutions, background execution, function declarations,
+// arbitrary interpreters, dangerous env overrides, or mutating commands/flags.
+func CheckChildShellMutation(command, repoRoot string, readOnly bool, allowedSurfaces []string) (string, bool) {
+	if strings.TrimSpace(command) == "" {
+		return "Gentle ODD child safety blocked empty shell command.", true
+	}
+	p := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := p.Parse(strings.NewReader(command), "")
+	if err != nil {
+		return fmt.Sprintf("Gentle ODD child safety blocked unparseable shell command: %v", err), true
+	}
+	if len(file.Stmts) == 0 {
+		return "Gentle ODD child safety blocked empty shell command.", true
+	}
+	splitAllBraces(file)
+
+	var blockReason string
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if blockReason != "" || node == nil {
+			return false
+		}
+		switch n := node.(type) {
+		case *syntax.ProcSubst:
+			blockReason = "Gentle ODD child safety blocked process substitution in child run_command."
+			return false
+		case *syntax.BraceExp:
+			blockReason = "Gentle ODD child safety blocked brace expansion in child run_command."
+			return false
+		case *syntax.ExtGlob:
+			blockReason = "Gentle ODD child safety blocked extended globbing in child run_command."
+			return false
+		case *syntax.Word:
+			if reason, blocked := checkChildWordSafety(n); blocked {
+				blockReason = reason
+				return false
+			}
+		case *syntax.FuncDecl:
+			blockReason = "Gentle ODD child safety blocked function declaration in child run_command."
+			return false
+		case *syntax.CoprocClause:
+			blockReason = "Gentle ODD child safety blocked coproc in child run_command."
+			return false
+		case *syntax.DeclClause:
+			blockReason = "Gentle ODD child safety blocked shell declaration/export clause in child run_command."
+			return false
+		case *syntax.LetClause:
+			blockReason = "Gentle ODD child safety blocked shell let clause in child run_command."
+			return false
+		case *syntax.ForClause:
+			blockReason = "Gentle ODD child safety blocked for/select loop in child run_command."
+			return false
+		case *syntax.WhileClause:
+			blockReason = "Gentle ODD child safety blocked while/until loop in child run_command."
+			return false
+		case *syntax.TestClause:
+			blockReason = "Gentle ODD child safety blocked bash test clause [[ ... ]] in child run_command."
+			return false
+		case *syntax.ArithmCmd:
+			blockReason = "Gentle ODD child safety blocked arithmetic command (( ... )) in child run_command."
+			return false
+		case *syntax.Stmt:
+			if n.Background || n.Coprocess || n.Disown {
+				blockReason = "Gentle ODD child safety blocked background/async statement in child run_command."
+				return false
+			}
+			if n.Cmd == nil && len(n.Redirs) > 0 {
+				blockReason = "Gentle ODD child safety blocked redirection without command."
+				return false
+			}
+		case *syntax.Redirect:
+			if reason, blocked := checkChildRedirect(n); blocked {
+				blockReason = reason
+				return false
+			}
+		case *syntax.CallExpr:
+			if reason, blocked := checkChildCallExpr(n); blocked {
+				blockReason = reason
+				return false
+			}
+		}
+		return true
+	})
+
+	if blockReason != "" {
+		return blockReason, true
+	}
+	return "", false
+}
+
+func checkChildWordSafety(w *syntax.Word) (string, bool) {
+	if w == nil {
+		return "", false
+	}
+	hasUnquotedParen := false
+	hasGlobQualPrefix := false
+	hasColon := false
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if strings.ContainsRune(p.Value, ':') {
+				hasColon = true
+			}
+			for i := 0; i < len(p.Value); i++ {
+				if p.Value[i] == '\\' && i+1 < len(p.Value) {
+					i++
+					continue
+				}
+				if p.Value[i] == '(' {
+					hasUnquotedParen = true
+					if i > 0 {
+						prev := p.Value[i-1]
+						if prev == '*' || prev == '+' || prev == '?' || prev == '@' || prev == '!' {
+							hasGlobQualPrefix = true
+						}
+					}
+				}
+			}
+		case *syntax.SglQuoted:
+			if strings.ContainsRune(p.Value, ':') {
+				hasColon = true
+			}
+		}
+	}
+	if hasGlobQualPrefix {
+		return "Gentle ODD child safety blocked extended glob/zsh qualifier syntax in child run_command.", true
+	}
+	if hasUnquotedParen && hasColon {
+		return "Gentle ODD child safety blocked unquoted glob qualifier syntax in child run_command.", true
+	}
+	return "", false
+}
+
+func matchesLongOptOrPrefix(arg, full, minPrefix string) bool {
+	opt, _, _ := strings.Cut(arg, "=")
+	return strings.HasPrefix(opt, minPrefix) && strings.HasPrefix(full, opt)
+}
+
+func checkChildRedirect(r *syntax.Redirect) (string, bool) {
+	switch r.Op {
+	case syntax.RdrIn:
+		return "", false
+	case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.RdrAll, syntax.AppAll:
+		if r.Word != nil {
+			pw := parseWord(r.Word)
+			if !pw.hasDynamic && !pw.hasDollarQuote && !pw.hasGlob && !pw.hasTilde && pw.value == "/dev/null" {
+				return "", false
+			}
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked shell output redirection to %q (only /dev/null and fd duplications like 2>&1 are permitted).", printNode(r.Word)), true
+	case syntax.DplOut, syntax.DplIn:
+		if r.Word != nil {
+			pw := parseWord(r.Word)
+			if !pw.hasDynamic && !pw.hasDollarQuote && !pw.hasGlob && !pw.hasTilde &&
+				(pw.value == "1" || pw.value == "2" || pw.value == "-") {
+				return "", false
+			}
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked non-fd-dup redirection target %q.", printNode(r.Word)), true
+	case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+		return fmt.Sprintf("Gentle ODD child safety blocked heredoc/here-string %q in child run_command.", r.Op.String()), true
+	default:
+		return fmt.Sprintf("Gentle ODD child safety blocked shell redirection %q in child run_command.", r.Op.String()), true
+	}
+}
+
+func checkChildCallExpr(call *syntax.CallExpr) (string, bool) {
+	if len(call.Args) == 0 {
+		return "Gentle ODD child safety blocked bare variable assignment without command.", true
+	}
+	for _, a := range call.Assigns {
+		if a.Name == nil {
+			return "Gentle ODD child safety blocked complex variable assignment in child run_command.", true
+		}
+		if !allowedChildEnvVars[a.Name.Value] {
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted environment assignment %q.", a.Name.Value), true
+		}
+	}
+
+	headWord := parseWord(call.Args[0])
+	if headWord.hasDynamic || headWord.hasDollarQuote || headWord.hasGlob || headWord.hasTilde || strings.TrimSpace(headWord.value) == "" {
+		return fmt.Sprintf("Gentle ODD child safety blocked dynamic or unparseable command head %q.", headWord.raw), true
+	}
+
+	head := filepath.Base(strings.ReplaceAll(headWord.value, `\`, "/"))
+	if deniedChildHeads[head] {
+		return fmt.Sprintf("Gentle ODD child safety blocked disallowed shell/wrapper command %q.", head), true
+	}
+
+	args := parseCallArgs(call.Args[1:])
+	if pureReadOnlyChildCmds[head] {
+		return "", false
+	}
+
+	switch head {
+	case "rg":
+		return checkChildRgCommand(args)
+	case "sort":
+		return checkChildSortCommand(args)
+	case "find":
+		return checkChildFindCommand(args)
+	case "sed":
+		return checkChildSedCommand(args)
+	case "codesign":
+		return checkChildCodesignCommand(args)
+	case "git":
+		return checkChildGitCommand(args)
+	case "go":
+		return checkChildGoCommand(args)
+	case "node":
+		return checkChildNodeCommand(args)
+	case "npm", "pnpm", "yarn", "bun":
+		return checkChildPkgMgrCommand(head, args)
+	case "cargo":
+		return checkChildCargoCommand(args)
+	case "pytest", "jest", "vitest", "mocha", "rspec", "phpunit":
+		return checkChildTestRunnerCommand(head, args)
+	case "tsc":
+		return checkChildTscCommand(args)
+	case "agy":
+		return checkChildAgyCommand(args)
+	default:
+		return fmt.Sprintf("Gentle ODD child safety: command %q is not in the child run_command allowlist (use read_file/edit_file/write_file for file operations).", head), true
+	}
+}
+
+func checkChildRgCommand(args []parsedWord) (string, bool) {
+	allowedLongBool := map[string]bool{
+		"--line-number":        true,
+		"--ignore-case":        true,
+		"--files":              true,
+		"--files-with-matches": true,
+		"--count":              true,
+		"--smart-case":         true,
+		"--fixed-strings":      true,
+		"--word-regexp":        true,
+		"--invert-match":       true,
+		"--no-heading":         true,
+		"--with-filename":      true,
+		"--no-filename":        true,
+		"--hidden":             true,
+		"--no-ignore":          true,
+		"--quiet":              true,
+		"--json":               true,
+	}
+	allowedLongVal := map[string]bool{
+		"--regexp":         true,
+		"--glob":           true,
+		"--type":           true,
+		"--type-not":       true,
+		"--after-context":  true,
+		"--before-context": true,
+		"--context":        true,
+		"--color":          true,
+	}
+	allowedShortBool := map[byte]bool{
+		'n': true, 'i': true, 'l': true, 'c': true, 'S': true, 'F': true,
+		'w': true, 'v': true, 'H': true, 'I': true, 'L': true, 'q': true,
+		's': true, 'u': true,
+	}
+	allowedShortVal := map[byte]bool{
+		'e': true, 'g': true, 't': true, 'T': true, 'A': true, 'B': true, 'C': true,
+	}
+
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		v := a.value
+		if !afterDash && v == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && (a.hasDynamic || a.hasDollarQuote) {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic argument %q before -- in rg.", a.raw), true
+		}
+		if afterDash || !strings.HasPrefix(v, "-") || v == "-" {
+			continue
+		}
+		if strings.HasPrefix(v, "--") {
+			opt, _, hasEq := strings.Cut(v, "=")
+			if allowedLongBool[opt] {
+				if hasEq {
+					return fmt.Sprintf("Gentle ODD child safety blocked unexpected value on rg flag %q.", v), true
+				}
+				continue
+			}
+			if allowedLongVal[opt] {
+				if !hasEq {
+					if i+1 >= len(args) {
+						return fmt.Sprintf("Gentle ODD child safety blocked incomplete rg flag %q.", v), true
+					}
+					if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+						return fmt.Sprintf("Gentle ODD child safety blocked dynamic value for rg flag %q.", v), true
+					}
+					i++
+				}
+				continue
+			}
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted rg flag %q.", v), true
+		}
+		flags := v[1:]
+		for j := 0; j < len(flags); j++ {
+			ch := flags[j]
+			if allowedShortBool[ch] {
+				continue
+			}
+			if allowedShortVal[ch] {
+				if j+1 < len(flags) {
+					break
+				}
+				if i+1 >= len(args) {
+					return fmt.Sprintf("Gentle ODD child safety blocked incomplete rg flag %q.", v), true
+				}
+				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+					return fmt.Sprintf("Gentle ODD child safety blocked dynamic value for rg flag %q.", v), true
+				}
+				i++
+				break
+			}
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted rg flag %q.", v), true
+		}
+	}
+	return "", false
+}
+
+func checkChildSortCommand(args []parsedWord) (string, bool) {
+	allowedLongBool := map[string]bool{
+		"--unique":             true,
+		"--reverse":            true,
+		"--numeric-sort":       true,
+		"--human-numeric-sort": true,
+		"--version-sort":       true,
+		"--ignore-case":        true,
+		"--check":              true,
+	}
+	allowedShortBool := map[byte]bool{
+		'u': true, 'r': true, 'n': true, 'h': true, 'V': true,
+		'f': true, 'i': true, 'b': true, 'd': true, 'c': true, 'C': true,
+	}
+	allowedShortVal := map[byte]bool{
+		'k': true, 't': true,
+	}
+
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		v := a.value
+		if !afterDash && v == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && (a.hasDynamic || a.hasDollarQuote) {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic argument %q before -- in sort.", a.raw), true
+		}
+		if afterDash || !strings.HasPrefix(v, "-") || v == "-" {
+			continue
+		}
+		if strings.HasPrefix(v, "--") {
+			if allowedLongBool[v] {
+				continue
+			}
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted sort flag %q.", v), true
+		}
+		flags := v[1:]
+		for j := 0; j < len(flags); j++ {
+			ch := flags[j]
+			if allowedShortBool[ch] {
+				continue
+			}
+			if allowedShortVal[ch] {
+				if j+1 < len(flags) {
+					break
+				}
+				if i+1 >= len(args) {
+					return fmt.Sprintf("Gentle ODD child safety blocked incomplete sort flag %q.", v), true
+				}
+				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+					return fmt.Sprintf("Gentle ODD child safety blocked dynamic value for sort flag %q.", v), true
+				}
+				i++
+				break
+			}
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted sort flag %q.", v), true
+		}
+	}
+	return "", false
+}
+
+func checkChildFindCommand(args []parsedWord) (string, bool) {
+	allowedBool := map[string]bool{
+		"-L": true, "-H": true, "-P": true,
+		"-not": true, "-and": true, "-or": true, "-a": true, "-o": true,
+		"-print": true, "-print0": true, "-prune": true, "-empty": true,
+	}
+	allowedVal := map[string]bool{
+		"-name": true, "-iname": true, "-path": true, "-ipath": true,
+		"-type": true, "-maxdepth": true, "-mindepth": true,
+		"-size": true, "-mtime": true, "-newer": true,
+		"-regex": true, "-iregex": true,
+	}
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic find argument %q.", a.raw), true
+		}
+		v := a.value
+		if !strings.HasPrefix(v, "-") {
+			continue
+		}
+		if allowedBool[v] {
+			continue
+		}
+		if allowedVal[v] {
+			if i+1 >= len(args) {
+				return fmt.Sprintf("Gentle ODD child safety blocked incomplete find primary %q.", v), true
+			}
+			if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+				return fmt.Sprintf("Gentle ODD child safety blocked dynamic find argument %q.", args[i+1].raw), true
+			}
+			i++
+			continue
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted find flag/primary %q.", v), true
+	}
+	return "", false
+}
+
+func checkChildCodesignCommand(args []parsedWord) (string, bool) {
+	allowedLong := map[string]bool{
+		"--verify":  true,
+		"--display": true,
+		"--verbose": true,
+		"--deep":    true,
+		"--strict":  true,
+	}
+
+	hasReadOnlyAction := false
+	afterDash := false
+	for _, a := range args {
+		v := a.value
+		if !afterDash && v == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && (a.hasDynamic || a.hasDollarQuote) {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic codesign argument %q.", a.raw), true
+		}
+		if afterDash || !strings.HasPrefix(v, "-") || v == "-" {
+			continue
+		}
+		if strings.HasPrefix(v, "--") {
+			if !allowedLong[v] {
+				return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted codesign flag %q.", v), true
+			}
+			if v == "--verify" || v == "--display" {
+				hasReadOnlyAction = true
+			}
+			continue
+		}
+		for _, ch := range v[1:] {
+			switch ch {
+			case 'v', 'd':
+				hasReadOnlyAction = true
+			default:
+				return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted codesign flag %q.", v), true
+			}
+		}
+	}
+	if !hasReadOnlyAction {
+		return "Gentle ODD child safety requires codesign --verify/-v or --display/-d.", true
+	}
+	return "", false
+}
+
+func checkChildSedCommand(args []parsedWord) (string, bool) {
+	hasScriptFlag := false
+	var scripts []parsedWord
+	var pos []parsedWord
+	afterDash := false
+	stopFlags := false
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		v := a.value
+		if !afterDash && v == "--" {
+			afterDash = true
+			stopFlags = true
+			continue
+		}
+		if !afterDash && (a.hasDynamic || a.hasDollarQuote) {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic sed argument %q.", a.raw), true
+		}
+		if !stopFlags && strings.HasPrefix(v, "-") && len(v) > 1 {
+			if strings.HasPrefix(v, "--") {
+				return fmt.Sprintf("Gentle ODD child safety blocked long sed flag %q.", v), true
+			}
+			flags := v[1:]
+			for k := 0; k < len(flags); k++ {
+				ch := flags[k]
+				switch ch {
+				case 'n', 'E', 'r':
+				case 'e':
+					hasScriptFlag = true
+					rest := flags[k+1:]
+					if rest != "" {
+						scripts = append(scripts, parsedWord{value: rest, raw: a.raw, hasDynamic: a.hasDynamic, hasDollarQuote: a.hasDollarQuote})
+					} else if i+1 < len(args) {
+						scripts = append(scripts, args[i+1])
+						i++
+					} else {
+						return "Gentle ODD child safety blocked incomplete sed -e invocation.", true
+					}
+					k = len(flags)
+				default:
+					return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted sed flag %q.", v), true
+				}
+			}
+			continue
+		}
+		stopFlags = true
+		pos = append(pos, a)
+	}
+
+	if !hasScriptFlag {
+		if len(pos) == 0 {
+			return "Gentle ODD child safety blocked sed without script expression.", true
+		}
+		scripts = append(scripts, pos[0])
+	}
+
+	for _, sc := range scripts {
+		if sc.hasDynamic || sc.hasDollarQuote {
+			return "Gentle ODD child safety blocked sed with dynamic script expansion.", true
+		}
+		if sedScriptHasWriteOrExec(sc.value) {
+			return "Gentle ODD child safety blocked sed write/execute script command (w/W/e).", true
+		}
+	}
+	return "", false
+}
+
+// sedScriptHasWriteOrExec scans sed expressions for w/W (file write) or e (command exec)
+// commands or s///w / s///e flags, while ignoring literal characters inside regexes and replacements.
+func sedScriptHasWriteOrExec(script string) bool {
+	n := len(script)
+	i := 0
+	for i < n {
+		for i < n {
+			c := script[i]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '{' || c == '}' || c == ',' || c == '!' || c == '$' || (c >= '0' && c <= '9') {
+				i++
+				continue
+			}
+			if c == '/' || (c == '\\' && i+1 < n) {
+				var delim byte
+				if c == '/' {
+					delim = '/'
+					i++
+				} else {
+					delim = script[i+1]
+					i += 2
+				}
+				if !skipSedDelimited(&i, script, delim, true) {
+					return true
+				}
+				continue
+			}
+			break
+		}
+		if i >= n {
+			break
+		}
+		cmd := script[i]
+		i++
+		switch cmd {
+		case '#':
+			for i < n && script[i] != '\n' {
+				i++
+			}
+		case 'w', 'W', 'e':
+			return true
+		case 's', 'y':
+			if i >= n {
+				return true
+			}
+			delim := script[i]
+			i++
+			if !skipSedDelimited(&i, script, delim, cmd == 's') {
+				return true
+			}
+			if !skipSedDelimited(&i, script, delim, false) {
+				return true
+			}
+			if cmd == 's' {
+				for i < n && script[i] != ';' && script[i] != '\n' && script[i] != '}' {
+					fl := script[i]
+					if fl == 'w' || fl == 'W' || fl == 'e' {
+						return true
+					}
+					i++
+				}
+			}
+		case 'a', 'i', 'c':
+			for i < n {
+				if script[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if script[i] == '\n' {
+					i++
+					break
+				}
+				i++
+			}
+		case ':', 'b', 't', 'T', 'r', 'R':
+			for i < n && script[i] != ';' && script[i] != '\n' && script[i] != '}' {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+func skipSedDelimited(pos *int, s string, delim byte, allowCharClass bool) bool {
+	n := len(s)
+	inClass := false
+	for *pos < n {
+		c := s[*pos]
+		if !inClass && c == '\\' && *pos+1 < n {
+			*pos += 2
+			continue
+		}
+		if allowCharClass {
+			if c == '[' && !inClass {
+				inClass = true
+				*pos++
+				if *pos < n && s[*pos] == '^' {
+					*pos++
+				}
+				if *pos < n && s[*pos] == ']' {
+					*pos++
+				}
+				continue
+			}
+			if inClass && c == '[' && *pos+1 < n && (s[*pos+1] == ':' || s[*pos+1] == '=' || s[*pos+1] == '.') {
+				kind := s[*pos+1]
+				closeIdx := *pos + 2
+				closed := false
+				for closeIdx+1 < n {
+					if s[closeIdx] == kind && s[closeIdx+1] == ']' {
+						*pos = closeIdx + 2
+						closed = true
+						break
+					}
+					closeIdx++
+				}
+				if !closed {
+					return false
+				}
+				continue
+			}
+			if c == ']' && inClass {
+				inClass = false
+				*pos++
+				continue
+			}
+		}
+		if !inClass && c == delim {
+			*pos++
+			return true
+		}
+		*pos++
+	}
+	return false
+}
+
+func checkChildGitCommand(args []parsedWord) (string, bool) {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic global git argument %q.", a.raw), true
+		}
+		v := a.value
+		if v == "-C" {
+			if i+1 >= len(args) || args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+				return "Gentle ODD child safety blocked ambiguous git -C flag.", true
+			}
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(v, "-C") && len(v) > 2 {
+			i++
+			continue
+		}
+		if v == "--no-pager" || v == "-P" || v == "--literal-pathspecs" || v == "--no-optional-locks" || v == "--version" || v == "-v" || v == "--help" || v == "-h" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(v, "-") {
+			return fmt.Sprintf("Gentle ODD child safety blocked global git flag %q.", v), true
+		}
+		break
+	}
+	if i >= len(args) {
+		if len(args) > 0 && (args[len(args)-1].value == "--version" || args[len(args)-1].value == "-v" || args[len(args)-1].value == "--help" || args[len(args)-1].value == "-h") {
+			return "", false
+		}
+		return "Gentle ODD child safety blocked git without read-only subcommand.", true
+	}
+	sub := args[i].value
+	rest := args[i+1:]
+
+	afterDash := false
+	for _, a := range rest {
+		v := a.value
+		if !afterDash && v == "--" {
+			afterDash = true
+			continue
+		}
+		if afterDash {
+			continue
+		}
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic git flag/argument %q.", a.raw), true
+		}
+		if v == "--ext-diff" || v == "--textconv" || matchesLongOptOrPrefix(v, "--output", "--o") ||
+			v == "--upload-pack" || strings.HasPrefix(v, "--upload-pack=") ||
+			v == "--receive-pack" || strings.HasPrefix(v, "--receive-pack=") ||
+			v == "--exec" || strings.HasPrefix(v, "--exec=") ||
+			v == "--exec-path" || strings.HasPrefix(v, "--exec-path=") ||
+			v == "--git-dir" || strings.HasPrefix(v, "--git-dir=") ||
+			v == "--work-tree" || strings.HasPrefix(v, "--work-tree=") ||
+			v == "--config-env" || strings.HasPrefix(v, "--config-env=") ||
+			v == "-c" || (strings.HasPrefix(v, "-c") && len(v) > 2) {
+			return fmt.Sprintf("Gentle ODD child safety blocked git flag %q.", v), true
+		}
+	}
+
+	if gitSafeReadOnlySubcommands[sub] {
+		if sub == "grep" {
+			return checkChildGitGrepCommand(rest)
+		}
+		return "", false
+	}
+
+	switch sub {
+	case "symbolic-ref":
+		var pos []parsedWord
+		dash := false
+		for _, a := range rest {
+			v := a.value
+			if !dash && v == "--" {
+				dash = true
+				continue
+			}
+			if !dash && strings.HasPrefix(v, "-") && v != "-" {
+				switch v {
+				case "-q", "--quiet", "--short":
+				default:
+					return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted git symbolic-ref flag %q.", v), true
+				}
+				continue
+			}
+			pos = append(pos, a)
+		}
+		if len(pos) > 1 {
+			return "Gentle ODD child safety blocked mutating git symbolic-ref write.", true
+		}
+		return "", false
+
+	case "branch":
+		hasList := false
+		dash := false
+		for _, a := range rest {
+			v := a.value
+			if !dash && v == "--" {
+				dash = true
+				continue
+			}
+			if !dash && strings.HasPrefix(v, "-") {
+				switch v {
+				case "-l", "--list":
+					hasList = true
+				case "-a", "--all", "-r", "--remotes", "--show-current", "-v", "-vv", "--verbose", "--no-color", "--color":
+				default:
+					return fmt.Sprintf("Gentle ODD child safety blocked disallowed git branch flag %q.", v), true
+				}
+				continue
+			}
+			if !hasList {
+				return "Gentle ODD child safety blocked git branch positional creation/modification.", true
+			}
+		}
+		return "", false
+
+	case "tag":
+		if len(rest) == 0 {
+			return "", false
+		}
+		hasList := false
+		dash := false
+		for _, a := range rest {
+			v := a.value
+			if !dash && v == "--" {
+				dash = true
+				continue
+			}
+			if !dash && strings.HasPrefix(v, "-") {
+				if v == "-l" || v == "--list" {
+					hasList = true
+					continue
+				}
+				return fmt.Sprintf("Gentle ODD child safety blocked disallowed git tag flag %q.", v), true
+			}
+			if !hasList {
+				return "Gentle ODD child safety blocked git tag positional creation.", true
+			}
+		}
+		if !hasList {
+			return "Gentle ODD child safety requires git tag -l/--list for arguments.", true
+		}
+		return "", false
+
+	case "remote":
+		if len(rest) == 0 {
+			return "", false
+		}
+		if len(rest) == 1 && (rest[0].value == "-v" || rest[0].value == "--verbose") {
+			return "", false
+		}
+		if len(rest) == 2 && (rest[0].value == "show" || rest[0].value == "get-url") && !strings.HasPrefix(rest[1].value, "-") {
+			return "", false
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked mutating git remote %q.", rest[0].value), true
+
+	case "stash":
+		if len(rest) > 0 && (rest[0].value == "list" || rest[0].value == "show") {
+			return "", false
+		}
+		return "Gentle ODD child safety blocked mutating git stash command (only list/show allowed).", true
+
+	case "config":
+		return checkChildGitConfigCommand(rest)
+
+	default:
+		return fmt.Sprintf("Gentle ODD child safety blocked disallowed git subcommand %q.", "git "+sub), true
+	}
+}
+
+func checkChildGitGrepCommand(rest []parsedWord) (string, bool) {
+	allowedLongBool := map[string]bool{
+		"--line-number":         true,
+		"--ignore-case":         true,
+		"--files-with-matches":  true,
+		"--files-without-match": true,
+		"--count":               true,
+		"--word-regexp":         true,
+		"--invert-match":        true,
+		"--fixed-strings":       true,
+		"--extended-regexp":     true,
+		"--perl-regexp":         true,
+		"--no-index":            true,
+		"--untracked":           true,
+		"--cached":              true,
+		"--color":               true,
+		"--no-color":            true,
+		"--heading":             true,
+		"--break":               true,
+		"--show-function":       true,
+		"--name-only":           true,
+		"--full-name":           true,
+		"--quiet":               true,
+		"--only-matching":       true,
+	}
+	allowedShortBool := map[byte]bool{
+		'n': true, 'i': true, 'l': true, 'c': true, 'w': true, 'v': true,
+		'E': true, 'F': true, 'P': true, 'I': true, 'h': true, 'H': true,
+		'q': true, 's': true, 'L': true, 'o': true, 'z': true,
+	}
+	isDigits := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+
+	afterDash := false
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		v := a.value
+		if !afterDash && v == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && (a.hasDynamic || a.hasDollarQuote) {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic git grep argument %q.", a.raw), true
+		}
+		if afterDash || !strings.HasPrefix(v, "-") || v == "-" {
+			continue
+		}
+		if strings.HasPrefix(v, "--") {
+			if allowedLongBool[v] {
+				continue
+			}
+			if v == "--color=always" || v == "--color=never" || v == "--color=auto" {
+				continue
+			}
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted git grep flag %q.", v), true
+		}
+		flags := v[1:]
+		for j := 0; j < len(flags); j++ {
+			ch := flags[j]
+			if allowedShortBool[ch] {
+				continue
+			}
+			if ch == 'e' {
+				if j+1 < len(flags) {
+					break
+				}
+				if i+1 >= len(rest) {
+					return fmt.Sprintf("Gentle ODD child safety blocked incomplete git grep flag %q.", v), true
+				}
+				if rest[i+1].hasDynamic || rest[i+1].hasDollarQuote {
+					return fmt.Sprintf("Gentle ODD child safety blocked dynamic value for git grep flag %q.", v), true
+				}
+				i++
+				break
+			}
+			if ch == 'A' || ch == 'B' || ch == 'C' {
+				if j+1 < len(flags) {
+					if !isDigits(flags[j+1:]) {
+						return fmt.Sprintf("Gentle ODD child safety blocked non-numeric git grep context flag %q.", v), true
+					}
+					break
+				}
+				if i+1 >= len(rest) {
+					return fmt.Sprintf("Gentle ODD child safety blocked incomplete git grep flag %q.", v), true
+				}
+				if rest[i+1].hasDynamic || rest[i+1].hasDollarQuote || !isDigits(rest[i+1].value) {
+					return fmt.Sprintf("Gentle ODD child safety blocked invalid value for git grep flag %q.", v), true
+				}
+				i++
+				break
+			}
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted git grep flag %q.", v), true
+		}
+	}
+	return "", false
+}
+
+func checkChildGitConfigCommand(rest []parsedWord) (string, bool) {
+	readMode := ""
+	afterDash := false
+	posCount := 0
+	for j := 0; j < len(rest); j++ {
+		v := rest[j].value
+		if !afterDash && v == "--" {
+			afterDash = true
+			continue
+		}
+		if afterDash || !strings.HasPrefix(v, "-") || v == "-" {
+			posCount++
+			continue
+		}
+		switch v {
+		case "--get", "--get-all":
+			if readMode != "" && readMode != "get" {
+				return fmt.Sprintf("Gentle ODD child safety blocked conflicting git config flag %q.", v), true
+			}
+			readMode = "get"
+		case "--list", "-l":
+			if readMode != "" && readMode != "list" {
+				return fmt.Sprintf("Gentle ODD child safety blocked conflicting git config flag %q.", v), true
+			}
+			readMode = "list"
+		default:
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted git config flag %q.", v), true
+		}
+	}
+	if readMode == "" {
+		return "Gentle ODD child safety requires git config --get, --get-all, --list, or -l before --.", true
+	}
+	if readMode == "list" && posCount > 0 {
+		return "Gentle ODD child safety blocked positional arguments with git config --list.", true
+	}
+	if readMode == "get" && (posCount == 0 || posCount > 2) {
+		return "Gentle ODD child safety blocked git config --get with invalid positional argument count.", true
+	}
+	return "", false
+}
+
+func normalizeGoFlag(arg string) (name, val string, hasVal, isFlag, malformed bool) {
+	if !strings.HasPrefix(arg, "-") || len(arg) <= 1 || arg == "--" {
+		return "", "", false, false, false
+	}
+	s := arg[1:]
+	if strings.HasPrefix(s, "-") {
+		s = s[1:]
+	}
+	if strings.HasPrefix(s, "-") || s == "" {
+		return "", "", false, true, true
+	}
+	name, val, hasVal = strings.Cut(s, "=")
+	return name, val, hasVal, true, false
+}
+
+func checkChildGoCommand(args []parsedWord) (string, bool) {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic go flag %q.", a.raw), true
+		}
+		name, _, hasVal, isFlag, malformed := normalizeGoFlag(a.value)
+		if malformed {
+			return fmt.Sprintf("Gentle ODD child safety blocked malformed go flag %q.", a.value), true
+		}
+		if isFlag && name == "C" {
+			if hasVal {
+				i++
+				continue
+			}
+			if i+1 >= len(args) || args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+				return "Gentle ODD child safety blocked ambiguous go -C flag.", true
+			}
+			i += 2
+			continue
+		}
+		break
+	}
+	if i >= len(args) {
+		return "Gentle ODD child safety blocked go without allowed subcommand.", true
+	}
+	if args[i].hasDynamic || args[i].hasDollarQuote {
+		return fmt.Sprintf("Gentle ODD child safety blocked dynamic go subcommand %q.", args[i].raw), true
+	}
+	sub := args[i].value
+	rest := args[i+1:]
+
+	var boolFlags, valFlags map[string]bool
+	allowMod := false
+	switch sub {
+	case "test":
+		boolFlags = map[string]bool{
+			"v": true, "race": true, "benchmem": true, "short": true,
+			"json": true, "failfast": true, "n": true, "x": true, "cover": true,
+		}
+		valFlags = map[string]bool{
+			"count": true, "run": true, "skip": true, "bench": true, "benchtime": true,
+			"timeout": true, "shuffle": true, "parallel": true, "tags": true,
+			"covermode": true, "coverpkg": true,
+		}
+		allowMod = true
+	case "vet":
+		boolFlags = map[string]bool{"v": true, "n": true, "x": true, "json": true}
+		valFlags = map[string]bool{"tags": true}
+		allowMod = true
+	case "list":
+		boolFlags = map[string]bool{"m": true, "u": true, "all": true, "deps": true, "e": true, "json": true}
+		valFlags = map[string]bool{"f": true, "tags": true}
+		allowMod = true
+	case "version":
+		boolFlags = map[string]bool{"m": true, "v": true}
+	case "env":
+		boolFlags = map[string]bool{"json": true}
+	case "doc":
+		boolFlags = map[string]bool{"all": true, "c": true, "cmd": true, "short": true, "src": true, "u": true}
+	default:
+		return fmt.Sprintf("Gentle ODD child safety blocked disallowed go subcommand %q.", "go "+sub), true
+	}
+
+	for j := 0; j < len(rest); j++ {
+		a := rest[j]
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic go argument %q.", a.raw), true
+		}
+		if a.value == "--" {
+			return "Gentle ODD child safety blocked go -- pass-through flags.", true
+		}
+		name, val, hasVal, isFlag, malformed := normalizeGoFlag(a.value)
+		if malformed {
+			return fmt.Sprintf("Gentle ODD child safety blocked malformed go flag %q.", a.value), true
+		}
+		if !isFlag {
+			continue
+		}
+		if allowMod && name == "mod" {
+			modVal := val
+			if !hasVal {
+				if j+1 >= len(rest) {
+					return "Gentle ODD child safety blocked incomplete go -mod flag.", true
+				}
+				if rest[j+1].hasDynamic || rest[j+1].hasDollarQuote {
+					return fmt.Sprintf("Gentle ODD child safety blocked dynamic go -mod value %q.", rest[j+1].raw), true
+				}
+				modVal = rest[j+1].value
+				j++
+			}
+			if modVal != "readonly" {
+				return fmt.Sprintf("Gentle ODD child safety blocked go -mod=%s (only readonly allowed).", modVal), true
+			}
+			continue
+		}
+		if boolFlags != nil && boolFlags[name] {
+			if hasVal && val != "true" && val != "false" {
+				return fmt.Sprintf("Gentle ODD child safety blocked invalid boolean value on go flag %q.", a.value), true
+			}
+			continue
+		}
+		if valFlags != nil && valFlags[name] {
+			if !hasVal {
+				if j+1 >= len(rest) {
+					return fmt.Sprintf("Gentle ODD child safety blocked incomplete go flag %q.", a.value), true
+				}
+				if rest[j+1].hasDynamic || rest[j+1].hasDollarQuote {
+					return fmt.Sprintf("Gentle ODD child safety blocked dynamic value for go flag %q.", a.value), true
+				}
+				j++
+			}
+			continue
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted go %s flag %q.", sub, a.value), true
+	}
+	return "", false
+}
+
+func checkChildNodeCommand(args []parsedWord) (string, bool) {
+	if len(args) == 0 {
+		return "Gentle ODD child safety requires node --test, --check, --version, or -v.", true
+	}
+	for _, a := range args {
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic node argument %q.", a.raw), true
+		}
+		if strings.HasPrefix(a.value, "-") && strings.ContainsRune(a.value, '_') {
+			return fmt.Sprintf("Gentle ODD child safety blocked underscore node flag %q.", a.value), true
+		}
+	}
+
+	if len(args) == 1 && (args[0].value == "--version" || args[0].value == "-v") {
+		return "", false
+	}
+	if args[0].value == "--version" || args[0].value == "-v" {
+		return "Gentle ODD child safety blocked extra arguments with node --version/-v.", true
+	}
+
+	if args[0].value == "--check" {
+		if len(args) < 2 {
+			return "Gentle ODD child safety requires file path(s) for node --check.", true
+		}
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a.value, "-") {
+				return fmt.Sprintf("Gentle ODD child safety blocked extra flag %q with node --check.", a.value), true
+			}
+		}
+		return "", false
+	}
+
+	hasTestFlag := false
+	seenPositional := false
+	testBoolFlags := map[string]bool{
+		"--test":      true,
+		"--test-only": true,
+	}
+	testValFlags := map[string]bool{
+		"--test-name-pattern": true,
+		"--test-timeout":      true,
+		"--test-concurrency":  true,
+	}
+
+	for i := 0; i < len(args); i++ {
+		v := args[i].value
+		if seenPositional {
+			if strings.HasPrefix(v, "-") {
+				return fmt.Sprintf("Gentle ODD child safety blocked flag %q after positional argument in node.", v), true
+			}
+			continue
+		}
+		if v == "--" {
+			if !hasTestFlag {
+				return "Gentle ODD child safety requires node --test, --check, --version, or -v.", true
+			}
+			seenPositional = true
+			continue
+		}
+		if !strings.HasPrefix(v, "-") {
+			if !hasTestFlag {
+				return "Gentle ODD child safety requires node --test, --check, --version, or -v.", true
+			}
+			seenPositional = true
+			continue
+		}
+		opt, _, hasEq := strings.Cut(v, "=")
+		if testBoolFlags[opt] {
+			if hasEq {
+				return fmt.Sprintf("Gentle ODD child safety blocked unexpected value on node flag %q.", v), true
+			}
+			if opt == "--test" {
+				hasTestFlag = true
+			}
+			continue
+		}
+		if testValFlags[opt] {
+			if !hasEq {
+				if i+1 >= len(args) {
+					return fmt.Sprintf("Gentle ODD child safety blocked incomplete node flag %q.", v), true
+				}
+				i++
+			}
+			continue
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted node flag %q.", v), true
+	}
+
+	if !hasTestFlag {
+		return "Gentle ODD child safety requires node --test, --check, --version, or -v.", true
+	}
+	return "", false
+}
+
+func checkChildPkgMgrCommand(head string, args []parsedWord) (string, bool) {
+	if len(args) == 0 {
+		return fmt.Sprintf("Gentle ODD child safety blocked bare %s invocation.", head), true
+	}
+	for _, a := range args {
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic %s argument %q.", head, a.raw), true
+		}
+	}
+
+	checkRemaining := func(rest []parsedWord, allowTestPassThrough bool) (string, bool) {
+		afterDash := false
+		for i := 0; i < len(rest); i++ {
+			v := rest[i].value
+			if !afterDash && v == "--" {
+				if !allowTestPassThrough {
+					return fmt.Sprintf("Gentle ODD child safety blocked -- pass-through on %s %s.", head, args[0].value), true
+				}
+				afterDash = true
+				continue
+			}
+			if !afterDash {
+				if v == "-s" || v == "--silent" {
+					continue
+				}
+				if strings.HasPrefix(v, "-") {
+					return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted %s flag %q.", head, v), true
+				}
+				if !allowTestPassThrough {
+					return fmt.Sprintf("Gentle ODD child safety blocked extra %s argument %q.", head, v), true
+				}
+				continue
+			}
+			if strings.HasPrefix(v, "-") {
+				if reason, blocked := checkChildTestRunnerFlags(head, rest[i:]); blocked {
+					return reason, true
+				}
+				break
+			}
+		}
+		return "", false
+	}
+
+	switch args[0].value {
+	case "--version", "-v":
+		if len(args) != 1 {
+			return fmt.Sprintf("Gentle ODD child safety blocked extra arguments on %s %s.", head, args[0].value), true
+		}
+		return "", false
+	case "ls", "list":
+		return checkRemaining(args[1:], false)
+	case "test":
+		return checkRemaining(args[1:], true)
+	case "run":
+		if len(args) >= 2 {
+			switch args[1].value {
+			case "test", "lint", "typecheck", "check":
+				return checkRemaining(args[2:], args[1].value == "test")
+			}
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s run script (only test/lint/typecheck/check allowed).", head), true
+	default:
+		return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s subcommand %q.", head, args[0].value), true
+	}
+}
+
+func checkChildCargoCommand(args []parsedWord) (string, bool) {
+	if len(args) == 0 {
+		return "Gentle ODD child safety blocked bare cargo invocation.", true
+	}
+	for _, a := range args {
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic cargo argument %q.", a.raw), true
+		}
+	}
+	switch args[0].value {
+	case "--version":
+		if len(args) != 1 {
+			return "Gentle ODD child safety blocked extra arguments on cargo --version.", true
+		}
+		return "", false
+	case "test", "check", "clippy", "metadata":
+	default:
+		return fmt.Sprintf("Gentle ODD child safety blocked disallowed cargo subcommand %q.", args[0].value), true
+	}
+
+	allowedBool := map[string]bool{
+		"--all-targets":         true,
+		"--workspace":           true,
+		"--lib":                 true,
+		"--bins":                true,
+		"--tests":               true,
+		"--quiet":               true,
+		"-q":                    true,
+		"--verbose":             true,
+		"-v":                    true,
+		"--release":             true,
+		"--no-default-features": true,
+		"--all-features":        true,
+		"--locked":              true,
+		"--offline":             true,
+		"--frozen":              true,
+		"--nocapture":           true,
+	}
+	allowedVal := map[string]bool{
+		"--package":        true,
+		"-p":               true,
+		"--features":       true,
+		"--format-version": true,
+	}
+
+	afterDash := false
+	for i := 1; i < len(args); i++ {
+		v := args[i].value
+		if !afterDash && v == "--" {
+			afterDash = true
+			continue
+		}
+		if afterDash {
+			if strings.HasPrefix(v, "-") && v != "--nocapture" {
+				return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted cargo pass-through flag %q.", v), true
+			}
+			continue
+		}
+		if !strings.HasPrefix(v, "-") {
+			continue
+		}
+		opt, _, hasEq := strings.Cut(v, "=")
+		if allowedBool[opt] {
+			if hasEq {
+				return fmt.Sprintf("Gentle ODD child safety blocked unexpected value on cargo flag %q.", v), true
+			}
+			continue
+		}
+		if allowedVal[opt] {
+			if !hasEq {
+				if i+1 >= len(args) {
+					return fmt.Sprintf("Gentle ODD child safety blocked incomplete cargo flag %q.", v), true
+				}
+				i++
+			}
+			continue
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted cargo flag %q.", v), true
+	}
+	return "", false
+}
+
+func checkChildTestRunnerFlags(head string, args []parsedWord) (string, bool) {
+	allowedBool := map[string]bool{
+		"-v": true, "-q": true, "-x": true, "-s": true,
+		"--verbose": true, "--quiet": true, "--run": true,
+		"--no-coverage": true, "--bail": true, "--version": true,
+	}
+	allowedVal := map[string]bool{
+		"-k": true, "-g": true,
+		"--tb": true, "--maxfail": true, "--grep": true, "--filter": true,
+	}
+
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		v := a.value
+		if !afterDash && v == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && (a.hasDynamic || a.hasDollarQuote) {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic %s argument %q.", head, a.raw), true
+		}
+		if !strings.HasPrefix(v, "-") {
+			continue
+		}
+		if afterDash {
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted %s flag %q after --.", head, v), true
+		}
+		opt, _, hasEq := strings.Cut(v, "=")
+		if allowedBool[opt] {
+			if hasEq {
+				return fmt.Sprintf("Gentle ODD child safety blocked unexpected value on %s flag %q.", head, v), true
+			}
+			continue
+		}
+		if allowedVal[opt] {
+			if !hasEq {
+				if i+1 >= len(args) {
+					return fmt.Sprintf("Gentle ODD child safety blocked incomplete %s flag %q.", head, v), true
+				}
+				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+					return fmt.Sprintf("Gentle ODD child safety blocked dynamic value for %s flag %q.", head, v), true
+				}
+				i++
+			}
+			continue
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted %s flag %q.", head, v), true
+	}
+	return "", false
+}
+
+func checkChildTestRunnerCommand(head string, args []parsedWord) (string, bool) {
+	return checkChildTestRunnerFlags(head, args)
+}
+
+func checkChildTscCommand(args []parsedWord) (string, bool) {
+	hasNoEmit := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic tsc argument %q.", a.raw), true
+		}
+		v := a.value
+		switch {
+		case v == "--noEmit":
+			hasNoEmit = true
+		case v == "-p" || v == "--project":
+			if i+1 >= len(args) {
+				return fmt.Sprintf("Gentle ODD child safety blocked incomplete tsc %s flag.", v), true
+			}
+			if args[i+1].hasDynamic || args[i+1].hasDollarQuote || strings.HasPrefix(args[i+1].value, "-") {
+				return fmt.Sprintf("Gentle ODD child safety blocked invalid tsc %s project path %q.", v, args[i+1].raw), true
+			}
+			i++
+		case strings.HasPrefix(v, "--project=") && len(v) > len("--project="):
+		default:
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted tsc argument/flag %q.", v), true
+		}
+	}
+	if !hasNoEmit {
+		return "Gentle ODD child safety requires tsc --noEmit.", true
+	}
+	return "", false
+}
+
+func checkChildAgyCommand(args []parsedWord) (string, bool) {
+	for _, a := range args {
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic agy argument %q.", a.raw), true
+		}
+	}
+	if len(args) == 1 && (args[0].value == "version" || args[0].value == "--version") {
+		return "", false
+	}
+	if len(args) >= 1 && args[0].value == "models" {
+		if len(args) == 1 || (len(args) == 2 && args[1].value == "--json") {
+			return "", false
+		}
+		return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted agy models argument %q.", args[1].value), true
+	}
+	if len(args) >= 2 && args[0].value == "plugin" && args[1].value == "validate" {
+		posCount := 0
+		for _, a := range args[2:] {
+			v := a.value
+			if v == "--strict" || v == "--json" {
+				continue
+			}
+			if strings.HasPrefix(v, "-") {
+				return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted agy plugin validate flag %q.", v), true
+			}
+			posCount++
+			if posCount > 1 {
+				return "Gentle ODD child safety blocked extra positional arguments in agy plugin validate.", true
+			}
+		}
+		return "", false
+	}
+	return "Gentle ODD child safety blocked disallowed agy subcommand (only plugin validate, models, version, --version allowed).", true
 }

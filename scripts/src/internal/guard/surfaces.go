@@ -2,6 +2,7 @@ package guard
 
 import (
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -67,7 +68,10 @@ func ResolveRepoRelative(repoRoot, targetPath string) (string, error) {
 	} else {
 		absTarget = filepath.Join(absRoot, targetPath)
 	}
-	absTarget = resolveDeepestSymlink(absTarget)
+	absTarget, err = resolveDeepestSymlink(absTarget)
+	if err != nil {
+		return "", err
+	}
 
 	rel, err := filepath.Rel(absRoot, absTarget)
 	if err != nil {
@@ -80,19 +84,39 @@ func ResolveRepoRelative(repoRoot, targetPath string) (string, error) {
 	return rel, nil
 }
 
-func resolveDeepestSymlink(target string) string {
+func resolveDeepestSymlink(target string) (string, error) {
 	cur := filepath.Clean(target)
 	var tail []string
+	hops := 0
 	for {
 		if eval, err := filepath.EvalSymlinks(cur); err == nil {
 			for i := len(tail) - 1; i >= 0; i-- {
 				eval = filepath.Join(eval, tail[i])
 			}
-			return eval
+			return eval, nil
+		}
+		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > 40 {
+				return "", fmt.Errorf("too many levels of symbolic links resolving %q", target)
+			}
+			linkTarget, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", fmt.Errorf("readlink %q: %w", cur, rerr)
+			}
+			if !filepath.IsAbs(linkTarget) {
+				baseDir := filepath.Dir(cur)
+				if evalDir, dErr := filepath.EvalSymlinks(baseDir); dErr == nil {
+					baseDir = evalDir
+				}
+				linkTarget = filepath.Join(baseDir, linkTarget)
+			}
+			cur = filepath.Clean(linkTarget)
+			continue
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return filepath.Clean(target)
+			return filepath.Clean(target), nil
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent

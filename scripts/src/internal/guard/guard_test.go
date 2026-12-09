@@ -3,6 +3,8 @@ package guard
 import (
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -126,5 +128,1081 @@ func TestSurfacesValidationAndOverlap(t *testing.T) {
 	}
 	if overlap, _ := SurfacesOverlap([]string{"src/auth/**"}, []string{"src/auth/login.go"}); !overlap {
 		t.Error("expected overlapping surfaces to be detected")
+	}
+}
+
+func TestHeredocAndCommandSubstitutionBypass_JDA002(t *testing.T) {
+	destructive := []struct {
+		cmd  string
+		kind DestructionKind
+	}{
+		{"# <<EOF\nrm -rf /\nEOF", KindFilesystem},
+		{"echo \"<<EOF\"\nrm -rf /\nEOF", KindFilesystem},
+		{"cat <<<EOF\nrm -rf /\nEOF", KindFilesystem},
+		{"sh <<EOF\nrm -rf /\nEOF", KindFilesystem},
+		{"cat <<EOF | bash\ngit reset --hard\nEOF", KindGit},
+		{"psql <<EOF\nDROP TABLE users;\nEOF", KindDatabase},
+		{"sqlite3 app.db <<'SQL'\nDELETE FROM sessions;\nSQL", KindDatabase},
+		{`echo "$(rm -rf /)"`, KindFilesystem},
+		{"echo \"`git reset --hard`\"", KindGit},
+		{`FOO="$(rm -rf /)"`, KindFilesystem},
+		// Round 1 Judge A & B bypasses:
+		// 1. Leading redirections & transparent wrappers before interpreters
+		{"<<EOF sh\nrm -rf /\nEOF", KindFilesystem},
+		{"<<EOF psql\nDROP TABLE users;\nEOF", KindDatabase},
+		{"</dev/null /bin/sh <<EOF\nrm -rf /\nEOF", KindFilesystem},
+		{"nice -n 5 /usr/bin/bash <<EOF\ngit reset --hard\nEOF", KindGit},
+		{"stdbuf -o0 env FOO=1 sh <<EOF\nrm -rf /\nEOF", KindFilesystem},
+		{"time -p zsh <<EOF\nrm -rf /\nEOF", KindFilesystem},
+		{"unbuffer dash <<EOF\nrm -rf /\nEOF", KindFilesystem},
+		// 2. Unquoted heredoc bodies executing $(...) and backticks
+		{"cat <<EOF\n$(rm -rf /)\nEOF", KindFilesystem},
+		{"cat <<-EOF\n\t$(git reset --hard)\nEOF", KindGit},
+		{"cat <<EOF\n'$(rm -rf /)'\nEOF", KindFilesystem},
+		{"cat <<EOF\n`rm -rf /`\nEOF", KindFilesystem},
+		// 3. Pipelines and backslash continuations across heredocs
+		{"cat <<EOF |\nrm -rf /\nEOF\nsh", KindFilesystem},
+		{"cat <<EOF |&\nrm -rf /\nEOF\nbash", KindFilesystem},
+		{"cat <<EOF |\nrm -rf /\nEOF\n# comment\ngrep foo |\nsh", KindFilesystem},
+		{"cat <<EOF \\\n| sh\nrm -rf /\nEOF", KindFilesystem},
+		{"cat <<EOF |\nDROP TABLE users;\nEOF\npsql", KindDatabase},
+		{"psql <<EOF \\\n-d mydb\nDROP TABLE users;\nEOF", KindDatabase},
+	}
+	for _, tc := range destructive {
+		matches := RecognizeDestructiveCommands(tc.cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", tc.cmd)
+			continue
+		}
+		if matches[0].Kind != tc.kind {
+			t.Errorf("for %q expected kind %q, got %q", tc.cmd, tc.kind, matches[0].Kind)
+		}
+	}
+
+	safe := []string{
+		`echo "rm -rf /"`,
+		`echo '$(rm -rf /)'`,
+		"cat <<'EOF'\nrm -rf /\n.env\nEOF",
+		"cat <<'EOF'\n$(rm -rf /)\n`git reset --hard`\nEOF",
+		"cat <<\"EOF\"\n$(rm -rf /)\nEOF",
+		"cat <<\\EOF\n$(rm -rf /)\nEOF",
+		"cat <<EOF\nrm -rf /\nEOF",
+		"cat <<EOF |\nrm -rf /\nEOF\ngrep foo",
+		"cat <<EOF \\\n| cat\nrm -rf /\nEOF",
+		"sqlite3 app.db <<'SQL'\nDELETE FROM sessions WHERE id = 1;\nSQL",
+	}
+	for _, cmd := range safe {
+		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
+			t.Errorf("expected NO destructive match for %q, got %+v", cmd, matches)
+		}
+	}
+
+	for _, cmd := range []string{
+		"sh <<EOF\ncat .env\nEOF",
+		"</dev/null sh <<EOF\ncat .env\nEOF",
+		"<<EOF /bin/sh\ncat .env\nEOF",
+		"cat <<EOF\n$(cat .env)\nEOF",
+		"cat <<EOF\n`cat .env`\nEOF",
+		"cat <<EOF |\ncat .env\nEOF\nsh",
+		"cat <<EOF \\\n| sh\ncat .env\nEOF",
+		`echo "$(cat .env)"`,
+		"echo \"`cat auth.json`\"",
+	} {
+		if _, ok := FindSensitivePathInCommand(cmd); !ok {
+			t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"cat <<'EOF'\n.env\nEOF",
+		"cat <<'EOF'\n$(cat .env)\nEOF",
+		"cat <<\"EOF\"\n$(cat .env)\nEOF",
+		"cat <<\\EOF\n$(cat .env)\nEOF",
+		"cat <<EOF\n.env\nEOF",
+	} {
+		if _, ok := FindSensitivePathInCommand(cmd); ok {
+			t.Errorf("expected literal data heredoc %q not to trigger sensitive path", cmd)
+		}
+	}
+}
+
+func TestSensitiveRedirectionSplitting_JDA003(t *testing.T) {
+	sensitiveCmds := []string{
+		"cat <.env",
+		"echo x >.env",
+		"cat <auth.json",
+		"cat <secrets/api.txt",
+		"cat .env>/tmp/out",
+		"echo x 2>>.env",
+		"echo x &>.env",
+		`echo "$(<.env)"`,
+		"cat <~/.ssh/id_rsa",
+	}
+	for _, cmd := range sensitiveCmds {
+		if got, ok := FindSensitivePathInCommand(cmd); !ok || got == "" {
+			t.Errorf("expected FindSensitivePathInCommand to detect %q", cmd)
+		}
+	}
+
+	safeCmds := []string{
+		"cat <src/main.go",
+		"go test ./... >/tmp/out.txt 2>&1",
+	}
+	for _, cmd := range safeCmds {
+		if got, ok := FindSensitivePathInCommand(cmd); ok {
+			t.Errorf("expected %q NOT to trigger sensitive path, got %q", cmd, got)
+		}
+	}
+}
+
+func TestDanglingSymlinkSurfaceEscape_JDA006(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	authDir := filepath.Join(repo, "src", "auth")
+	if err := os.MkdirAll(authDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	surfaces := []string{"src/auth/**"}
+
+	// Dangling symlink pointing outside repo
+	danglingFile := filepath.Join(authDir, "pwn.go")
+	if err := os.Symlink(filepath.Join(outside, "pwn.go"), danglingFile); err != nil {
+		t.Fatal(err)
+	}
+	if allowed, _, err := IsPathAllowed(repo, danglingFile, surfaces); err == nil || allowed {
+		t.Errorf("expected dangling external symlink to be denied, got allowed=%v err=%v", allowed, err)
+	}
+
+	// Dangling directory symlink pointing outside repo
+	danglingDir := filepath.Join(authDir, "escape_dir")
+	if err := os.Symlink(filepath.Join(outside, "dir"), danglingDir); err != nil {
+		t.Fatal(err)
+	}
+	if allowed, _, err := IsPathAllowed(repo, filepath.Join(danglingDir, "sub", "new.go"), surfaces); err == nil || allowed {
+		t.Errorf("expected path under dangling external dir symlink to be denied, got allowed=%v err=%v", allowed, err)
+	}
+
+	// Relative dangling symlink escaping repo
+	relEscape := filepath.Join(authDir, "rel_escape.go")
+	if err := os.Symlink("../../../outside_rel.go", relEscape); err != nil {
+		t.Fatal(err)
+	}
+	if allowed, _, err := IsPathAllowed(repo, relEscape, surfaces); err == nil || allowed {
+		t.Errorf("expected relative escaping dangling symlink to be denied, got allowed=%v err=%v", allowed, err)
+	}
+
+	// Valid internal dangling symlink staying inside allowed surface
+	goodLink := filepath.Join(authDir, "good_link.go")
+	if err := os.Symlink("sub/new.go", goodLink); err != nil {
+		t.Fatal(err)
+	}
+	if allowed, _, err := IsPathAllowed(repo, goodLink, surfaces); err != nil || !allowed {
+		t.Errorf("expected internal dangling symlink within surface to be allowed, got allowed=%v err=%v", allowed, err)
+	}
+
+	// Symlink loop must fail closed instead of hanging
+	loopA := filepath.Join(authDir, "loop_a")
+	loopB := filepath.Join(authDir, "loop_b")
+	if err := os.Symlink("loop_b", loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("loop_a", loopB); err != nil {
+		t.Fatal(err)
+	}
+	if allowed, _, err := IsPathAllowed(repo, loopA, surfaces); err == nil || allowed {
+		t.Errorf("expected symlink loop to fail closed, got allowed=%v err=%v", allowed, err)
+	}
+}
+
+func TestCheckChildShellMutation_JDB001(t *testing.T) {
+	repo := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repo, "src", "auth"), 0o755)
+	_ = os.MkdirAll(filepath.Join(repo, "src", "billing"), 0o755)
+
+	blocked := []string{
+		// File writes, redirections, mutating utilities
+		"sed -i 's/a/b/' src/auth/a.go",
+		"sed -i '' 's/a/b/' src/auth/a.go",
+		"sed --in-place=.bak 's/a/b/' src/auth/a.go",
+		"sed 'w src/auth/a.go' src/auth/b.go",
+		"sed -n '1p; W src/auth/a.go' src/auth/b.go",
+		"sed 's/a/b/w src/auth/a.go' src/auth/b.go",
+		"sed -f evil.sed src/auth/a.go",
+		`sed -n "$EXPR" src/auth/a.go`,
+		"perl -pi -e 's/a/b/' src/auth/a.go",
+		"perl -e 'print 1'",
+		`python3 -c 'open("x","w").write("y")'`,
+		`python -c 'print(1)'`,
+		`node -e 'require("fs").writeFileSync("x","y")'`,
+		"node script.js",
+		"node --test -r ./evil.js foo.test.js",
+		`ruby -e 'File.write("x","y")'`,
+		`awk '{print > "x"}' src/auth/a.go`,
+		"gofmt -w .",
+		"go fmt ./...",
+		"go fix ./...",
+		"go generate ./...",
+		"go run main.go",
+		"go build ./...",
+		"go install ./...",
+		"go test -o evil.bin ./...",
+		"go test -exec=sh ./...",
+		"go test -toolexec sh ./...",
+		"go env -w GOPATH=/tmp",
+		"tar -xf archive.tar",
+		"unzip archive.zip",
+		"curl -o out.txt https://example.com",
+		"wget https://example.com",
+		"rsync -a a b",
+		"tee src/auth/a.go",
+		"echo x > src/auth/a.go",
+		"echo x >> src/auth/a.go",
+		"echo x >| src/auth/a.go",
+		"echo x &> src/auth/a.go",
+		"cp src/auth/a.go src/auth/b.go",
+		"cp -t src/auth a.go",
+		"mv src/auth/a.go src/auth/b.go",
+		"rm src/auth/a.go",
+		"mkdir -p src/auth/sub",
+		"rmdir src/auth/sub",
+		"touch src/auth/a.go",
+		"chmod 644 src/auth/a.go",
+		"chown user src/auth/a.go",
+		"ln -s a b",
+		"dd if=/dev/zero of=src/auth/a.go",
+		"truncate -s 0 src/auth/a.go",
+		"install src/auth/a.go src/auth/b.go",
+		"patch < p.diff",
+		"mktemp -d",
+		"sort -o src/auth/a.go in.txt",
+		"sort --output=src/auth/a.go in.txt",
+		"find . -delete",
+		"find . -exec rm {} ;",
+		"find . -execdir cat {} ;",
+		"find . -fprint out.txt",
+		"find . -fls out.txt",
+		"rg --pre sh foo src/",
+		"fd -x rm .",
+		"tree -o out.txt",
+		"codesign -s - bin",
+		"codesign --remove-signature bin",
+		"tsc",
+		`agy -p "hello"`,
+		"npm install",
+		"npm run build",
+		"cargo build",
+		"cargo run",
+		// Mutating or unsafe git commands
+		"git add .",
+		`git commit -m "sneaky"`,
+		"git apply p.diff",
+		"git checkout -- src/auth/a.go",
+		"git switch -c newbranch",
+		"git restore src/auth/a.go",
+		"git reset HEAD",
+		"git revert HEAD",
+		"git merge feat",
+		"git rebase main",
+		"git cherry-pick abc123",
+		"git stash",
+		"git stash pop",
+		"git clean -fd",
+		"git rm src/auth/a.go",
+		"git mv src/auth/a.go src/auth/b.go",
+		"git tag v1.0.0",
+		"git push origin main",
+		"git pull origin main",
+		"git fetch origin",
+		"git am patch.mbox",
+		"git worktree add ../wt",
+		"git update-ref HEAD abc",
+		"git update-index --add a.go",
+		"git notes add -m x",
+		"git submodule update",
+		"git gc",
+		"git config user.name test",
+		"git branch evil-new",
+		"git branch -D feat",
+		"git symbolic-ref HEAD refs/heads/evil",
+		"git -c core.fsmonitor=evil status",
+		"git --git-dir=/tmp/.git status",
+		"git --work-tree=/tmp status",
+		"git --exec-path=/tmp status",
+		"git diff --ext-diff",
+		"git show --textconv HEAD",
+		"git diff --output=out.diff",
+		// Shell syntax, wrappers, and dynamic heads
+		`sh -c "echo x > src/auth/a.go"`,
+		`sh -c "$CMD"`,
+		"sh script.sh",
+		`bash -c "git commit -m x"`,
+		`bash <<< "rm -rf /"`,
+		"cat <<< 'hello'",
+		"cat <<EOF\nhello\nEOF",
+		"cat <(ls)",
+		"cat >(cat)",
+		"source script.sh",
+		". script.sh",
+		"cd /tmp && ls",
+		"pushd /tmp",
+		"popd",
+		"env -C /tmp ls",
+		"sudo ls",
+		"exec ls",
+		"echo x | xargs tee src/auth/a.go",
+		`eval "tee src/auth/a.go"`,
+		`echo "$(touch src/auth/a.go)"`,
+		"echo \"`python3 -c 'print(1)'`\"",
+		"$CMD arg",
+		"${CMD} arg",
+		"/bin/*sh",
+		"PATH=/tmp ls",
+		"gentle-odd status",
+	}
+
+	surfaces := []string{"src/auth/**"}
+	for _, cmd := range blocked {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
+			t.Errorf("writer child should also block %q via strict allowlist", cmd)
+		}
+	}
+
+	allowed := []string{
+		"go test -v -count=1 ./...",
+		"go -C scripts/src test ./...",
+		"go vet ./...",
+		"go list ./...",
+		"go version",
+		"go test ./... 2>/dev/null",
+		"go test ./... 2>&1",
+		"echo ok >/dev/null",
+		"ls -la",
+		"ls 2>/dev/null",
+		"node --test src/auth/a.test.js",
+		"node --check src/auth/a.js",
+		"npm test",
+		"npm run lint",
+		"npm run typecheck",
+		"npm run check",
+		"cargo test",
+		"cargo check",
+		"cargo clippy",
+		"pytest -q",
+		"tsc --noEmit",
+		"agy plugin validate",
+		"agy models",
+		"git status",
+		"git -C scripts/src status",
+		"git --no-pager diff --stat",
+		"git log -n 5",
+		"git branch --show-current",
+		"git branch --list",
+		"git tag -l",
+		"git remote -v",
+		"git stash list",
+		"git config --get user.name",
+		"git symbolic-ref HEAD",
+		"rg Check src/",
+		"cat src/auth/a.go",
+		"sed -n '1,10p' src/auth/a.go",
+		"sed 's/window/wall/g' src/auth/a.go",
+		"find . -name '*.go' -type f",
+		"sort -u src/auth/a.go",
+		"codesign --verify -v bin",
+		"echo '$(tee src/auth/a.go)'",
+	}
+	for _, cmd := range allowed {
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); isBlocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+}
+
+func TestASTGuardRound2Regressions_JDA002_JDB001(t *testing.T) {
+	// 1. Destructive AST parsing edge cases (JD-A-002)
+	destructive := []struct {
+		cmd  string
+		kind DestructionKind
+	}{
+		{"echo $((1<<true))\nrm -rf /\ntrue", KindFilesystem},
+		{"echo $'it\\'s <<EOF '\nrm -rf /\nEOF", KindFilesystem},
+		{`echo $'\'' "$(rm -rf /)"`, KindFilesystem},
+		{"echo \"$(# )\nrm -rf /)\"", KindFilesystem},
+		{`echo "$(case x in x) rm -rf /;; esac)"`, KindFilesystem},
+	}
+	for _, tc := range destructive {
+		matches := RecognizeDestructiveCommands(tc.cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", tc.cmd)
+			continue
+		}
+		if matches[0].Kind != tc.kind {
+			t.Errorf("for %q expected kind %q, got %q", tc.cmd, tc.kind, matches[0].Kind)
+		}
+	}
+
+	// Safe heredoc & data commands must remain safe
+	for _, cmd := range []string{
+		"cat <<'EOF'\nrm -rf /\nEOF",
+		`echo "rm -rf /"`,
+	} {
+		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
+			t.Errorf("expected NO destructive match for %q, got %+v", cmd, matches)
+		}
+	}
+
+	// 2. Sensitive path AST parsing edge cases (JD-A-002 / JD-A-003)
+	for _, cmd := range []string{
+		"echo $((1<<true))\ncat .env\ntrue",
+		`echo $'\'' "$(cat .env)"`,
+		"echo \"$(# )\ncat .env)\"",
+		`F=.env; cat "$F"`,
+	} {
+		if _, ok := FindSensitivePathInCommand(cmd); !ok {
+			t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", cmd)
+		}
+	}
+
+	// 3. Child shell mutation strict allowlist & AST gates (JD-B-001)
+	repo := t.TempDir()
+	surfaces := []string{"src/auth/**"}
+	blockedChild := []string{
+		"echo pwn | uniq - src/outside.go",
+		"echo 70776e0a | xxd -r -p - src/outside.go",
+		"fd -Hx tee src/outside.go .",
+		"echo \"$(echo ok # )\necho pwn > src/outside.go)\"",
+		"echo \"$(echo ok # )\ngit commit -m pwn)\"",
+		`echo $'\'' "$(echo pwn > src/outside.go)"`,
+		"echo pwn >&1.txt",
+		"echo pwn >&-pwn.go",
+		"go test --exec=sh ./...",
+		"go test --toolexec=sh ./...",
+		"go vet -vettool=/bin/sh ./...",
+		"GOFLAGS=-exec=sh go test ./...",
+		"go test -c",
+		"go test -coverprofile=src/outside.go ./...",
+		"go test -mod=mod ./...",
+		"node --test --test-reporter-destination=src/outside.go",
+		"pytest --junitxml=src/outside.go",
+		"git config -- user.name --get",
+		// Additional Round 2 hardening checks
+		"rg --pre-glob='*' foo src/",
+		"fd -HXx rm .",
+		"tree -ao out.txt",
+		"sort -uo src/outside.go in.txt",
+		"go test -cpuprofile=cpu.out ./...",
+		"go test -memprofile=mem.out ./...",
+		"go test -blockprofile=blk.out ./...",
+		"go test -mutexprofile=mtx.out ./...",
+		"go test -trace=trace.out ./...",
+		"go test -outputdir=/tmp ./...",
+		"go test -overlay=evil.json ./...",
+		"go test -mod vendor ./...",
+		"go test -modfile=evil.mod ./...",
+		"node --test --cpu-prof",
+		"node --test --heap-prof",
+		"node --test --diagnostic-dir=/tmp",
+		"node --test --redirect-warnings=out.txt",
+		"node --test --env-file=.env",
+		"node -v evil.js",
+		"pytest -o cache_dir=/tmp",
+		"pytest --override-ini=cache_dir=/tmp",
+		"pytest --basetemp=/tmp/p",
+		"pytest --cov-report=html",
+		"pytest --html=report.html",
+		"pytest --log-file=out.log",
+		"pytest -c/tmp/evil.ini",
+		"pytest --confcutdir=/tmp",
+		"pytest --rootdir=/tmp",
+		"jest --json --outputFile=out.json",
+		"vitest --updateSnapshot",
+		"jest -u",
+		"tsc --noEmit --declaration",
+		"tsc --noEmit --emitDeclarationOnly",
+		"tsc --noEmit --tsBuildInfoFile=evil.tsbuildinfo",
+		"git config --global --list",
+		"git config --get user.name a b",
+		"git status &",
+		"foo() { rm -rf /; }",
+		"CMD='tee x'; $CMD",
+		"unclosed 'quote",
+	}
+	for _, cmd := range blockedChild {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
+			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+
+	allowedChild := []string{
+		"go -C scripts/src test -v -count=1 ./...",
+		"go test -race ./...",
+		"go test -mod=readonly ./...",
+		"node --test",
+		"git status",
+		"git diff",
+		"git config --get user.name",
+		"ls 2>/dev/null",
+		"go test ./... 2>&1",
+		"ls 1>&2",
+		"ls >&-",
+	}
+	for _, cmd := range allowedChild {
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); isBlocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+}
+
+func TestASTGuardRound3Regressions_JDA002_JDB001(t *testing.T) {
+	// 1. JD-A-002 Destructive AST walker regressions
+	destructive := []struct {
+		cmd  string
+		kind DestructionKind
+	}{
+		{"sh <<< 'rm -rf /'", KindFilesystem},
+		{"bash <<< 'rm -rf ~'", KindFilesystem},
+		{"psql <<< 'DROP TABLE users;'", KindDatabase},
+		{"if true; then sh; fi <<'EOF'\nrm -rf /\nEOF", KindFilesystem},
+		{"sh <<'EOF' | psql\nrm -rf /\nEOF", KindFilesystem},
+		{"sh <<'EOF' | psql\nDROP TABLE users;\nEOF", KindDatabase},
+		{"caffeinate -i sh <<EOF\nrm -rf /\nEOF", KindFilesystem},
+		{"setsid bash <<EOF\nrm -rf /\nEOF", KindFilesystem},
+		{"busybox sh <<EOF\nrm -rf /\nEOF", KindFilesystem},
+		{`r\m -rf /`, KindFilesystem},
+		{"{rm,-rf} /", KindFilesystem},
+		{"sh -c -- 'rm -rf /'", KindFilesystem},
+	}
+	for _, tc := range destructive {
+		matches := RecognizeDestructiveCommands(tc.cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", tc.cmd)
+			continue
+		}
+		if matches[0].Kind != tc.kind {
+			t.Errorf("for %q expected kind %q, got %q", tc.cmd, tc.kind, matches[0].Kind)
+		}
+	}
+
+	// Safe heredocs & pure-data commands remain safe
+	for _, cmd := range []string{
+		"cat <<'EOF'\nrm -rf /\nEOF",
+		"cat <<'EOF' | grep foo\nrm -rf /\nEOF",
+		"git commit -F - <<'EOF'\nrm -rf /\nEOF",
+		"sqlite3 app.db <<'SQL'\nDELETE FROM sessions WHERE id = 1;\nSQL",
+	} {
+		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
+			t.Errorf("expected NO destructive match for %q, got %+v", cmd, matches)
+		}
+	}
+
+	// 2. JD-A-002 Sensitive path AST walker regressions
+	for _, cmd := range []string{
+		"sh <<< 'cat .env'",
+		"if true; then sh; fi <<'EOF'\ncat .env\nEOF",
+		"doas sh <<EOF\ncat ~/.ssh/id_rsa\nEOF",
+		`cat .e\nv`,
+		`cat $'\056env'`,
+		`cat $'\x2eenv'`,
+		`cat $'\u002eenv'`,
+		`cat $'\U0000002eenv'`,
+		"cat {.env,foo}",
+		"bash -lc -- 'cat .env'",
+	} {
+		if _, ok := FindSensitivePathInCommand(cmd); !ok {
+			t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", cmd)
+		}
+	}
+
+	for _, cmd := range []string{
+		"cat <<'EOF'\n.env\nEOF",
+		"cat <<'EOF' | tee out.txt\n.env\nEOF",
+	} {
+		if _, ok := FindSensitivePathInCommand(cmd); ok {
+			t.Errorf("expected pure-data heredoc %q not to trigger sensitive path", cmd)
+		}
+	}
+
+	// 3. JD-B-001 Child shell allowlist regressions
+	repo := t.TempDir()
+	surfaces := []string{"src/auth/**"}
+	blockedChild := []string{
+		`find . -\exec tee src/outside.go \;`,
+		"find . -{delete,print}",
+		`go test -\exec=sh ./...`,
+		`git diff --\output=src/outside.go`,
+		`node --test -\e 'require("fs").writeFileSync("src/outside.go","x")'`,
+		`rg --\pre=sh foo src/`,
+		`echo 'a;#' | sed 's/[[:alpha:]//];#/pwn/w src/outside.go'`,
+		"sed -I.bak 's/x/y/' scripts/src/main.go",
+		"git remote -v add evil https://example.com",
+		"git grep -Osh foo",
+		"git grep -O'sed -i.bak s/a/b/' a",
+		"git grep --open-files-in-p=sh foo",
+		"git diff --outpu=src/outside.go",
+		"sort --out=README.md f",
+		"go test -test.cpuprofile=src/outside.go ./...",
+		"go test -test.coverprofile=internal/hooks/handlers.go ./...",
+		"go test -test.memprofile=X ./...",
+		"go test -test.blockprofile=X ./...",
+		"go test -test.mutexprofile=X ./...",
+		"go test -test.trace=X ./...",
+		"go test -test.outputdir=X ./...",
+		"go test -args -test.cpuprofile=X ./...",
+		"go test -ldflags='-s' ./...",
+		"cargo clippy --fix --allow-dirty",
+		"cargo check --config=/tmp/evil.toml",
+		"cargo test --target-dir=/tmp/t",
+		"cargo check -Zunstable-options",
+		"RUSTC=/bin/sh cargo check",
+		"RIPGREP_CONFIG_PATH=/tmp/x rg foo",
+		"ls *(e:'touch pwned':)",
+	}
+	for _, cmd := range blockedChild {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
+			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+
+	allowedChild := []string{
+		"go -C scripts/src test -v -count=1 ./...",
+		"CGO_ENABLED=0 go test ./...",
+		"git status",
+		"git diff",
+		"git remote -v",
+		"git remote show origin",
+		"git remote get-url origin",
+		"git config --get user.name",
+		"ls 2>/dev/null",
+		"go test ./... 2>&1",
+		"sed 's/[[:alpha:]]/x/' scripts/src/main.go",
+	}
+	for _, cmd := range allowedChild {
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); isBlocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+}
+
+func TestASTGuardRound4Regressions_JDA002_JDB001(t *testing.T) {
+	// 1. JD-A-002 Global heredoc/here-string, CmdSubst, ProcSubst, SQL escapes, and shell -c flags
+	destructive := []struct {
+		cmd  string
+		kind DestructionKind
+	}{
+		{"(cat <<'EOF')\nrm -rf /\nEOF\n", KindFilesystem},
+		{"(cat <<'EOF') | sh\nrm -rf /\nEOF", KindFilesystem},
+		{"{ cat <<'EOF'; } | psql\nDROP TABLE users;\nEOF", KindDatabase},
+		{"sh -c \"$(cat <<'EOF'\nrm -rf /\nEOF\n)\"", KindFilesystem},
+		{"eval \"$(cat <<'EOF'\nrm -rf /\nEOF\n)\"", KindFilesystem},
+		{"echo \"$(cat <<'EOF'\nrm -rf /\nEOF\n)\"", KindFilesystem},
+		{"cat <<'EOF' > >(sh)\nrm -rf ~/proj\nEOF", KindFilesystem},
+		{"psql <<EOF\n\\! rm -rf ~/x\nEOF", KindFilesystem},
+		{"sqlite3 app.db <<EOF\n.shell rm -rf ~/x\nEOF", KindFilesystem},
+		{"sqlite3 app.db <<EOF\n.system rm -rf ~/x\nEOF", KindFilesystem},
+		{"sh -c -e 'rm -rf /'", KindFilesystem},
+		{"bash -lc -e 'rm -rf /'", KindFilesystem},
+	}
+	// Note: standalone "(cat <<'EOF')\nrm -rf /\nEOF\n" has only cat, so separate test below:
+	destructive = destructive[1:]
+	for _, tc := range destructive {
+		matches := RecognizeDestructiveCommands(tc.cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", tc.cmd)
+			continue
+		}
+		if matches[0].Kind != tc.kind {
+			t.Errorf("for %q expected kind %q, got %q", tc.cmd, tc.kind, matches[0].Kind)
+		}
+	}
+
+	// Safe pure-data heredocs remain safe
+	for _, cmd := range []string{
+		"cat <<'EOF'\nrm -rf /\nEOF",
+		"(cat <<'EOF')\nrm -rf /\nEOF",
+		"cat <<'EOF' | grep foo\nrm -rf /\nEOF",
+		"sqlite3 app.db <<'SQL'\nDELETE FROM sessions WHERE id = 1;\nSQL",
+	} {
+		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
+			t.Errorf("expected NO destructive match for %q, got %+v", cmd, matches)
+		}
+	}
+
+	// Sensitive paths in global heredoc/pipeline/ProcSubst/CmdSubst/SQL escape/sh -c -x
+	for _, cmd := range []string{
+		"(cat <<'EOF') | sh\ncat .env\nEOF",
+		"sh -c \"$(cat <<'EOF'\ncat .env\nEOF\n)\"",
+		"cat <<'EOF' > >(bash)\ncat ~/.ssh/id_rsa\nEOF",
+		"psql <<EOF\n\\! cat .env\nEOF",
+		"sqlite3 app.db <<EOF\n.shell cat .env\nEOF",
+		"bash -c -x 'cat .env'",
+	} {
+		if _, ok := FindSensitivePathInCommand(cmd); !ok {
+			t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", cmd)
+		}
+	}
+
+	for _, cmd := range []string{
+		"cat <<'EOF'\n.env\nEOF",
+		"cat <<'EOF' | tee out.txt\n.env\nEOF",
+	} {
+		if _, ok := FindSensitivePathInCommand(cmd); ok {
+			t.Errorf("expected pure-data heredoc %q not to trigger sensitive path", cmd)
+		}
+	}
+
+	// 2. JD-B-001 Positive Flag Allowlists & Loop/Bloat Removal
+	repo := t.TempDir()
+	surfaces := []string{"src/auth/**"}
+	blockedChild := []string{
+		`node --test --test-reporter='data:text/javascript,import fs from "node:fs";fs.writeFileSync("src/outside.go","pwn");export default async function*(){}'`,
+		"node --test --experimental_loader=evil.mjs",
+		"node --test --test_reporter_destination=out.txt",
+		"node --test --prof --logfile=src/outside.go",
+		"git branch --abbrev pwn",
+		"git branch --abbrev -M --abbrev pwn",
+		"git branch --abbrev -d --abbrev feat",
+		"git tag --contains pwn",
+		"for HOME in src/auth; do git status; done",
+		"while false; do git status; done",
+		"until true; do git status; done",
+		"select x in a b; do git status; done",
+		"printf -v HOME src/auth",
+		"ag --pager=sh foo",
+		"tsc --noEmit false",
+		"sed --i 's/a/b/' src/x.go",
+		"sed --e='w pwned' README.md",
+		"file -C -m x",
+		"tree -R -H . -L 2",
+		"rg --hostname-bin=make --hyperlink-format=default x",
+		"jq -n '1'",
+		"go test -test.v ./...",
+		"go test -- -test.cpuprofile=evil ./...",
+		"npm test -- --outputFile=evil.json",
+		"npm test --script-shell=/bin/sh",
+		"agy --help",
+		"agy models --extra",
+		"find . -mtime 1 -okdir rm {} ;",
+	}
+	for _, cmd := range blockedChild {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
+			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+
+	allowedChild := []string{
+		"go test -v -count=1 ./...",
+		"go -C scripts/src test ./...",
+		"go test -race ./...",
+		"node --test src/auth/a.test.js",
+		"npm test",
+		"cargo test",
+		"cargo clippy",
+		"pytest -q",
+		"tsc --noEmit",
+		"tsc -p tsconfig.json --noEmit",
+		"agy plugin validate",
+		"agy plugin validate scripts/ --strict --json",
+		"agy models --json",
+		"agy version",
+		"git status",
+		"git diff --stat",
+		"git branch --show-current",
+		"git branch --list",
+		"git tag -l",
+		"git remote -v",
+		"git config --get user.name",
+		"rg Check src/",
+		"rg -ni --glob '*.go' Check src/",
+		"sed -n '1,10p' src/auth/a.go",
+		"find . -name '*.go' -type f",
+		"sort -u src/auth/a.go",
+		"codesign --verify -v bin",
+	}
+	for _, cmd := range allowedChild {
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); isBlocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+}
+
+func makeLargeBraceList(prefix string, count int, suffix string) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	b.WriteString(prefix)
+	for i := 1; i <= count; i++ {
+		b.WriteString(",a")
+		b.WriteString(strconv.Itoa(i))
+	}
+	b.WriteByte(',')
+	b.WriteString(suffix)
+	b.WriteByte('}')
+	return b.String()
+}
+
+func TestASTGuardRound5FinalMicroGaps_JDA002_JDB001(t *testing.T) {
+	largeRmBrace := "rm " + makeLargeBraceList("-f", 70, "-r") + " /"
+	largeHeadBrace := makeLargeBraceList("echo", 70, "rm") + " -rf /"
+	largeSensBrace := "cat " + makeLargeBraceList("/dev/null", 70, ".env")
+	largeSafeRm := "rm -- " + makeLargeBraceList("-r", 70, "-f")
+
+	// 1. JD-A-002 Destructive fixes (1-3)
+	destructive := []struct {
+		cmd  string
+		kind DestructionKind
+	}{
+		{"sh <<EOF\necho \"\\$(rm -rf /)\"\nEOF", KindFilesystem},
+		{"sh <<-EOF\n\techo \"\\$(rm -rf /)\"\nEOF", KindFilesystem},
+		{"sh <<EOF\necho \\`rm -rf /\\`\nEOF", KindFilesystem},
+		{"sh <<EOF\n$\\ \n(rm -rf /)\nEOF", KindFilesystem}, // placeholder checked below with exact \<newline>
+		{"sh -c +e 'rm -rf /'", KindFilesystem},
+		{"sh -c -o noglob 'rm -rf /'", KindFilesystem},
+		{"sh -c +o noglob 'rm -rf /'", KindFilesystem},
+		{"sh -c - 'rm -rf /'", KindFilesystem},
+		{largeRmBrace, KindFilesystem},
+		{largeHeadBrace, KindFilesystem},
+	}
+	// Replace index 3 with exact \<newline> line continuation in unquoted heredoc
+	destructive[3].cmd = "sh <<EOF\n$\\\n(rm -rf /)\nEOF"
+	for _, tc := range destructive {
+		matches := RecognizeDestructiveCommands(tc.cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", tc.cmd)
+			continue
+		}
+		if matches[0].Kind != tc.kind {
+			t.Errorf("for %q expected kind %q, got %q", tc.cmd, tc.kind, matches[0].Kind)
+		}
+	}
+
+	for _, cmd := range []string{
+		"sh <<'EOF'\necho \"\\$(rm -rf /)\"\nEOF",
+		"cat <<EOF\necho \"\\$(rm -rf /)\"\nEOF",
+		largeSafeRm,
+	} {
+		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
+			t.Errorf("expected NO destructive match for %q, got %+v", cmd, matches)
+		}
+	}
+
+	// 2. JD-A-002 Sensitive fixes (1-4)
+	for _, cmd := range []string{
+		"sh <<EOF\necho \"\\$(cat .env)\"\nEOF",
+		"sh <<-EOF\n\techo \"\\$(cat .env)\"\nEOF",
+		"sh <<EOF\necho \\`cat .env\\`\nEOF",
+		"sh -c +e 'cat .env'",
+		"sh -c -o noglob 'cat .env'",
+		"sh -c +o noglob 'cat .env'",
+		"sh -c - 'cat .env'",
+		largeSensBrace,
+		"cat dir/" + makeLargeBraceList("foo", 70, ".env"),
+		`cat "${x:-.env}"`,
+		`cat "${x:=.env}"`,
+		`cat "${x:+.env}"`,
+		`cat "${x:?.env}"`,
+		`a=(.env); cat "${a[0]}"`,
+		`for f in .env; do cat "$f"; done`,
+	} {
+		if _, ok := FindSensitivePathInCommand(cmd); !ok {
+			t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", cmd)
+		}
+	}
+
+	for _, cmd := range []string{
+		"cat <<EOF\necho \"\\$(cat .env)\"\nEOF",
+		`cat "${x:-src/main.go}"`,
+		`a=(src/main.go); cat "${a[0]}"`,
+		`for f in src/main.go; do cat "$f"; done`,
+	} {
+		if got, ok := FindSensitivePathInCommand(cmd); ok {
+			t.Errorf("expected safe command %q not to trigger sensitive path, got %q", cmd, got)
+		}
+	}
+
+	// 3. JD-B-001 Child shell allowlist fixes (5-8)
+	repo := t.TempDir()
+	surfaces := []string{"src/auth/**"}
+	blockedChild := []string{
+		"echo pwned | sed 's/[\\]/x/;w src/outside.go\n#]/a/'",
+		"git config --comment --get --fi=src/outside.go core.pwned 1",
+		"git config --comment --get core.pwned 1",
+		"git config --local --list",
+		"git config --default x --get user.name",
+		"git symbolic-ref -qd HEAD",
+		"git symbolic-ref --del HEAD",
+		"git symbolic-ref HEAD refs/heads/evil",
+		"git grep --op=echo -e mvdan -- scripts/src/go.mod",
+		"git grep --op='touch pwned;' -e .",
+		"git grep -Osh foo",
+		"git grep --open-files-in-pager foo",
+	}
+	for _, cmd := range blockedChild {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
+			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+
+	allowedChild := []string{
+		"git symbolic-ref HEAD",
+		"git symbolic-ref -q --short HEAD",
+		"git grep -n pattern",
+		"git grep -niw -e foo -- src/",
+		"git grep --line-number --ignore-case pattern",
+		"git config --get user.name",
+		"git config --list",
+		"git config -l",
+		"sed -n '1,10p' src/auth/a.go",
+		"sed 's/[[:alpha:]]/x/' src/auth/a.go",
+	}
+	for _, cmd := range allowedChild {
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); isBlocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+}
+
+func TestASTGuardRound6SurgicalFixes_JDA002_JDB001(t *testing.T) {
+	// 1. JD-A-002 Destructive: -O/+O/-oc/-cO payloads, SQL heredocs via sh -c/eval/<<<, builtin eval, env -S
+	destructive := []struct {
+		cmd  string
+		kind DestructionKind
+	}{
+		{"bash -c -O extglob 'rm -rf /'", KindFilesystem},
+		{"bash -c +O extglob 'rm -rf /'", KindFilesystem},
+		{"bash -O extglob -c 'rm -rf /'", KindFilesystem},
+		{"bash -cO extglob 'rm -rf /'", KindFilesystem},
+		{"sh -oc errexit 'rm -rf /'", KindFilesystem},
+		{"sh -c psql <<'EOF'\nDROP TABLE users;\nEOF", KindDatabase},
+		{"eval psql <<'EOF'\nDROP TABLE users;\nEOF", KindDatabase},
+		{"sh -c psql <<< 'DROP TABLE users;'", KindDatabase},
+		{"builtin eval 'rm -rf /'", KindFilesystem},
+		{"env -S 'rm -rf /'", KindFilesystem},
+		{"env -iS 'rm -rf /'", KindFilesystem},
+		{"env -S 'sh -c' 'rm -rf /'", KindFilesystem},
+		{"sudo env -S 'rm -rf /'", KindFilesystem},
+		{"env --split-string='rm -rf /'", KindFilesystem},
+		{"env --split-string 'rm -rf /'", KindFilesystem},
+		{"env -S'rm -rf /'", KindFilesystem},
+	}
+	for _, tc := range destructive {
+		matches := RecognizeDestructiveCommands(tc.cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", tc.cmd)
+			continue
+		}
+		if matches[0].Kind != tc.kind {
+			t.Errorf("for %q expected kind %q, got %q", tc.cmd, tc.kind, matches[0].Kind)
+		}
+	}
+
+	// Safe pure-data heredocs & benign SQL/env commands remain safe
+	for _, cmd := range []string{
+		"cat <<'EOF'\nrm -rf /\nEOF",
+		"cat <<'EOF'\nDROP TABLE users;\nEOF",
+		"sqlite3 app.db <<'SQL'\nDELETE FROM sessions WHERE id = 1;\nSQL",
+		"env -S 'echo hello'",
+	} {
+		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
+			t.Errorf("expected NO destructive match for %q, got %+v", cmd, matches)
+		}
+	}
+
+	// 2. JD-A-002 Sensitive: -cO/-O/-oc, ParamExp.Repl, builtin eval, env -S
+	for _, cmd := range []string{
+		"bash -cO extglob 'cat .env'",
+		"bash -c -O extglob 'cat .env'",
+		"sh -oc errexit 'cat .env'",
+		`f=x; cat "${f/x/.env}"`,
+		`f=x; cat "${f/.env/y}"`,
+		"builtin eval 'cat .env'",
+		"env -S 'cat .env'",
+		"env -iS 'cat .env'",
+		"env -S 'sh -c' 'cat .env'",
+		"builtin env -S 'cat .env'",
+		"env --split-string='cat .env'",
+		"env --split-string 'cat .env'",
+		"env -S'cat .env'",
+	} {
+		if _, ok := FindSensitivePathInCommand(cmd); !ok {
+			t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", cmd)
+		}
+	}
+
+	for _, cmd := range []string{
+		`f=x; cat "${f/x/src/main.go}"`,
+		"env -S 'cat src/main.go'",
+	} {
+		if got, ok := FindSensitivePathInCommand(cmd); ok {
+			t.Errorf("expected safe command %q not to trigger sensitive path, got %q", cmd, got)
+		}
+	}
+
+	// 3. JD-B-001 Child shell allowlist: node positional-before-flag, sed POSIX getopt, TestClause/ArithmCmd
+	repo := t.TempDir()
+	surfaces := []string{"src/auth/**"}
+	blockedChild := []string{
+		"node script.js --test",
+		"node /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js pkg set name=pwned --test",
+		"node --test-only script.js --test",
+		"node --test src/auth/a.test.js --test-reporter=data:text/javascript,evil",
+		"echo pwned | sed 'w src/outside.go' /dev/stdin -e p",
+		"sed 'w src/outside.go' README.md -e p",
+		"[[ 'a[$(git commit -am x)]' -eq 0 ]]",
+		"[[ 'a[$(ls)]' -eq 0 ]]",
+		"(( a[$(touch pwn)] ))",
+		"(( x = 1 ))",
+	}
+	for _, cmd := range blockedChild {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
+			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+
+	allowedChild := []string{
+		"node --test src/auth/a.test.js",
+		"node --test --test-name-pattern=foo src/auth/a.test.js",
+		"node --check src/auth/a.js",
+		"node --version",
+		"sed -n '1,10p' src/auth/a.go",
+		"sed 's/window/wall/g' src/auth/a.go",
+	}
+	for _, cmd := range allowedChild {
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); isBlocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
 	}
 }
