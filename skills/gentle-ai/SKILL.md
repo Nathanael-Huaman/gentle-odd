@@ -1,0 +1,44 @@
+---
+name: gentle-ai
+description: >-
+  Gentle AI ODD v1.7.0 orchestrator discipline for Antigravity: clarify first, track large ODD work with Engram mirroring, run organic or full-delegation mode, dispatch focused agents with per-role models via gentle-odd agent run or invoke_subagent, and protect review workload.
+---
+
+# Gentle AI Harness (Antigravity ODD v1.7.0)
+
+Use this skill for non-trivial, risky, multi-step, or `full-delegation` ODD work.
+
+## Runtime Binary & Modes
+
+CLI path: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
+
+- Inspect active mode & per-role models: `gentle-odd profile show`
+- Switch orchestrator mode: `gentle-odd profile mode set organic|full-delegation [--scope profile|repo]`
+- Assign exact `agy models` ID and effort to any role:
+  `gentle-odd profile set-role <role> --model <model-id> --effort <low|medium|high|xhigh|max> [--fallback <m1,m2>]`
+- Pin a profile to the current repository: `gentle-odd profile pin <name> --cwd <repo>`
+
+## Work Routing
+
+```text
+small task (organic)        -> inline direct, RED -> GREEN -> REFACTOR, focused test & suite inline
+understanding > 3 lookups   -> delegate one read-only gentle-ai-explore (<=2k tokens, path:line)
+large authorized work       -> track odd/tasks/<feature>.md + Engram mirror + work-unit commits
+full-delegation mode        -> parent NEVER edits repo files; every edit goes to bounded gentle-ai-worker
+high-risk item (1-6)        -> independent gentle-ai-verify + RDD assess/4R review when RDD is on
+```
+
+## Choosing Dispatch Path
+
+1. **Per-role exact model / effort / fallback / JSON schema** (`agy -p --model`):
+   - Single child: `gentle-odd agent run --role <role> --cwd <repo> --prompt-file <file> [--surface <glob>...]`
+   - Parallel disjoint workers, 4R lenses, or Judgment Day judges: `gentle-odd agent run-parallel --spec <tasks.json>`
+   - Enforces `GENTLE_ODD_CHILD=1`, max depth 1, read-only sandboxing, and runtime `Allowed edit surfaces`.
+2. **Native Antigravity subagent tier routing** (`inherit` / `flash` / `pro`):
+   - Call `invoke_subagent` using the bundled roles in `agents/` (`gentle-ai-explore`, `gentle-ai-worker`, `gentle-ai-verify`).
+
+## Detailed References
+
+Load only what the current task needs:
+- [references/memory-and-tracking.md](./references/memory-and-tracking.md) — Exact `odd/tasks/<feature>.md` schema, Engram mirror cadence (without redundant readbacks), and recovery protocol.
+- [references/focused-agents.md](./references/focused-agents.md) — Exact handoff contracts, `## Allowed edit surfaces`, shared-state invariants, `full-delegation` rules, and isolated scratch verification (`mktemp -d` + `env -i`).

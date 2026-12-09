@@ -1,0 +1,541 @@
+package hooks
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"gentle-odd/internal/gitutil"
+	"gentle-odd/internal/guard"
+	"gentle-odd/internal/profiles"
+	"gentle-odd/internal/rdd"
+	"gentle-odd/internal/runner"
+)
+
+const EvidenceBudgetMaxCalls = 3
+
+var (
+	discoveryTools = map[string]bool{
+		"read_file": true, "view_file": true, "grep_search": true, "find_by_name": true, "list_dir": true,
+	}
+	writeTools = map[string]bool{
+		"edit_file": true, "write_file": true, "replace_file_content": true, "multi_replace_file_content": true, "write_to_file": true,
+	}
+	verificationCmdRe = regexp.MustCompile(`(?i)\b(go\s+test|go\s+vet|go\s+build|npm\s+(run\s+)?(test|lint|typecheck|check|build)|pnpm\s+(run\s+)?(test|lint|typecheck|check|build)|yarn\s+(test|lint|typecheck|build)|pytest|vitest|jest|cargo\s+(test|check|clippy)|ruff|eslint|tsc|mypy|shellcheck|node\s+--test|agy\s+plugin\s+validate)\b`)
+)
+
+func isChildProcess() bool {
+	return os.Getenv(runner.EnvChild) == "1"
+}
+
+// parseNativeSubagentSurfaces inspects the start of an Antigravity transcript.jsonl
+// to detect a native invoke_subagent child (which starts with a SYSTEM_MESSAGE
+// carrying "[Message] ... sender=<parent-id>") and extracts any declared
+// "## Allowed edit surfaces" bullet items from that parent handoff.
+func parseNativeSubagentSurfaces(transcriptPath string) (bool, []string) {
+	p := strings.TrimSpace(transcriptPath)
+	if p == "" {
+		return false, nil
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false, nil
+	}
+	defer f.Close()
+
+	buf := make([]byte, 64*1024)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return false, nil
+	}
+	lines := strings.Split(string(buf[:n]), "\n")
+	for i, line := range lines {
+		if i >= 6 {
+			break
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var step struct {
+			Source  string `json:"source"`
+			Type    string `json:"type"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal([]byte(line), &step); err != nil {
+			continue
+		}
+		if step.Source == "USER" {
+			return false, nil
+		}
+		if step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" &&
+			strings.Contains(step.Content, "[Message] ") && strings.Contains(step.Content, "sender=") {
+			return true, extractAllowedSurfacesFromPrompt(step.Content)
+		}
+	}
+	return false, nil
+}
+
+func extractAllowedSurfacesFromPrompt(content string) []string {
+	var surfaces []string
+	inSection := false
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "## allowed edit surfaces") {
+			inSection = true
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "</SYSTEM_MESSAGE>") {
+			break
+		}
+		if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") {
+			item := strings.TrimSpace(line[2:])
+			item = strings.Trim(item, "`\"'")
+			if item != "" {
+				surfaces = append(surfaces, item)
+			}
+		}
+	}
+	return surfaces
+}
+
+func resolveWorkingDir(common CommonInput) string {
+	if strings.TrimSpace(common.Cwd) != "" {
+		return common.Cwd
+	}
+	if len(common.WorkspacePaths) > 0 && strings.TrimSpace(common.WorkspacePaths[0]) != "" {
+		return common.WorkspacePaths[0]
+	}
+	d, _ := os.Getwd()
+	return d
+}
+
+// RunCLI dispatches `gentle-odd hook <event>` reading stdin and writing JSON to stdout.
+func RunCLI(args []string, r io.Reader, w io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: gentle-odd hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>")
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	var out any
+	switch args[0] {
+	case "session-start":
+		var in CommonInput
+		_ = json.Unmarshal(raw, &in)
+		out = HandleSessionStart(in)
+	case "pre-invocation":
+		var in PreInvocationInput
+		_ = json.Unmarshal(raw, &in)
+		out = HandlePreInvocation(in)
+	case "pre-tool-use":
+		var in PreToolUseInput
+		_ = json.Unmarshal(raw, &in)
+		out = HandlePreToolUse(in)
+	case "post-tool-use":
+		var in PostToolUseInput
+		_ = json.Unmarshal(raw, &in)
+		out = HandlePostToolUse(in)
+	case "stop":
+		var in StopInput
+		_ = json.Unmarshal(raw, &in)
+		out = HandleStop(in)
+	default:
+		return fmt.Errorf("unknown hook event %q", args[0])
+	}
+	return json.NewEncoder(w).Encode(out)
+}
+
+func checkEngramHealth() string {
+	url := strings.TrimSpace(os.Getenv("GENTLE_ODD_ENGRAM_HEALTH_URL"))
+	if url == "" {
+		url = "http://127.0.0.1:7437/health"
+	}
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	resp, err := client.Get(url)
+	if err != nil {
+		return "offline"
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Sprintf("http-%d", resp.StatusCode)
+	}
+	var body struct {
+		Status  string `json:"status"`
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body); err == nil && body.Version != "" {
+		return "ok v" + body.Version
+	}
+	return "ok"
+}
+
+func findActiveODDTasks(cwd string) []string {
+	dir := filepath.Join(cwd, "odd", "tasks")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+			files = append(files, filepath.ToSlash(filepath.Join("odd", "tasks", e.Name())))
+		}
+	}
+	sort.Strings(files)
+	return files
+}
+
+// HandleSessionStart injects a compact ODD/mode/RDD/Engram status block on parent session startup,
+// or bounded child-role and headless command hygiene instructions for gentle-odd agent run children.
+func HandleSessionStart(in CommonInput) InjectStepsOutput {
+	if isChildProcess() {
+		role := strings.TrimSpace(os.Getenv(runner.EnvRole))
+		if role == "" {
+			role = "child"
+		}
+		var childLines []string
+		childLines = append(childLines, fmt.Sprintf("Gentle ODD bounded headless child active | role=%s | depth=1. You are NOT the coordinator. NEVER run gentle-odd CLI commands or spawn subagents.", role))
+		if rawSurfaces := strings.TrimSpace(os.Getenv(runner.EnvAllowedSurfaces)); rawSurfaces != "" {
+			childLines = append(childLines, "Allowed edit surfaces (enforced at runtime): "+rawSurfaces)
+		}
+		childLines = append(childLines, "HEADLESS COMMAND HYGIENE: Use read_file/edit_file/write_file for all file inspection and edits (NEVER run ls, find, grep, or cat via shell). When running tests or checks, execute ONE simple prefix-matchable command per call (e.g. 'node --test src/foo.test.js', 'npm test', 'go test ./...', 'git status --short') — NEVER chain commands with &&, ||, ;, pipes |, subshells $(...), or stderr redirections, because headless Antigravity prefix-matches single allowlisted binaries.")
+		return InjectStepsOutput{
+			InjectSteps: []InjectedStep{
+				{SystemMessage: &SystemMessageBody{SystemMessage: strings.Join(childLines, "\n")}},
+			},
+		}
+	}
+	cwd := resolveWorkingDir(in)
+	mode := profiles.ResolveEffectiveMode(cwd)
+	rddState := rdd.ResolveMode(cwd)
+	engramStatus := checkEngramHealth()
+	activeTasks := findActiveODDTasks(cwd)
+
+	var lines []string
+	lines = append(lines, fmt.Sprintf("Gentle ODD active | Orchestrator mode: %s (%s, profile=%s) | Receipt-driven development: %s (%s) | Engram: %s",
+		mode.Mode, mode.Source, mode.Profile, rddState.Mode, rddState.Source, engramStatus))
+	if len(activeTasks) > 0 {
+		lines = append(lines, "Active ODD feature documents: "+strings.Join(activeTasks, ", "))
+	}
+	if mode.Mode == profiles.ModeFullDelegation {
+		lines = append(lines, "FULL DELEGATION MODE ACTIVE: parent MUST NOT edit repository files directly (only odd/tasks/*.md). Delegate every authorized edit to a bounded gentle-ai-worker with explicit Allowed edit surfaces.")
+	}
+
+	return InjectStepsOutput{
+		InjectSteps: []InjectedStep{
+			{SystemMessage: &SystemMessageBody{SystemMessage: strings.Join(lines, "\n")}},
+		},
+	}
+}
+
+func extractFilePathArg(args map[string]any) string {
+	for _, key := range []string{"Path", "path", "TargetFile", "AbsolutePath", "file_path", "filePath"} {
+		if v, ok := args[key]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func extractCommandArg(args map[string]any) string {
+	for _, key := range []string{"CommandLine", "command", "cmd"} {
+		if v, ok := args[key]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func isODDTaskFile(repoRoot, targetPath string) bool {
+	rel, err := guard.ResolveRepoRelative(repoRoot, targetPath)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(rel, "odd/tasks/") && strings.HasSuffix(rel, ".md")
+}
+
+func isBypassSandboxArg(args map[string]any) bool {
+	for _, key := range []string{"BypassSandbox", "bypassSandbox", "bypass_sandbox"} {
+		if v, ok := args[key]; ok {
+			if b, ok := v.(bool); ok && b {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HandlePreToolUse enforces destructive command, sensitive path, child safety, allowed surfaces, and full-delegation guards.
+// Always emits an explicit valid Antigravity PreToolUse decision ("allow" | "ask" | "force_ask" | "deny").
+func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
+	tool := strings.ToLower(strings.TrimSpace(in.ToolCall.Name))
+	cwd := resolveWorkingDir(in.CommonInput)
+	child := isChildProcess()
+	role := strings.TrimSpace(os.Getenv(runner.EnvRole))
+	isNativeChild := false
+	var nativeSurfaces []string
+	if !child && strings.TrimSpace(in.TranscriptPath) != "" {
+		isNativeChild, nativeSurfaces = parseNativeSubagentSurfaces(in.TranscriptPath)
+	}
+	anyChild := child || isNativeChild
+
+	// 1. Shell commands: destructive guard + sensitive path guard
+	if tool == "run_command" {
+		cmdLine := extractCommandArg(in.ToolCall.Args)
+		if cmdLine == "" {
+			return PreToolUseOutput{Decision: "allow"}
+		}
+		if matches := guard.RecognizeDestructiveCommands(cmdLine); len(matches) > 0 {
+			m := matches[0]
+			if anyChild {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   fmt.Sprintf("Gentle ODD child safety blocked destructive command (%s: %s). Return an explicit safer plan to the parent.", m.Kind, m.Reason),
+				}
+			}
+			return PreToolUseOutput{
+				Decision: "force_ask",
+				Reason:   fmt.Sprintf("Gentle ODD safety guard (%s): %s requires fresh explicit confirmation.", m.Kind, m.Reason),
+			}
+		}
+		if sensPath, ok := guard.FindSensitivePathInCommand(cmdLine); ok {
+			if anyChild {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   fmt.Sprintf("Gentle ODD child safety blocked sensitive path access (%s).", sensPath),
+				}
+			}
+			return PreToolUseOutput{
+				Decision: "force_ask",
+				Reason:   fmt.Sprintf("Gentle ODD sensitive-path guard: explicit confirmation required to access %s.", sensPath),
+			}
+		}
+		if isBypassSandboxArg(in.ToolCall.Args) {
+			return PreToolUseOutput{
+				Decision: "ask",
+				Reason:   "Unsandboxed command requires standard Antigravity permission check.",
+			}
+		}
+		return PreToolUseOutput{Decision: "allow"}
+	}
+
+	// 2. File tools: sensitive paths, child role write restrictions, allowed edit surfaces, and parent full-delegation mode
+	targetPath := extractFilePathArg(in.ToolCall.Args)
+	if targetPath != "" && guard.IsSensitivePath(targetPath) {
+		if anyChild {
+			return PreToolUseOutput{
+				Decision: "deny",
+				Reason:   fmt.Sprintf("Gentle ODD child safety blocked sensitive path (%s).", targetPath),
+			}
+		}
+		return PreToolUseOutput{
+			Decision: "force_ask",
+			Reason:   fmt.Sprintf("Gentle ODD sensitive-path guard: explicit confirmation required for %s.", targetPath),
+		}
+	}
+
+	if writeTools[tool] && targetPath != "" {
+		if child {
+			if runner.ReadOnlyRoles[role] || role == "gentle-ai-verify" {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   fmt.Sprintf("Gentle ODD child safety: role %q is read-only and cannot modify %s.", role, targetPath),
+				}
+			}
+			if runner.WriterRoles[role] {
+				repoRoot := strings.TrimSpace(os.Getenv(runner.EnvRepoRoot))
+				if repoRoot == "" {
+					repoRoot = cwd
+				}
+				var surfaces []string
+				_ = json.Unmarshal([]byte(os.Getenv(runner.EnvAllowedSurfaces)), &surfaces)
+				if len(surfaces) == 0 {
+					return PreToolUseOutput{
+						Decision: "deny",
+						Reason:   "Gentle ODD writer safety: no Allowed edit surfaces declared for this writer.",
+					}
+				}
+				allowed, rel, err := guard.IsPathAllowed(repoRoot, targetPath, surfaces)
+				if err != nil || !allowed {
+					return PreToolUseOutput{
+						Decision: "deny",
+						Reason:   fmt.Sprintf("Gentle ODD writer surface guard: %q (%s) is outside Allowed edit surfaces %v. Report needed path to parent instead of widening surfaces.", targetPath, rel, surfaces),
+					}
+				}
+			}
+			return PreToolUseOutput{Decision: "allow"}
+		}
+
+		if isNativeChild {
+			rel, relErr := guard.ResolveRepoRelative(cwd, targetPath)
+			if relErr == nil && rel != "" {
+				validSurfaces, vErr := guard.ValidateSurfaces(nativeSurfaces)
+				if vErr != nil || len(validSurfaces) == 0 {
+					return PreToolUseOutput{
+						Decision: "deny",
+						Reason:   "Gentle ODD native subagent safety: no valid Allowed edit surfaces declared in parent handoff.",
+					}
+				}
+				allowed, _, err := guard.IsPathAllowed(cwd, targetPath, validSurfaces)
+				if err != nil || !allowed {
+					return PreToolUseOutput{
+						Decision: "deny",
+						Reason:   fmt.Sprintf("Gentle ODD native writer surface guard: %q (%s) is outside Allowed edit surfaces %v. Report needed path to parent instead of widening surfaces.", targetPath, rel, validSurfaces),
+					}
+				}
+			}
+			return PreToolUseOutput{Decision: "allow"}
+		}
+
+		// Parent session in full-delegation mode: block direct repo edits outside odd/tasks/*.md (and outside TMPDIR)
+		mode := profiles.ResolveEffectiveMode(cwd)
+		if mode.Mode == profiles.ModeFullDelegation {
+			rel, err := guard.ResolveRepoRelative(cwd, targetPath)
+			// Only gate files inside the active repository (allow artifacts/TMPDIR outside repo)
+			if err == nil && rel != "" && !isODDTaskFile(cwd, targetPath) {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   fmt.Sprintf("Gentle ODD full-delegation mode: parent cannot directly edit %q. Delegate to a bounded gentle-ai-worker with explicit Allowed edit surfaces (via gentle-odd agent run --role gentle-ai-worker --surface ... or invoke_subagent).", rel),
+				}
+			}
+		}
+	}
+
+	return PreToolUseOutput{Decision: "allow"}
+}
+
+func isInternalMetadataPath(p string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
+	if norm == "" {
+		return false
+	}
+	return strings.Contains(norm, "/.gemini/") || strings.HasPrefix(norm, ".gemini/")
+}
+
+// HandlePostToolUse updates evidence-budget counters, mutation/verification flags, and queues Commit slice notices.
+func HandlePostToolUse(in PostToolUseInput) map[string]any {
+	if isChildProcess() {
+		return map[string]any{}
+	}
+	st := loadSessionState(in.ConversationID)
+	st.resetTurnIfNewUserInput(in.LastUserInput)
+
+	tool := strings.ToLower(strings.TrimSpace(in.ToolCall.Name))
+	cwd := resolveWorkingDir(in.CommonInput)
+	targetPath := extractFilePathArg(in.ToolCall.Args)
+
+	switch {
+	case discoveryTools[tool]:
+		// Exclude plugin skills, MCP schemas, and artifacts under ~/.gemini/ from repo discovery budget
+		if !isInternalMetadataPath(targetPath) {
+			st.DiscoveryCalls++
+		}
+	case writeTools[tool]:
+		// Only mark repository files mutated (ignore external scratch/artifacts in ~/.gemini/ or TMPDIR)
+		if targetPath == "" {
+			st.MutatedFiles = true
+		} else if _, err := guard.ResolveRepoRelative(cwd, targetPath); err == nil {
+			st.MutatedFiles = true
+		}
+		st.DiscoveryCalls = 0
+		st.BudgetWarned = false
+	case tool == "invoke_subagent":
+		st.DiscoveryCalls = 0
+		st.BudgetWarned = false
+	case tool == "run_command":
+		cmdLine := extractCommandArg(in.ToolCall.Args)
+		if strings.Contains(cmdLine, "gentle-odd agent run") {
+			st.DiscoveryCalls = 0
+			st.BudgetWarned = false
+		}
+		if verificationCmdRe.MatchString(cmdLine) && strings.TrimSpace(in.Error) == "" {
+			st.RanVerification = true
+		}
+		if strings.TrimSpace(in.Error) == "" && gitutil.IsGitCommitCommand(cmdLine) {
+			targetDir := gitutil.CommitTargetDirectory(cmdLine, cwd)
+			if report := gitutil.CommitSliceReport(targetDir); report != "" {
+				st.PendingNotices = append(st.PendingNotices, report)
+			}
+		}
+	}
+
+	_ = saveSessionState(in.ConversationID, st)
+	return map[string]any{}
+}
+
+// HandlePreInvocation injects queued commit-slice reports and evidence-budget warnings once per trigger.
+func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
+	if isChildProcess() {
+		return InjectStepsOutput{}
+	}
+	st := loadSessionState(in.ConversationID)
+	st.resetTurnIfNewUserInput(in.LastUserInput)
+
+	var msgs []string
+	changed := false
+
+	if len(st.PendingNotices) > 0 {
+		msgs = append(msgs, st.PendingNotices...)
+		st.PendingNotices = nil
+		changed = true
+	}
+
+	if st.DiscoveryCalls > EvidenceBudgetMaxCalls && !st.BudgetWarned && !st.MutatedFiles {
+		msgs = append(msgs, fmt.Sprintf("ODD Mapping trigger (Evidence budget): %d inline discovery calls reached (>%d). If more discovery is needed, delegate one read-only gentle-ai-explore returning <=2k tokens with path:line evidence; if already understood, proceed to decide or implement.", st.DiscoveryCalls, EvidenceBudgetMaxCalls))
+		st.BudgetWarned = true
+		changed = true
+	}
+
+	if changed {
+		_ = saveSessionState(in.ConversationID, st)
+	}
+	if len(msgs) == 0 {
+		return InjectStepsOutput{}
+	}
+	return InjectStepsOutput{
+		InjectSteps: []InjectedStep{
+			{SystemMessage: &SystemMessageBody{SystemMessage: strings.Join(msgs, "\n")}},
+		},
+	}
+}
+
+// HandleStop runs at most one verification reminder if source files were mutated without observed checks.
+func HandleStop(in StopInput) StopOutput {
+	if isChildProcess() {
+		return StopOutput{Decision: "stop"}
+	}
+	// Never interrupt a turn waiting on active background tasks or subagents.
+	if in.FullyIdle != nil && !*in.FullyIdle {
+		return StopOutput{Decision: "stop"}
+	}
+	if in.ContinuationActive || (in.TerminationReason != "" && in.TerminationReason != "NO_TOOL_CALL") {
+		return StopOutput{Decision: "stop"}
+	}
+	st := loadSessionState(in.ConversationID)
+	if st.MutatedFiles && !st.RanVerification && !st.StopChecked {
+		st.StopChecked = true
+		_ = saveSessionState(in.ConversationID, st)
+		return StopOutput{
+			Decision: "continue",
+			Reason:   "ODD Close check: files were modified in this turn without an observed verification command. Run focused checks (or state explicitly why runnable tests do not apply) and include the mandatory `Risk: item N (<reason>)` or `Risk: none` line before closing.",
+		}
+	}
+	return StopOutput{Decision: "stop"}
+}

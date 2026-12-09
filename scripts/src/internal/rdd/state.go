@@ -1,0 +1,260 @@
+package rdd
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"gentle-odd/internal/gitutil"
+	"gentle-odd/internal/profiles"
+)
+
+// RDDModeState is the resolved user-owned Receipt-Driven Development mode.
+// ON by default and opt-out; global OFF always wins over repo ON.
+type RDDModeState struct {
+	Mode   string `json:"mode"`   // "on" | "off"
+	Source string `json:"source"` // "default" | "global" | "repo"
+}
+
+type modeFile struct {
+	Mode string `json:"mode"`
+}
+
+type BoundaryState struct {
+	Branches map[string]string `json:"branches"`
+}
+
+func globalModePath() string {
+	return filepath.Join(profiles.GlobalStateDir(), "rdd-mode.json")
+}
+
+// RepoGitDir returns the clone-local git directory (e.g. .git) for cwd.
+func RepoGitDir(cwd string) (string, error) {
+	if strings.TrimSpace(cwd) == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			return "", err
+		}
+	}
+	dir, err := gitutil.RunGit(cwd, "rev-parse", "--git-dir")
+	if err != nil || dir == "" {
+		return "", fmt.Errorf("not inside a git repository: %w", err)
+	}
+	if filepath.IsAbs(dir) {
+		return filepath.Clean(dir), nil
+	}
+	return filepath.Join(cwd, dir), nil
+}
+
+func repoModePath(cwd string) (string, error) {
+	gdir, err := RepoGitDir(cwd)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(gdir, "gentle-odd", "rdd-mode.json"), nil
+}
+
+func readModeFile(p string) (string, bool) {
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return "", false
+	}
+	var mf modeFile
+	if err := json.Unmarshal(data, &mf); err != nil {
+		return "", false
+	}
+	if mf.Mode == "on" || mf.Mode == "off" {
+		return mf.Mode, true
+	}
+	return "", false
+}
+
+// ResolveMode computes the effective RDD mode read-only (never writes files).
+func ResolveMode(cwd string) RDDModeState {
+	if gMode, ok := readModeFile(globalModePath()); ok && gMode == "off" {
+		return RDDModeState{Mode: "off", Source: "global"}
+	}
+	if p, err := repoModePath(cwd); err == nil {
+		if rMode, ok := readModeFile(p); ok {
+			return RDDModeState{Mode: rMode, Source: "repo"}
+		}
+	}
+	if gMode, ok := readModeFile(globalModePath()); ok {
+		return RDDModeState{Mode: gMode, Source: "global"}
+	}
+	return RDDModeState{Mode: "on", Source: "default"}
+}
+
+// SetMode updates global or repo-local RDD mode with 0600 permissions.
+func SetMode(cwd, scope, mode string) (RDDModeState, error) {
+	if mode != "on" && mode != "off" {
+		return RDDModeState{}, fmt.Errorf("invalid RDD mode %q", mode)
+	}
+	switch scope {
+	case "global":
+		if err := writePrivateJSON(globalModePath(), modeFile{Mode: mode}); err != nil {
+			return RDDModeState{}, err
+		}
+	case "repo":
+		p, err := repoModePath(cwd)
+		if err != nil {
+			return RDDModeState{}, err
+		}
+		if mode == "on" {
+			// Matches gentle-shell: repo enable clears local off override (cannot override global off).
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return RDDModeState{}, err
+			}
+		} else {
+			if err := writePrivateJSON(p, modeFile{Mode: "off"}); err != nil {
+				return RDDModeState{}, err
+			}
+		}
+	default:
+		return RDDModeState{}, fmt.Errorf("invalid scope %q (use global or repo)", scope)
+	}
+	return ResolveMode(cwd), nil
+}
+
+func fallbackRepoDir(cwd string) string {
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		abs = cwd
+	}
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = eval
+	}
+	h := sha256.Sum256([]byte(abs))
+	return filepath.Join(os.TempDir(), "gentle-odd-rdd", hex.EncodeToString(h[:12]))
+}
+
+func receiptsDir(cwd string) (string, error) {
+	gdir, err := RepoGitDir(cwd)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(gdir, "gentle-odd", "receipts"), nil
+}
+
+func fallbackReceiptsDir(cwd string) string {
+	return filepath.Join(fallbackRepoDir(cwd), "receipts")
+}
+
+func boundaryPath(cwd string) (string, error) {
+	gdir, err := RepoGitDir(cwd)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(gdir, "gentle-odd", "boundary.json"), nil
+}
+
+func fallbackBoundaryPath(cwd string) string {
+	return filepath.Join(fallbackRepoDir(cwd), "boundary.json")
+}
+
+func LoadBoundary(cwd string) (*BoundaryState, error) {
+	p, err := boundaryPath(cwd)
+	if err != nil {
+		return nil, err
+	}
+	candidates := []string{p, fallbackBoundaryPath(cwd)}
+	var newestData []byte
+	var newestMod int64
+	for _, cand := range candidates {
+		info, sErr := os.Stat(cand)
+		if sErr != nil {
+			continue
+		}
+		if data, rErr := os.ReadFile(cand); rErr == nil {
+			if newestData == nil || info.ModTime().UnixNano() >= newestMod {
+				newestData = data
+				newestMod = info.ModTime().UnixNano()
+			}
+		}
+	}
+	if newestData == nil {
+		return &BoundaryState{Branches: map[string]string{}}, nil
+	}
+	var b BoundaryState
+	if err := json.Unmarshal(newestData, &b); err != nil {
+		return nil, err
+	}
+	if b.Branches == nil {
+		b.Branches = map[string]string{}
+	}
+	return &b, nil
+}
+
+func SaveBoundary(cwd string, b *BoundaryState) error {
+	p, err := boundaryPath(cwd)
+	if err != nil {
+		return err
+	}
+	if wErr := writePrivateJSON(p, b); wErr != nil {
+		if isPermissionErr(wErr) {
+			return writePrivateJSON(fallbackBoundaryPath(cwd), b)
+		}
+		return wErr
+	}
+	return nil
+}
+
+func isPermissionErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "operation not permitted")
+}
+
+func saveReceiptWithFallback(cwd, lineageID string, rec *Receipt) (string, error) {
+	rdir, err := receiptsDir(cwd)
+	if err != nil {
+		return "", err
+	}
+	primary := filepath.Join(rdir, lineageID+".json")
+	if wErr := writePrivateJSON(primary, rec); wErr != nil {
+		if isPermissionErr(wErr) {
+			fb := filepath.Join(fallbackReceiptsDir(cwd), lineageID+".json")
+			if fbErr := writePrivateJSON(fb, rec); fbErr != nil {
+				return "", fbErr
+			}
+			return fb, nil
+		}
+		return "", wErr
+	}
+	return primary, nil
+}
+
+func newLineageID() (string, error) {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return "lin-" + hex.EncodeToString(buf), nil
+}
+
+func writePrivateJSON(target string, v any) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(dir, 0o700)
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := fmt.Sprintf("%s.tmp.%d", target, os.Getpid())
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, target)
+}

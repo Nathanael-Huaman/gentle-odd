@@ -1,0 +1,636 @@
+package profiles
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"gentle-odd/internal/gitutil"
+)
+
+// Ported from Gentleman-Programming/gentle-shell lib/agent-profiles.ts & lib/agent-profile-pin.ts.
+
+const (
+	ProfilesKind    = "gentle-odd.agent_model_profiles"
+	ProfilesVersion = 1
+
+	ModeOrganic        = "organic"
+	ModeFullDelegation = "full-delegation"
+)
+
+var (
+	ValidRoles = []string{
+		"gentle-ai-explore",
+		"gentle-ai-worker",
+		"gentle-ai-verify",
+		"review-risk",
+		"review-readability",
+		"review-reliability",
+		"review-resilience",
+		"jd-judge-a",
+		"jd-judge-b",
+		"jd-fix-agent",
+	}
+
+	validRoleSet    = toSet(ValidRoles)
+	validEfforts    = map[string]bool{"": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true}
+	profileNameRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	reservedNames   = map[string]bool{"__proto__": true, "constructor": true, "prototype": true}
+)
+
+func toSet(items []string) map[string]bool {
+	m := make(map[string]bool, len(items))
+	for _, s := range items {
+		m[s] = true
+	}
+	return m
+}
+
+// RoleRouting defines model, reasoning effort, and fallback chain for one agent role.
+type RoleRouting struct {
+	Model     string   `json:"model,omitempty"`
+	Effort    string   `json:"effort,omitempty"`
+	Fallbacks []string `json:"fallbacks,omitempty"`
+}
+
+// ProfileWorkflow holds per-profile orchestrator mode settings.
+type ProfileWorkflow struct {
+	OrchestratorMode string `json:"orchestratorMode"`
+}
+
+// ProfilesFile is persisted to global state as profiles.json.
+type ProfilesFile struct {
+	Kind     string                            `json:"kind"`
+	Version  int                               `json:"version"`
+	Active   string                            `json:"active"`
+	Profiles map[string]map[string]RoleRouting `json:"profiles"`
+	Workflow map[string]ProfileWorkflow        `json:"workflow,omitempty"`
+}
+
+type repoPinFile struct {
+	Profile string `json:"profile"`
+}
+
+type repoModeFile struct {
+	Mode string `json:"mode"`
+}
+
+// ResolvedMode reports the effective orchestrator mode and its deciding source.
+type ResolvedMode struct {
+	Mode    string `json:"mode"`
+	Source  string `json:"source"`
+	Profile string `json:"profile"`
+}
+
+// ResolvedRole reports the resolved model, effort, and fallbacks for a role.
+type ResolvedRole struct {
+	Role      string   `json:"role"`
+	Model     string   `json:"model,omitempty"`
+	Effort    string   `json:"effort,omitempty"`
+	Fallbacks []string `json:"fallbacks,omitempty"`
+	Profile   string   `json:"profile"`
+	Source    string   `json:"source"`
+}
+
+// GlobalStateDir returns the persistent state directory for gentle-odd.
+// Always resolves to ~/.gemini/config/plugins/gentle-odd/.state (unless
+// GENTLE_ODD_STATE_DIR is set for tests) so hooks, CLI, and TUI share state
+// even when Antigravity injects PLUGIN_DATA into hook processes.
+func GlobalStateDir() string {
+	if v := strings.TrimSpace(os.Getenv("GENTLE_ODD_STATE_DIR")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), "gentle-odd-state")
+	}
+	return filepath.Join(home, ".gemini", "config", "plugins", "gentle-odd", ".state")
+}
+
+func profilesPath() string {
+	return filepath.Join(GlobalStateDir(), "profiles.json")
+}
+
+// DefaultProfiles returns the built-in default profile structure without writing to disk.
+func DefaultProfiles() *ProfilesFile {
+	return &ProfilesFile{
+		Kind:    ProfilesKind,
+		Version: ProfilesVersion,
+		Active:  "default",
+		Profiles: map[string]map[string]RoleRouting{
+			"default": {
+				"gentle-ai-explore":  {Model: "gemini-4-carbon-low", Effort: "low", Fallbacks: []string{"gemini-4-hydrogen-low"}},
+				"gentle-ai-worker":   {Model: "gemini-4-neon-high", Effort: "high", Fallbacks: []string{"claude-sonnet-5-5-high"}},
+				"gentle-ai-verify":   {Model: "claude-sonnet-5-5-high", Effort: "high", Fallbacks: []string{"gemini-4-neon-high"}},
+				"review-risk":        {Model: "claude-opus-5-5-medium", Effort: "medium", Fallbacks: []string{"gemini-4-neon-high"}},
+				"review-readability": {Model: "gemini-4-carbon-medium", Effort: "medium"},
+				"review-reliability": {Model: "gemini-4-neon-high", Effort: "high"},
+				"review-resilience":  {Model: "claude-sonnet-5-5-high", Effort: "high"},
+				"jd-judge-a":         {Model: "gemini-4-neon-high", Effort: "high"},
+				"jd-judge-b":         {Model: "claude-opus-5-5-high", Effort: "high"},
+				"jd-fix-agent":       {Model: "claude-sonnet-5-5-high", Effort: "high"},
+			},
+		},
+		Workflow: map[string]ProfileWorkflow{
+			"default": {OrchestratorMode: ModeOrganic},
+		},
+	}
+}
+
+// LoadProfiles reads profiles.json read-only, falling back to DefaultProfiles if absent.
+func LoadProfiles() (*ProfilesFile, bool, error) {
+	data, err := os.ReadFile(profilesPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DefaultProfiles(), false, nil
+		}
+		return nil, false, err
+	}
+	var pf ProfilesFile
+	if err := json.Unmarshal(data, &pf); err != nil {
+		return nil, true, fmt.Errorf("parse profiles.json: %w", err)
+	}
+	if pf.Profiles == nil {
+		pf.Profiles = map[string]map[string]RoleRouting{}
+	}
+	if pf.Workflow == nil {
+		pf.Workflow = map[string]ProfileWorkflow{}
+	}
+	if pf.Active == "" {
+		pf.Active = "default"
+	}
+	if _, ok := pf.Profiles[pf.Active]; !ok {
+		pf.Profiles[pf.Active] = map[string]RoleRouting{}
+	}
+	return &pf, true, nil
+}
+
+// SaveProfiles writes profiles.json atomically with 0600 permissions.
+func SaveProfiles(pf *ProfilesFile) error {
+	pf.Kind = ProfilesKind
+	pf.Version = ProfilesVersion
+	return writeJSONAtomic(profilesPath(), pf)
+}
+
+func writeJSONAtomic(target string, v any) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := fmt.Sprintf("%s.tmp.%d", target, os.Getpid())
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, target)
+}
+
+func repoGitCommonDir(cwd string) string {
+	if strings.TrimSpace(cwd) == "" {
+		return ""
+	}
+	dir, err := gitutil.RunGit(cwd, "rev-parse", "--git-common-dir")
+	if err != nil || dir == "" {
+		return ""
+	}
+	if filepath.IsAbs(dir) {
+		return filepath.Clean(dir)
+	}
+	return filepath.Join(cwd, dir)
+}
+
+func readRepoPin(cwd string) string {
+	gdir := repoGitCommonDir(cwd)
+	if gdir == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(gdir, "gentle-odd", "profile.json"))
+	if err != nil {
+		return ""
+	}
+	var pin repoPinFile
+	if err := json.Unmarshal(data, &pin); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(pin.Profile)
+}
+
+func readRepoMode(cwd string) string {
+	gdir := repoGitCommonDir(cwd)
+	if gdir == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(gdir, "gentle-odd", "orchestrator-mode.json"))
+	if err != nil {
+		return ""
+	}
+	var m repoModeFile
+	if err := json.Unmarshal(data, &m); err != nil {
+		return ""
+	}
+	if m.Mode == ModeOrganic || m.Mode == ModeFullDelegation {
+		return m.Mode
+	}
+	return ""
+}
+
+// ReadRepoMode returns the repo-local orchestrator mode override, or "" if inherited.
+func ReadRepoMode(cwd string) string {
+	return readRepoMode(cwd)
+}
+
+// ReadRepoPin returns the repo-local pinned profile name, or "" if unpinned.
+func ReadRepoPin(cwd string) string {
+	return readRepoPin(cwd)
+}
+
+// SetRepoMode sets or clears (when mode == "") the repo-local orchestrator mode override.
+func SetRepoMode(cwd, mode string) error {
+	gdir := repoGitCommonDir(cwd)
+	if gdir == "" {
+		return fmt.Errorf("not inside a git repository")
+	}
+	target := filepath.Join(gdir, "gentle-odd", "orchestrator-mode.json")
+	if mode == "" {
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if mode != ModeOrganic && mode != ModeFullDelegation {
+		return fmt.Errorf("invalid mode %q", mode)
+	}
+	return writeJSONAtomic(target, repoModeFile{Mode: mode})
+}
+
+// SetRepoPin pins or unpins (when name == "") a profile to the repository.
+func SetRepoPin(cwd, name string) error {
+	gdir := repoGitCommonDir(cwd)
+	if gdir == "" {
+		return fmt.Errorf("not inside a git repository")
+	}
+	target := filepath.Join(gdir, "gentle-odd", "profile.json")
+	if name == "" {
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return writeJSONAtomic(target, repoPinFile{Profile: name})
+}
+
+// ResolveEffectiveProfile returns the active profile name and its source ("repo-pin", "global", or "default").
+func ResolveEffectiveProfile(cwd string) (string, string, *ProfilesFile, error) {
+	pf, exists, err := LoadProfiles()
+	if err != nil {
+		return "", "", nil, err
+	}
+	if pin := readRepoPin(cwd); pin != "" {
+		if _, ok := pf.Profiles[pin]; ok {
+			return pin, "repo-pin", pf, nil
+		}
+	}
+	src := "default"
+	if exists {
+		src = "global"
+	}
+	return pf.Active, src, pf, nil
+}
+
+// ResolveEffectiveMode resolves organic vs full-delegation read-only.
+func ResolveEffectiveMode(cwd string) ResolvedMode {
+	profileName, _, pf, err := ResolveEffectiveProfile(cwd)
+	if err != nil || pf == nil {
+		return ResolvedMode{Mode: ModeOrganic, Source: "default", Profile: "default"}
+	}
+	if repoMode := readRepoMode(cwd); repoMode != "" {
+		return ResolvedMode{Mode: repoMode, Source: "repo", Profile: profileName}
+	}
+	if wf, ok := pf.Workflow[profileName]; ok && (wf.OrchestratorMode == ModeOrganic || wf.OrchestratorMode == ModeFullDelegation) {
+		return ResolvedMode{Mode: wf.OrchestratorMode, Source: "profile:" + profileName, Profile: profileName}
+	}
+	return ResolvedMode{Mode: ModeOrganic, Source: "default", Profile: profileName}
+}
+
+// ResolveRole resolves model, effort, and fallbacks for a role with CLI overrides winning.
+func ResolveRole(cwd, role, modelOverride, effortOverride string) (ResolvedRole, error) {
+	if !validRoleSet[role] {
+		return ResolvedRole{}, fmt.Errorf("unknown role %q (valid: %s)", role, strings.Join(ValidRoles, ", "))
+	}
+	if !validEfforts[effortOverride] {
+		return ResolvedRole{}, fmt.Errorf("invalid effort %q (valid: low, medium, high, xhigh, max)", effortOverride)
+	}
+	profileName, src, pf, err := ResolveEffectiveProfile(cwd)
+	if err != nil {
+		return ResolvedRole{}, err
+	}
+	entry := pf.Profiles[profileName][role]
+	res := ResolvedRole{
+		Role:      role,
+		Model:     entry.Model,
+		Effort:    entry.Effort,
+		Fallbacks: append([]string(nil), entry.Fallbacks...),
+		Profile:   profileName,
+		Source:    src,
+	}
+	if strings.TrimSpace(modelOverride) != "" {
+		res.Model = strings.TrimSpace(modelOverride)
+		res.Source = "cli-override"
+	}
+	if strings.TrimSpace(effortOverride) != "" {
+		res.Effort = strings.TrimSpace(effortOverride)
+	}
+	return res, nil
+}
+
+func isValidProfileName(name string) bool {
+	return profileNameRe.MatchString(name) && !reservedNames[name]
+}
+
+// RunCLI handles `gentle-odd profile ...` subcommands.
+func RunCLI(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role>")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		names := make([]string, 0, len(pf.Profiles))
+		for k := range pf.Profiles {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		return printJSON(map[string]any{
+			"active":   pf.Active,
+			"profiles": names,
+			"workflow": pf.Workflow,
+		})
+
+	case "show":
+		fs := flag.NewFlagSet("profile show", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "workspace directory")
+		_ = fs.Bool("json", true, "json output")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		dir := resolveCWD(*cwd)
+		name, src, pf, err := ResolveEffectiveProfile(dir)
+		if err != nil {
+			return err
+		}
+		mode := ResolveEffectiveMode(dir)
+		return printJSON(map[string]any{
+			"profile": name,
+			"source":  src,
+			"mode":    mode,
+			"roles":   pf.Profiles[name],
+		})
+
+	case "create":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: gentle-odd profile create <name> [--mode organic|full-delegation]")
+		}
+		name := rest[0]
+		if !isValidProfileName(name) {
+			return fmt.Errorf("invalid profile name %q", name)
+		}
+		fs := flag.NewFlagSet("profile create", flag.ContinueOnError)
+		mode := fs.String("mode", ModeOrganic, "orchestrator mode")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if *mode != ModeOrganic && *mode != ModeFullDelegation {
+			return fmt.Errorf("invalid mode %q (use organic or full-delegation)", *mode)
+		}
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		if _, exists := pf.Profiles[name]; exists {
+			return fmt.Errorf("profile %q already exists", name)
+		}
+		// Clone active profile routing as starting point
+		cloned := map[string]RoleRouting{}
+		for role, cfg := range pf.Profiles[pf.Active] {
+			cloned[role] = RoleRouting{
+				Model:     cfg.Model,
+				Effort:    cfg.Effort,
+				Fallbacks: append([]string(nil), cfg.Fallbacks...),
+			}
+		}
+		pf.Profiles[name] = cloned
+		pf.Workflow[name] = ProfileWorkflow{OrchestratorMode: *mode}
+		if err := SaveProfiles(pf); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"created": name, "mode": *mode})
+
+	case "use":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: gentle-odd profile use <name>")
+		}
+		name := rest[0]
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		if _, exists := pf.Profiles[name]; !exists {
+			return fmt.Errorf("profile %q not found", name)
+		}
+		pf.Active = name
+		if err := SaveProfiles(pf); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"active": name})
+
+	case "pin":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: gentle-odd profile pin <name> [--cwd <dir>]")
+		}
+		name := rest[0]
+		fs := flag.NewFlagSet("profile pin", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "repository directory")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		if _, exists := pf.Profiles[name]; !exists {
+			return fmt.Errorf("profile %q not found", name)
+		}
+		gdir := repoGitCommonDir(resolveCWD(*cwd))
+		if gdir == "" {
+			return fmt.Errorf("not inside a git repository")
+		}
+		pinPath := filepath.Join(gdir, "gentle-odd", "profile.json")
+		if err := writeJSONAtomic(pinPath, repoPinFile{Profile: name}); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"pinned": name, "path": pinPath})
+
+	case "unpin":
+		fs := flag.NewFlagSet("profile unpin", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "repository directory")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		gdir := repoGitCommonDir(resolveCWD(*cwd))
+		if gdir == "" {
+			return fmt.Errorf("not inside a git repository")
+		}
+		pinPath := filepath.Join(gdir, "gentle-odd", "profile.json")
+		if err := os.Remove(pinPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return printJSON(map[string]any{"unpinned": true})
+
+	case "mode":
+		return runModeCLI(rest)
+
+	case "set-role":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: gentle-odd profile set-role <role> --model <id> [--effort <level>] [--fallback <m1,m2>] [--profile <name>]")
+		}
+		role := rest[0]
+		if !validRoleSet[role] {
+			return fmt.Errorf("unknown role %q (valid: %s)", role, strings.Join(ValidRoles, ", "))
+		}
+		fs := flag.NewFlagSet("profile set-role", flag.ContinueOnError)
+		model := fs.String("model", "", "model id")
+		effort := fs.String("effort", "", "reasoning effort (low|medium|high|xhigh|max)")
+		fallback := fs.String("fallback", "", "comma-separated fallback model ids")
+		profileName := fs.String("profile", "", "target profile (default active)")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if !validEfforts[*effort] {
+			return fmt.Errorf("invalid effort %q", *effort)
+		}
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		targetProfile := pf.Active
+		if strings.TrimSpace(*profileName) != "" {
+			targetProfile = strings.TrimSpace(*profileName)
+		}
+		if _, ok := pf.Profiles[targetProfile]; !ok {
+			return fmt.Errorf("profile %q not found", targetProfile)
+		}
+		cur := pf.Profiles[targetProfile][role]
+		if strings.TrimSpace(*model) != "" {
+			cur.Model = strings.TrimSpace(*model)
+		}
+		if strings.TrimSpace(*effort) != "" {
+			cur.Effort = strings.TrimSpace(*effort)
+		}
+		if strings.TrimSpace(*fallback) != "" {
+			var fbs []string
+			for _, item := range strings.Split(*fallback, ",") {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					fbs = append(fbs, trimmed)
+				}
+			}
+			cur.Fallbacks = fbs
+		}
+		pf.Profiles[targetProfile][role] = cur
+		if err := SaveProfiles(pf); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"profile": targetProfile, "role": role, "routing": cur})
+
+	default:
+		return fmt.Errorf("unknown profile subcommand %q", sub)
+	}
+}
+
+func runModeCLI(args []string) error {
+	if len(args) == 0 || args[0] == "status" {
+		fs := flag.NewFlagSet("profile mode status", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "workspace directory")
+		_ = fs.Bool("json", true, "json output")
+		if len(args) > 0 {
+			if err := fs.Parse(args[1:]); err != nil {
+				return err
+			}
+		}
+		return printJSON(ResolveEffectiveMode(resolveCWD(*cwd)))
+	}
+	if args[0] == "set" {
+		if len(args) < 2 {
+			return fmt.Errorf("usage: gentle-odd profile mode set <organic|full-delegation> [--scope profile|repo] [--cwd <dir>]")
+		}
+		mode := args[1]
+		if mode != ModeOrganic && mode != ModeFullDelegation {
+			return fmt.Errorf("invalid mode %q (use organic or full-delegation)", mode)
+		}
+		fs := flag.NewFlagSet("profile mode set", flag.ContinueOnError)
+		scope := fs.String("scope", "profile", "scope: profile or repo")
+		cwd := fs.String("cwd", "", "workspace directory")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		dir := resolveCWD(*cwd)
+		switch *scope {
+		case "repo":
+			gdir := repoGitCommonDir(dir)
+			if gdir == "" {
+				return fmt.Errorf("not inside a git repository")
+			}
+			target := filepath.Join(gdir, "gentle-odd", "orchestrator-mode.json")
+			if err := writeJSONAtomic(target, repoModeFile{Mode: mode}); err != nil {
+				return err
+			}
+			return printJSON(ResolveEffectiveMode(dir))
+		case "profile":
+			profileName, _, pf, err := ResolveEffectiveProfile(dir)
+			if err != nil {
+				return err
+			}
+			pf.Workflow[profileName] = ProfileWorkflow{OrchestratorMode: mode}
+			if err := SaveProfiles(pf); err != nil {
+				return err
+			}
+			return printJSON(ResolveEffectiveMode(dir))
+		default:
+			return fmt.Errorf("invalid scope %q (use profile or repo)", *scope)
+		}
+	}
+	return fmt.Errorf("usage: gentle-odd profile mode <status|set>")
+}
+
+func resolveCWD(cwd string) string {
+	if strings.TrimSpace(cwd) != "" {
+		return cwd
+	}
+	d, _ := os.Getwd()
+	return d
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}

@@ -1,0 +1,49 @@
+{
+  "gentle-odd-lifecycle": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/gentle-odd hook session-start",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/gentle-odd hook pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file|view_file|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/gentle-odd hook pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file|view_file|grep_search|find_by_name|list_dir|edit_file|write_file|run_command|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/gentle-odd hook post-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/gentle-odd hook stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

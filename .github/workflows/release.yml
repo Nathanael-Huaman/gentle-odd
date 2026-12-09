@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0; defaults to ref name)'
+        required: false
+        type: string
+
+jobs:
+  test:
+    name: Go Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: scripts/src/go.mod
+          cache-dependency-path: scripts/src/go.mod
+
+      - name: Run unit tests with race detector
+        working-directory: scripts/src
+        run: go test -v -count=1 -race ./...
+
+  release:
+    name: Build & Publish Release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: scripts/src/go.mod
+          cache-dependency-path: scripts/src/go.mod
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ ! "$TAG" =~ ^v ]]; then
+            echo "error: release tag must start with 'v' (got: $TAG)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Cross-compile and package release archives
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          targets=(
+            "darwin/arm64"
+            "darwin/amd64"
+            "linux/amd64"
+            "linux/arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            stage="$(mktemp -d)"
+
+            echo "Building gentle-odd for ${GOOS}/${GOARCH}..."
+            (
+              cd scripts/src
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+                go build -trimpath -ldflags="-s -w" -o "$stage/gentle-odd" ./cmd/gentle-odd
+            )
+
+            pkg="$stage/pkg"
+            mkdir -p "$pkg/scripts"
+            cp plugin.json hooks.json mcp_config.json README.md "$pkg/"
+            cp -R rules skills agents "$pkg/"
+            cp -R scripts/src "$pkg/scripts/src"
+            cp "$stage/gentle-odd" "$pkg/scripts/gentle-odd"
+            chmod 755 "$pkg/scripts/gentle-odd"
+
+            archive="gentle-odd-${TAG}-${GOOS}-${GOARCH}.tar.gz"
+            tar -C "$pkg" -czf "dist/${archive}" \
+              plugin.json \
+              hooks.json \
+              mcp_config.json \
+              README.md \
+              rules \
+              skills \
+              agents \
+              scripts/gentle-odd \
+              scripts/src
+
+            rm -rf "$stage"
+          done
+
+          (
+            cd dist
+            sha256sum gentle-odd-*.tar.gz > checksums.txt
+            cat checksums.txt
+          )
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/gentle-odd-*.tar.gz
+            dist/checksums.txt

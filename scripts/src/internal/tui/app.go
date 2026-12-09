@@ -1,0 +1,653 @@
+package tui
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"gentle-odd/internal/gitutil"
+	"gentle-odd/internal/profiles"
+	"gentle-odd/internal/rdd"
+)
+
+// Key represents a parsed terminal keypress.
+type Key string
+
+const (
+	KeyUp        Key = "up"
+	KeyDown      Key = "down"
+	KeyLeft      Key = "left"
+	KeyRight     Key = "right"
+	KeyEnter     Key = "enter"
+	KeySpace     Key = "space"
+	KeyTab       Key = "tab"
+	KeyEsc       Key = "esc"
+	KeyBackspace Key = "backspace"
+	KeyCtrlC     Key = "ctrl+c"
+)
+
+const (
+	TabModes = 0
+	TabRoles = 1
+	TabRDD   = 2
+)
+
+// Overlay identifies an active modal dialog so users never need hidden hotkeys.
+type Overlay int
+
+const (
+	OverlayNone Overlay = iota
+	OverlayProfilePicker
+	OverlayNewProfile
+	OverlayRoleEditor
+	OverlayModelPicker
+)
+
+var effortOrder = []string{"", "low", "medium", "high", "xhigh", "max"}
+
+// App holds the complete pure interactive state for `gentle-odd`.
+type App struct {
+	Cwd           string
+	Width         int
+	Height        int
+	IsGitRepo     bool
+	Tab           int
+	Cursor        [3]int
+	Overlay       Overlay
+	Profiles      *profiles.ProfilesFile
+	ProfileNames  []string
+	ActiveProfile string
+	ProfileSource string
+	RepoPinned    string
+	RepoMode      string
+	EffectiveMode profiles.ResolvedMode
+	RDDState      rdd.RDDModeState
+	EngramStatus  string
+	Models        []string
+	ModelsLive    bool
+	Assessment    *rdd.Assessment
+	AssessErr     string
+	ActiveTasks   []string
+	CommitSlice   string
+	StatusToast   string
+	ToastIsError  bool
+	Quit          bool
+
+	// Overlay state
+	PickerCursor     int
+	PickerQuery      string
+	PickerForFallbck bool
+	RoleEditorRole   string
+	RoleEditorCursor int // 0=Model, 1=Effort, 2=Fallback
+	NewProfileInput  string
+	NewProfileMode   string
+}
+
+// NewApp initializes the TUI state from live disk/git/engram state.
+func NewApp(cwd string, models []string, liveModels bool) *App {
+	if strings.TrimSpace(cwd) == "" {
+		cwd, _ = os.Getwd()
+	}
+	if len(models) == 0 {
+		models = append([]string(nil), DefaultModelCatalog...)
+	}
+	a := &App{
+		Cwd:            cwd,
+		Width:          92,
+		Height:         28,
+		Models:         models,
+		ModelsLive:     liveModels,
+		NewProfileMode: profiles.ModeOrganic,
+	}
+	a.Refresh()
+	return a
+}
+
+// SetSize updates the terminal viewport dimensions safely.
+func (a *App) SetSize(width, height int) {
+	if width >= 54 {
+		a.Width = width
+	}
+	if height >= 16 {
+		a.Height = height
+	}
+}
+
+// Refresh reloads profile, RDD, Engram, tasks, and git assessment state.
+func (a *App) Refresh() {
+	_, gitErr := rdd.RepoGitDir(a.Cwd)
+	a.IsGitRepo = gitErr == nil
+
+	name, src, pf, err := profiles.ResolveEffectiveProfile(a.Cwd)
+	if err != nil || pf == nil {
+		pf = profiles.DefaultProfiles()
+		name = pf.Active
+		src = "default"
+	}
+	a.Profiles = pf
+	a.ActiveProfile = name
+	a.ProfileSource = src
+	names := make([]string, 0, len(pf.Profiles))
+	for k := range pf.Profiles {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	a.ProfileNames = names
+
+	a.RepoPinned = profiles.ReadRepoPin(a.Cwd)
+	a.RepoMode = profiles.ReadRepoMode(a.Cwd)
+	a.EffectiveMode = profiles.ResolveEffectiveMode(a.Cwd)
+	a.RDDState = rdd.ResolveMode(a.Cwd)
+	a.EngramStatus = pingEngram()
+	a.ActiveTasks = scanODDTasks(a.Cwd)
+	if a.IsGitRepo {
+		a.CommitSlice = gitutil.CommitSliceReport(a.Cwd)
+		ass, aErr := rdd.Assess(rdd.AssessOptions{Cwd: a.Cwd, CommittedOnly: false})
+		if aErr != nil {
+			a.Assessment = nil
+			a.AssessErr = aErr.Error()
+		} else {
+			a.Assessment = ass
+			a.AssessErr = ""
+		}
+	} else {
+		a.Assessment = nil
+		a.AssessErr = "Not inside a git repository"
+		a.CommitSlice = ""
+	}
+}
+
+func pingEngram() string {
+	url := strings.TrimSpace(os.Getenv("GENTLE_ODD_ENGRAM_HEALTH_URL"))
+	if url == "" {
+		url = "http://127.0.0.1:7437/health"
+	}
+	client := &http.Client{Timeout: 400 * time.Millisecond}
+	resp, err := client.Get(url)
+	if err != nil {
+		return "offline"
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2048)).Decode(&body); err == nil && body.Version != "" {
+		return "ok v" + body.Version
+	}
+	return "ok"
+}
+
+func scanODDTasks(cwd string) []string {
+	entries, err := os.ReadDir(filepath.Join(cwd, "odd", "tasks"))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+			out = append(out, "odd/tasks/"+e.Name())
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (a *App) setToast(msg string, isErr bool) {
+	a.StatusToast = msg
+	a.ToastIsError = isErr
+}
+
+func (a *App) maxRows() int {
+	switch a.Tab {
+	case TabModes:
+		return 7 // 5 settings + Pin/Unpin + Create Profile
+	case TabRoles:
+		return len(profiles.ValidRoles)
+	default:
+		return 1
+	}
+}
+
+// FilteredModels returns the list of selectable models matching PickerQuery (always includes "(inherit / none)").
+func (a *App) FilteredModels() []string {
+	q := strings.ToLower(strings.TrimSpace(a.PickerQuery))
+	var out []string
+	if q == "" || strings.Contains("inherit none default", q) {
+		out = append(out, "")
+	}
+	for _, m := range a.Models {
+		if q == "" || strings.Contains(strings.ToLower(m), q) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// HandleKey routes a keypress to either the active modal overlay or the main view.
+func (a *App) HandleKey(k Key) {
+	if k == KeyCtrlC {
+		a.Quit = true
+		return
+	}
+	if a.Overlay != OverlayNone {
+		a.handleOverlayKey(k)
+		return
+	}
+
+	a.StatusToast = ""
+	a.ToastIsError = false
+
+	switch k {
+	case "q", KeyEsc:
+		a.Quit = true
+		return
+	case KeyTab:
+		a.Tab = (a.Tab + 1) % 3
+		return
+	case "1":
+		a.Tab = TabModes
+		return
+	case "2":
+		a.Tab = TabRoles
+		return
+	case "3":
+		a.Tab = TabRDD
+		return
+	case "r":
+		a.Refresh()
+		a.setToast("Refreshed live status", false)
+		return
+	case KeyUp, "k":
+		if a.Cursor[a.Tab] > 0 {
+			a.Cursor[a.Tab]--
+		}
+		return
+	case KeyDown, "j":
+		if a.Cursor[a.Tab] < a.maxRows()-1 {
+			a.Cursor[a.Tab]++
+		}
+		return
+	}
+
+	switch a.Tab {
+	case TabModes:
+		a.handleModesKey(k)
+	case TabRoles:
+		if k == KeyEnter || k == KeySpace || k == KeyRight {
+			a.RoleEditorRole = profiles.ValidRoles[a.Cursor[TabRoles]]
+			a.RoleEditorCursor = 0
+			a.Overlay = OverlayRoleEditor
+		}
+	case TabRDD:
+		if k == KeyEnter || k == KeySpace {
+			a.Refresh()
+			a.setToast("Re-ran RDD assess on workspace", false)
+		}
+	}
+}
+
+func (a *App) handleModesKey(k Key) {
+	delta := 0
+	if k == KeyRight || k == KeyEnter || k == KeySpace {
+		delta = 1
+	} else if k == KeyLeft {
+		delta = -1
+	}
+	if delta == 0 {
+		return
+	}
+
+	switch a.Cursor[TabModes] {
+	case 0: // Active Profile -> opens Profile Picker when Enter/Space, or cycles with Left/Right
+		if k == KeyEnter || k == KeySpace {
+			a.PickerCursor = max(0, indexOf(a.ProfileNames, a.ActiveProfile))
+			a.Overlay = OverlayProfilePicker
+			return
+		}
+		if len(a.ProfileNames) <= 1 {
+			a.setToast("Only 1 profile exists — select '+ Create new profile' below", false)
+			return
+		}
+		idx := indexOf(a.ProfileNames, a.ActiveProfile)
+		next := a.ProfileNames[(idx+delta+len(a.ProfileNames))%len(a.ProfileNames)]
+		a.Profiles.Active = next
+		if err := profiles.SaveProfiles(a.Profiles); err != nil {
+			a.setToast(err.Error(), true)
+			return
+		}
+		a.setToast("Active profile switched to "+next, false)
+		a.Refresh()
+
+	case 1: // Orchestrator Mode (Profile)
+		cur := a.Profiles.Workflow[a.ActiveProfile].OrchestratorMode
+		next := profiles.ModeFullDelegation
+		if cur == profiles.ModeFullDelegation {
+			next = profiles.ModeOrganic
+		}
+		a.Profiles.Workflow[a.ActiveProfile] = profiles.ProfileWorkflow{OrchestratorMode: next}
+		if err := profiles.SaveProfiles(a.Profiles); err != nil {
+			a.setToast(err.Error(), true)
+			return
+		}
+		a.setToast(fmt.Sprintf("Profile %q mode -> %s", a.ActiveProfile, next), false)
+		a.Refresh()
+
+	case 2: // Orchestrator Mode (This Repo)
+		if !a.IsGitRepo {
+			a.setToast("Repo override requires a git repository", true)
+			return
+		}
+		opts := []string{"", profiles.ModeOrganic, profiles.ModeFullDelegation}
+		idx := max(0, indexOf(opts, a.RepoMode))
+		next := opts[(idx+delta+len(opts))%len(opts)]
+		if err := profiles.SetRepoMode(a.Cwd, next); err != nil {
+			a.setToast(err.Error(), true)
+			return
+		}
+		lbl := next
+		if lbl == "" {
+			lbl = "inherit"
+		}
+		a.setToast("This repo orchestrator mode -> "+lbl, false)
+		a.Refresh()
+
+	case 3: // RDD Switch (This Repo)
+		if !a.IsGitRepo {
+			a.setToast("Repo RDD switch requires a git repository", true)
+			return
+		}
+		next := "off"
+		if a.RDDState.Mode == "off" && a.RDDState.Source == "repo" {
+			next = "on"
+		}
+		st, err := rdd.SetMode(a.Cwd, "repo", next)
+		if err != nil {
+			a.setToast(err.Error(), true)
+			return
+		}
+		a.setToast(fmt.Sprintf("Repo RDD -> %s (effective: %s via %s)", next, st.Mode, st.Source), false)
+		a.Refresh()
+
+	case 4: // RDD Switch (Global)
+		next := "off"
+		if a.RDDState.Mode == "off" && a.RDDState.Source == "global" {
+			next = "on"
+		}
+		st, err := rdd.SetMode(a.Cwd, "global", next)
+		if err != nil {
+			a.setToast(err.Error(), true)
+			return
+		}
+		a.setToast(fmt.Sprintf("Global RDD -> %s (effective: %s via %s)", next, st.Mode, st.Source), false)
+		a.Refresh()
+
+	case 5: // Pin / Unpin active profile to this repo (visible action row)
+		if !a.IsGitRepo {
+			a.setToast("Pinning requires a git repository", true)
+			return
+		}
+		if a.RepoPinned == a.ActiveProfile {
+			if err := profiles.SetRepoPin(a.Cwd, ""); err != nil {
+				a.setToast(err.Error(), true)
+				return
+			}
+			a.setToast("Unpinned profile from this repo", false)
+		} else {
+			_ = profiles.SaveProfiles(a.Profiles)
+			if err := profiles.SetRepoPin(a.Cwd, a.ActiveProfile); err != nil {
+				a.setToast(err.Error(), true)
+				return
+			}
+			a.setToast("Pinned profile "+a.ActiveProfile+" to this repo", false)
+		}
+		a.Refresh()
+
+	case 6: // Create new profile (visible action row -> opens clean modal)
+		a.NewProfileInput = ""
+		a.NewProfileMode = profiles.ModeFullDelegation
+		a.Overlay = OverlayNewProfile
+	}
+}
+
+func (a *App) handleOverlayKey(k Key) {
+	switch a.Overlay {
+	case OverlayProfilePicker:
+		switch k {
+		case KeyEsc, "q":
+			a.Overlay = OverlayNone
+		case KeyUp, "k":
+			if a.PickerCursor > 0 {
+				a.PickerCursor--
+			}
+		case KeyDown, "j":
+			if a.PickerCursor < len(a.ProfileNames)-1 {
+				a.PickerCursor++
+			}
+		case KeyEnter, KeySpace:
+			if a.PickerCursor >= 0 && a.PickerCursor < len(a.ProfileNames) {
+				chosen := a.ProfileNames[a.PickerCursor]
+				a.Profiles.Active = chosen
+				if err := profiles.SaveProfiles(a.Profiles); err != nil {
+					a.setToast(err.Error(), true)
+				} else {
+					a.setToast("Active profile -> "+chosen, false)
+					a.Refresh()
+				}
+			}
+			a.Overlay = OverlayNone
+		}
+
+	case OverlayNewProfile:
+		switch k {
+		case KeyEsc:
+			a.Overlay = OverlayNone
+		case KeyTab, KeyLeft, KeyRight:
+			if a.NewProfileMode == profiles.ModeOrganic {
+				a.NewProfileMode = profiles.ModeFullDelegation
+			} else {
+				a.NewProfileMode = profiles.ModeOrganic
+			}
+		case KeyBackspace:
+			if len(a.NewProfileInput) > 0 {
+				a.NewProfileInput = a.NewProfileInput[:len(a.NewProfileInput)-1]
+			}
+		case KeyEnter:
+			name := strings.TrimSpace(a.NewProfileInput)
+			if name == "" {
+				name = a.suggestProfileName()
+			}
+			if _, exists := a.Profiles.Profiles[name]; exists {
+				a.setToast(fmt.Sprintf("Profile %q already exists", name), true)
+				a.Overlay = OverlayNone
+				return
+			}
+			cloned := map[string]profiles.RoleRouting{}
+			for role, cfg := range a.Profiles.Profiles[a.ActiveProfile] {
+				cloned[role] = profiles.RoleRouting{
+					Model:     cfg.Model,
+					Effort:    cfg.Effort,
+					Fallbacks: append([]string(nil), cfg.Fallbacks...),
+				}
+			}
+			a.Profiles.Profiles[name] = cloned
+			a.Profiles.Workflow[name] = profiles.ProfileWorkflow{OrchestratorMode: a.NewProfileMode}
+			a.Profiles.Active = name
+			if err := profiles.SaveProfiles(a.Profiles); err != nil {
+				a.setToast(err.Error(), true)
+			} else {
+				a.setToast(fmt.Sprintf("Created & activated %q (%s)", name, a.NewProfileMode), false)
+				a.Refresh()
+			}
+			a.Overlay = OverlayNone
+		default:
+			if isAllowedProfileChar(k) && len(a.NewProfileInput) < 32 {
+				a.NewProfileInput += string(k)
+			}
+		}
+
+	case OverlayRoleEditor:
+		cur := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]
+		switch k {
+		case KeyEsc, "q":
+			a.Overlay = OverlayNone
+		case KeyUp, "k":
+			if a.RoleEditorCursor > 0 {
+				a.RoleEditorCursor--
+			}
+		case KeyDown, "j":
+			if a.RoleEditorCursor < 2 {
+				a.RoleEditorCursor++
+			}
+		case KeyLeft, KeyRight:
+			if a.RoleEditorCursor == 1 {
+				delta := 1
+				if k == KeyLeft {
+					delta = -1
+				}
+				idx := max(0, indexOf(effortOrder, cur.Effort))
+				cur.Effort = effortOrder[(idx+delta+len(effortOrder))%len(effortOrder)]
+				a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole] = cur
+				if err := profiles.SaveProfiles(a.Profiles); err != nil {
+					a.setToast(err.Error(), true)
+				} else {
+					lbl := cur.Effort
+					if lbl == "" {
+						lbl = "default"
+					}
+					a.setToast(fmt.Sprintf("%s effort -> %s", a.RoleEditorRole, lbl), false)
+					a.Refresh()
+				}
+			}
+		case KeyEnter, KeySpace:
+			switch a.RoleEditorCursor {
+			case 0: // Open searchable Model Picker for Primary Model
+				a.PickerForFallbck = false
+				a.PickerQuery = ""
+				a.PickerCursor = max(0, indexOf(a.FilteredModels(), cur.Model))
+				a.Overlay = OverlayModelPicker
+			case 1: // Cycle Effort
+				idx := max(0, indexOf(effortOrder, cur.Effort))
+				cur.Effort = effortOrder[(idx+1)%len(effortOrder)]
+				a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole] = cur
+				if err := profiles.SaveProfiles(a.Profiles); err != nil {
+					a.setToast(err.Error(), true)
+				} else {
+					lbl := cur.Effort
+					if lbl == "" {
+						lbl = "default"
+					}
+					a.setToast(fmt.Sprintf("%s effort -> %s", a.RoleEditorRole, lbl), false)
+					a.Refresh()
+				}
+			case 2: // Open searchable Model Picker for Fallback Model
+				a.PickerForFallbck = true
+				a.PickerQuery = ""
+				curFB := ""
+				if len(cur.Fallbacks) > 0 {
+					curFB = cur.Fallbacks[0]
+				}
+				a.PickerCursor = max(0, indexOf(a.FilteredModels(), curFB))
+				a.Overlay = OverlayModelPicker
+			}
+		}
+
+	case OverlayModelPicker:
+		items := a.FilteredModels()
+		switch k {
+		case KeyEsc:
+			a.Overlay = OverlayRoleEditor
+		case KeyUp:
+			if a.PickerCursor > 0 {
+				a.PickerCursor--
+			}
+		case KeyDown:
+			if a.PickerCursor < len(items)-1 {
+				a.PickerCursor++
+			}
+		case KeyBackspace:
+			if len(a.PickerQuery) > 0 {
+				a.PickerQuery = a.PickerQuery[:len(a.PickerQuery)-1]
+				a.PickerCursor = 0
+			}
+		case KeyEnter:
+			if len(items) == 0 {
+				return
+			}
+			if a.PickerCursor >= len(items) {
+				a.PickerCursor = len(items) - 1
+			}
+			chosen := items[a.PickerCursor]
+			cur := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]
+			if a.PickerForFallbck {
+				if chosen == "" {
+					cur.Fallbacks = nil
+				} else {
+					cur.Fallbacks = []string{chosen}
+				}
+			} else {
+				cur.Model = chosen
+			}
+			a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole] = cur
+			if err := profiles.SaveProfiles(a.Profiles); err != nil {
+				a.setToast(err.Error(), true)
+			} else {
+				lbl := chosen
+				if lbl == "" {
+					lbl = "(none / inherit)"
+				}
+				field := "model"
+				if a.PickerForFallbck {
+					field = "fallback"
+				}
+				a.setToast(fmt.Sprintf("%s %s -> %s", a.RoleEditorRole, field, lbl), false)
+				a.Refresh()
+			}
+			a.Overlay = OverlayRoleEditor
+		default:
+			if isSearchChar(k) && len(a.PickerQuery) < 32 {
+				a.PickerQuery += string(k)
+				a.PickerCursor = 0
+			}
+		}
+	}
+}
+
+func (a *App) suggestProfileName() string {
+	base := a.NewProfileMode
+	if _, ok := a.Profiles.Profiles[base]; !ok {
+		return base
+	}
+	for i := 2; ; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if _, ok := a.Profiles.Profiles[cand]; !ok {
+			return cand
+		}
+	}
+}
+
+func isAllowedProfileChar(k Key) bool {
+	if len(k) != 1 {
+		return false
+	}
+	c := k[0]
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+}
+
+func isSearchChar(k Key) bool {
+	return isAllowedProfileChar(k)
+}
+
+func indexOf(items []string, target string) int {
+	for i, it := range items {
+		if it == target {
+			return i
+		}
+	}
+	return -1
+}
