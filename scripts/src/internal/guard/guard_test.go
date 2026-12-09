@@ -1488,3 +1488,58 @@ func TestEnvSplitStringRegressions_RISK001_RISK002(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvSplitStringHashCommentAndQuadraticFix_RISK003_RISK004(t *testing.T) {
+	destructive := []string{
+		"env -S '# x' -i rm -rf /",
+		"env -S '-i # x' -S 'rm -rf /'",
+		"env -S '-a #' -S 'rm -rf /'",
+		`env -S 'sh -c "rm -rf /" # x'`,
+		"env {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-S,--split-string} {'-i # x',-v} -S 'rm -rf /'",
+	}
+	for _, cmd := range destructive {
+		matches := RecognizeDestructiveCommands(cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", cmd)
+			continue
+		}
+		if matches[0].Kind != KindFilesystem {
+			t.Errorf("for %q expected kind %q, got %q", cmd, KindFilesystem, matches[0].Kind)
+		}
+	}
+
+	sensitive := []string{
+		"env -S '-i # x' -i sh -c 'cat .env'",
+		"env -S '# x' -i cat .env",
+		"env -S '-i # x' -S 'cat .env'",
+		"env -S '-a #' -S 'cat .env'",
+	}
+	for _, cmd := range sensitive {
+		if _, ok := FindSensitivePathInCommand(cmd); !ok {
+			t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", cmd)
+		}
+	}
+
+	safeDestructive := []string{
+		"env -S '# x' -i echo hello",
+		"env -S '-i # x' -S 'echo hello'",
+		"env -S '-i # rm -rf /' echo hello",
+		"env -S '-a #' -S 'echo hello'",
+	}
+	for _, cmd := range safeDestructive {
+		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
+			t.Errorf("expected NO destructive match for %q, got %+v", cmd, matches)
+		}
+	}
+
+	safeSensitive := []string{
+		"env -S '-i # x' -i sh -c 'cat src/main.go'",
+		"env -S '# x' -i cat src/main.go",
+		"env -S '-a #' -S 'cat src/main.go'",
+	}
+	for _, cmd := range safeSensitive {
+		if got, ok := FindSensitivePathInCommand(cmd); ok {
+			t.Errorf("expected benign env command %q not to trigger sensitive path, got %q", cmd, got)
+		}
+	}
+}

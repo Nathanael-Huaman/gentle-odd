@@ -1189,3 +1189,39 @@ func TestPreToolUseEnvSplitStringRegressions_RISK001_RISK002(t *testing.T) {
 		}
 	}
 }
+
+func TestPreToolUseEnvSplitStringHashComment_RISK003_RISK004(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initHookRepo(t)
+	t.Setenv(runner.EnvChild, "")
+
+	for _, cmd := range []string{
+		"env -S '# x' -i rm -rf /",
+		"env -S '-i # x' -S 'rm -rf /'",
+		"env -S '-i # x' -i sh -c 'cat .env'",
+		"env -S '-a #' -S 'rm -rf /'",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "force_ask" {
+			t.Errorf("expected parent force_ask for %q, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"env -S '# x' -i echo hello",
+		"env -S '-i # x' -S 'echo hello'",
+		"env -S '-i # x' -i sh -c 'cat src/main.go'",
+		"env -S '-a #' -S 'echo hello'",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected parent allow for %q, got %+v", cmd, out)
+		}
+	}
+}

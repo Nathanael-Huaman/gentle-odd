@@ -621,10 +621,11 @@ func envFlagTakesNextArg(flag string) bool {
 }
 
 func envSplitStringValLooksLikeFlagOrAssign(val string) bool {
-	return envTokensLookLikeFlagsOrAssigns(splitEnvString(val), 0)
+	return envTokensLookLikeFlagsOrAssignsMode(splitEnvStringMode(val, false), 0, false) ||
+		envTokensLookLikeFlagsOrAssignsMode(splitEnvStringMode(val, true), 0, true)
 }
 
-func envTokensLookLikeFlagsOrAssigns(tokens []string, depth int) bool {
+func envTokensLookLikeFlagsOrAssignsMode(tokens []string, depth int, hashComment bool) bool {
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		if envAssignRe.MatchString(tok) {
@@ -635,13 +636,13 @@ func envTokensLookLikeFlagsOrAssigns(tokens []string, depth int) bool {
 		}
 		info := parseEnvFlag(tok)
 		if info.isSplitAttached {
-			if depth >= 4 || !envTokensLookLikeFlagsOrAssigns(splitEnvString(info.attachedPayload), depth+1) {
+			if depth >= 4 || !envTokensLookLikeFlagsOrAssignsMode(splitEnvStringMode(info.attachedPayload, hashComment), depth+1, hashComment) {
 				return false
 			}
 			continue
 		}
 		if info.isSplitNext {
-			if i+1 >= len(tokens) || depth >= 4 || !envTokensLookLikeFlagsOrAssigns(splitEnvString(tokens[i+1]), depth+1) {
+			if i+1 >= len(tokens) || depth >= 4 || !envTokensLookLikeFlagsOrAssignsMode(splitEnvStringMode(tokens[i+1], hashComment), depth+1, hashComment) {
 				return false
 			}
 			i++
@@ -1152,6 +1153,10 @@ func isEnvSpace(b byte) bool {
 }
 
 func splitEnvString(s string) []string {
+	return splitEnvStringMode(s, false)
+}
+
+func splitEnvStringMode(s string, hashComment bool) []string {
 	var tokens []string
 	var buf strings.Builder
 	hasToken := false
@@ -1170,6 +1175,9 @@ func splitEnvString(s string) []string {
 			flush()
 			i++
 			continue
+		}
+		if hashComment && !hasToken && ch == '#' {
+			break
 		}
 		if ch == '\'' {
 			hasToken = true
@@ -1234,6 +1242,10 @@ func shellJoin(args []string) string {
 }
 
 func spliceEnvArgs(args []string) ([]string, bool) {
+	return spliceEnvArgsMode(args, false)
+}
+
+func spliceEnvArgsMode(args []string, hashComment bool) ([]string, bool) {
 	cur := append([]string(nil), args...)
 	didSplice := false
 	splices := 0
@@ -1284,7 +1296,7 @@ func spliceEnvArgs(args []string) ([]string, bool) {
 			}
 			info := parseEnvFlag(v)
 			if info.isSplitAttached {
-				spliced := splitEnvString(info.attachedPayload)
+				spliced := splitEnvStringMode(info.attachedPayload, hashComment)
 				next := make([]string, 0, len(cur)-1+len(spliced))
 				next = append(next, cur[:j]...)
 				next = append(next, spliced...)
@@ -1299,7 +1311,7 @@ func spliceEnvArgs(args []string) ([]string, bool) {
 					j++
 					break
 				}
-				spliced := splitEnvString(cur[j+1])
+				spliced := splitEnvStringMode(cur[j+1], hashComment)
 				next := make([]string, 0, len(cur)-2+len(spliced))
 				next = append(next, cur[:j]...)
 				next = append(next, spliced...)
@@ -1329,15 +1341,20 @@ func envSplitStringPayloads(args []parsedWord) []string {
 	for i, a := range args {
 		raw[i] = a.value
 	}
-	spliced, didSplice := spliceEnvArgs(raw)
-	if !didSplice {
-		return nil
+	var payloads []string
+	seen := make(map[string]bool)
+	for _, hashComment := range []bool{false, true} {
+		spliced, didSplice := spliceEnvArgsMode(raw, hashComment)
+		if !didSplice {
+			continue
+		}
+		joined := shellJoin(spliced)
+		if joined != "" && !seen[joined] {
+			seen[joined] = true
+			payloads = append(payloads, joined)
+		}
 	}
-	joined := shellJoin(spliced)
-	if joined == "" {
-		return nil
-	}
-	return []string{joined}
+	return payloads
 }
 
 func pickEnvRepArg(variants []parsedWord) string {
@@ -1371,14 +1388,16 @@ func envSplitStringPayloadsPerArg(restPerArg [][]parsedWord) []string {
 	var payloads []string
 	seen := make(map[string]bool)
 	addSpliced := func(rawArgs []string) {
-		spliced, didSplice := spliceEnvArgs(rawArgs)
-		if !didSplice {
-			return
-		}
-		joined := shellJoin(spliced)
-		if joined != "" && !seen[joined] {
-			seen[joined] = true
-			payloads = append(payloads, joined)
+		for _, hashComment := range []bool{false, true} {
+			spliced, didSplice := spliceEnvArgsMode(rawArgs, hashComment)
+			if !didSplice {
+				continue
+			}
+			joined := shellJoin(spliced)
+			if joined != "" && !seen[joined] {
+				seen[joined] = true
+				payloads = append(payloads, joined)
+			}
 		}
 	}
 
@@ -1447,6 +1466,7 @@ func envSplitStringPayloadsPerArg(restPerArg [][]parsedWord) []string {
 				pair[i+2] = pv.value
 				addSpliced(pair)
 			}
+			break
 		}
 	}
 	return payloads
