@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "gentle-odd",
   "displayName": "Gentle ODD",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Organic Driven Development (ODD v1.7.0), proportional routing, organic & full-delegation modes, per-role model profiles via agy -p, safety guards, Engram MCP memory, native RDD + 4R lenses, and Judgment Day ported from Gentleman-Programming/gentle-shell.",
   "author": "Nathanael-Huaman (ported from Gentleman-Programming/gentle-shell)",
   "repository": "https://github.com/Nathanael-Huaman/gentle-odd",

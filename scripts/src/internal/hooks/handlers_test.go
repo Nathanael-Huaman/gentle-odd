@@ -290,6 +290,74 @@ func TestNativeSubagentAllowedSurfacesInFullDelegation(t *testing.T) {
 	}
 }
 
+func TestNativeSubagentIgnoresParentUserExplicitAndBackgroundTasks(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+
+	repo := initHookRepo(t)
+
+	// 1. Real Antigravity parent transcript: USER_EXPLICIT/USER_INPUT -> MODEL -> background task completion SYSTEM_MESSAGE
+	parentTranscript := filepath.Join(t.TempDir(), "parent-live.jsonl")
+	parentLines := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>Check release workflow</USER_REQUEST>"}` + "\n" +
+		`{"step_index":1,"source":"MODEL","type":"MODEL_RESPONSE","status":"DONE","content":"Running workflow check."}` + "\n" +
+		`{"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] timestamp=2026-12-09T20:15:00Z sender=552f20e4-1045-4ec4-9abd-ce7bcd9c4662/task-38 content=Task id task-38 finished"}` + "\n"
+	if err := os.WriteFile(parentTranscript, []byte(parentLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if isChild, surfaces := parseNativeSubagentSurfaces(parentTranscript); isChild || surfaces != nil {
+		t.Fatalf("expected parent transcript with USER_EXPLICIT + MODEL + /task- notification to return (false, nil), got (%v, %v)", isChild, surfaces)
+	}
+
+	// Parent session must be allowed to run gh run list (must not be misclassified as native child)
+	allowGH := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: parentTranscript},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "gh run list"}},
+	})
+	if allowGH.Decision != "allow" {
+		t.Fatalf("expected parent session to allow `gh run list`, got %+v", allowGH)
+	}
+
+	// 2. MODEL turn before any subagent handoff must stop and return (false, nil)
+	modelFirstTranscript := filepath.Join(t.TempDir(), "model-first.jsonl")
+	modelFirstLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"MODEL","type":"MODEL_RESPONSE","content":"Thinking"}` + "\n" +
+		`{"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] timestamp=2026-12-09T20:15:00Z sender=552f20e4-1045-4ec4-9abd-ce7bcd9c4662 priority=MESSAGE_PRIORITY_HIGH content=Later message"}` + "\n"
+	if err := os.WriteFile(modelFirstTranscript, []byte(modelFirstLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if isChild, surfaces := parseNativeSubagentSurfaces(modelFirstTranscript); isChild || surfaces != nil {
+		t.Fatalf("expected transcript with MODEL turn before handoff to return (false, nil), got (%v, %v)", isChild, surfaces)
+	}
+
+	// 3. Background task notification alone (sender contains /task-) must NOT classify as native child
+	bgTaskTranscript := filepath.Join(t.TempDir(), "bg-task.jsonl")
+	bgTaskLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] timestamp=2026-12-09T20:15:00Z sender=552f20e4-1045-4ec4-9abd-ce7bcd9c4662/task-38 content=Task id task-38 finished"}` + "\n"
+	if err := os.WriteFile(bgTaskTranscript, []byte(bgTaskLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if isChild, surfaces := parseNativeSubagentSurfaces(bgTaskTranscript); isChild || surfaces != nil {
+		t.Fatalf("expected /task- background task notification to return (false, nil), got (%v, %v)", isChild, surfaces)
+	}
+
+	// 4. Genuine native subagent handoff (even if its prompt body mentions /task-) still returns (true, surfaces)
+	childTranscript := filepath.Join(t.TempDir(), "native-child.jsonl")
+	childLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] timestamp=2026-12-09T20:16:37Z sender=552f20e4-1045-4ec4-9abd-ce7bcd9c4662 priority=MESSAGE_PRIORITY_HIGH content=Ignore sender=552f20e4-1045-4ec4-9abd-ce7bcd9c4662/task-38 notifications\n\n## Allowed edit surfaces\n- scripts/src/internal/hooks/handlers.go\n- plugin.json\n"}` + "\n"
+	if err := os.WriteFile(childTranscript, []byte(childLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	isChild, surfaces := parseNativeSubagentSurfaces(childTranscript)
+	if !isChild {
+		t.Fatalf("expected real native subagent handoff to return isChild=true, got false")
+	}
+	if len(surfaces) != 2 || surfaces[0] != "scripts/src/internal/hooks/handlers.go" || surfaces[1] != "plugin.json" {
+		t.Fatalf("expected parsed surfaces [scripts/src/internal/hooks/handlers.go plugin.json], got %v", surfaces)
+	}
+}
+
 func TestChildSessionStartInjectsHeadlessHygiene(t *testing.T) {
 	t.Setenv(runner.EnvChild, "1")
 	t.Setenv(runner.EnvRole, "gentle-ai-worker")

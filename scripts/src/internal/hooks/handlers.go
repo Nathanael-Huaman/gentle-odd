@@ -63,12 +63,13 @@ func parseNativeSubagentSurfaces(transcriptPath string) (bool, []string) {
 					Content string `json:"content"`
 				}
 				if uErr := json.Unmarshal([]byte(line), &step); uErr == nil {
-					if step.Source == "USER" {
+					if step.Type == "USER_INPUT" || strings.HasPrefix(step.Source, "USER") || step.Source == "MODEL" {
 						return false, nil
 					}
-					if step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" &&
-						strings.Contains(step.Content, "[Message] ") && strings.Contains(step.Content, "sender=") {
-						return true, extractAllowedSurfacesFromPrompt(step.Content)
+					if step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" {
+						if sender, ok := extractMessageSender(step.Content); ok && !strings.Contains(sender, "/task-") {
+							return true, extractAllowedSurfacesFromPrompt(step.Content)
+						}
 					}
 				}
 			}
@@ -78,6 +79,29 @@ func parseNativeSubagentSurfaces(transcriptPath string) (bool, []string) {
 		}
 	}
 	return false, nil
+}
+
+func extractMessageSender(content string) (string, bool) {
+	msgIdx := strings.Index(content, "[Message] ")
+	if msgIdx < 0 {
+		return "", false
+	}
+	header := content[msgIdx+len("[Message] "):]
+	if nl := strings.IndexByte(header, '\n'); nl >= 0 {
+		header = header[:nl]
+	}
+	if contentIdx := strings.Index(header, "content="); contentIdx >= 0 {
+		header = header[:contentIdx]
+	}
+	for _, field := range strings.Fields(header) {
+		if strings.HasPrefix(field, "sender=") {
+			sender := strings.TrimPrefix(field, "sender=")
+			if sender != "" {
+				return sender, true
+			}
+		}
+	}
+	return "", false
 }
 
 func extractAllowedSurfacesFromPrompt(content string) []string {
