@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,34 +51,30 @@ func parseNativeSubagentSurfaces(transcriptPath string) (bool, []string) {
 	}
 	defer f.Close()
 
-	buf := make([]byte, 64*1024)
-	n, _ := f.Read(buf)
-	if n <= 0 {
-		return false, nil
-	}
-	lines := strings.Split(string(buf[:n]), "\n")
-	for i, line := range lines {
-		if i >= 6 {
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		lineBytes, rErr := reader.ReadBytes('\n')
+		if len(lineBytes) > 0 {
+			line := strings.TrimSpace(string(lineBytes))
+			if line != "" {
+				var step struct {
+					Source  string `json:"source"`
+					Type    string `json:"type"`
+					Content string `json:"content"`
+				}
+				if uErr := json.Unmarshal([]byte(line), &step); uErr == nil {
+					if step.Source == "USER" {
+						return false, nil
+					}
+					if step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" &&
+						strings.Contains(step.Content, "[Message] ") && strings.Contains(step.Content, "sender=") {
+						return true, extractAllowedSurfacesFromPrompt(step.Content)
+					}
+				}
+			}
+		}
+		if rErr != nil {
 			break
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var step struct {
-			Source  string `json:"source"`
-			Type    string `json:"type"`
-			Content string `json:"content"`
-		}
-		if err := json.Unmarshal([]byte(line), &step); err != nil {
-			continue
-		}
-		if step.Source == "USER" {
-			return false, nil
-		}
-		if step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" &&
-			strings.Contains(step.Content, "[Message] ") && strings.Contains(step.Content, "sender=") {
-			return true, extractAllowedSurfacesFromPrompt(step.Content)
 		}
 	}
 	return false, nil
@@ -296,7 +293,7 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 	}
 	anyChild := child || isNativeChild
 
-	// 1. Shell commands: destructive guard + sensitive path guard
+	// 1. Shell commands: destructive guard, sensitive path guard, and strict child command allowlist
 	if tool == "run_command" {
 		cmdLine := extractCommandArg(in.ToolCall.Args)
 		if cmdLine == "" {
@@ -325,6 +322,35 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 			return PreToolUseOutput{
 				Decision: "force_ask",
 				Reason:   fmt.Sprintf("Gentle ODD sensitive-path guard: explicit confirmation required to access %s.", sensPath),
+			}
+		}
+		if anyChild {
+			repoRoot := cwd
+			readOnly := true
+			var allowedSurfaces []string
+			if child {
+				if rr := strings.TrimSpace(os.Getenv(runner.EnvRepoRoot)); rr != "" {
+					repoRoot = rr
+				}
+				if runner.WriterRoles[role] && !runner.ReadOnlyRoles[role] && role != "gentle-ai-verify" {
+					var rawSurfaces []string
+					_ = json.Unmarshal([]byte(os.Getenv(runner.EnvAllowedSurfaces)), &rawSurfaces)
+					if validSurfaces, vErr := guard.ValidateSurfaces(rawSurfaces); vErr == nil && len(validSurfaces) > 0 {
+						readOnly = false
+						allowedSurfaces = validSurfaces
+					}
+				}
+			} else if isNativeChild {
+				if validSurfaces, vErr := guard.ValidateSurfaces(nativeSurfaces); vErr == nil && len(validSurfaces) > 0 {
+					readOnly = false
+					allowedSurfaces = validSurfaces
+				}
+			}
+			if reason, blocked := guard.CheckChildShellMutation(cmdLine, repoRoot, readOnly, allowedSurfaces); blocked {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   reason,
+				}
 			}
 		}
 		if isBypassSandboxArg(in.ToolCall.Args) {
@@ -384,21 +410,18 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 		}
 
 		if isNativeChild {
-			rel, relErr := guard.ResolveRepoRelative(cwd, targetPath)
-			if relErr == nil && rel != "" {
-				validSurfaces, vErr := guard.ValidateSurfaces(nativeSurfaces)
-				if vErr != nil || len(validSurfaces) == 0 {
-					return PreToolUseOutput{
-						Decision: "deny",
-						Reason:   "Gentle ODD native subagent safety: no valid Allowed edit surfaces declared in parent handoff.",
-					}
+			validSurfaces, vErr := guard.ValidateSurfaces(nativeSurfaces)
+			if vErr != nil || len(validSurfaces) == 0 {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   "Gentle ODD native subagent safety: no valid Allowed edit surfaces declared in parent handoff.",
 				}
-				allowed, _, err := guard.IsPathAllowed(cwd, targetPath, validSurfaces)
-				if err != nil || !allowed {
-					return PreToolUseOutput{
-						Decision: "deny",
-						Reason:   fmt.Sprintf("Gentle ODD native writer surface guard: %q (%s) is outside Allowed edit surfaces %v. Report needed path to parent instead of widening surfaces.", targetPath, rel, validSurfaces),
-					}
+			}
+			allowed, rel, err := guard.IsPathAllowed(cwd, targetPath, validSurfaces)
+			if err != nil || !allowed {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   fmt.Sprintf("Gentle ODD native writer surface guard: %q (%s) is outside Allowed edit surfaces %v. Report needed path to parent instead of widening surfaces.", targetPath, rel, validSurfaces),
 				}
 			}
 			return PreToolUseOutput{Decision: "allow"}

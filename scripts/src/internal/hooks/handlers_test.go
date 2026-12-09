@@ -1,11 +1,13 @@
 package hooks
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -301,6 +303,726 @@ func TestChildSessionStartInjectsHeadlessHygiene(t *testing.T) {
 	for _, want := range []string{"gentle-ai-worker", "HEADLESS COMMAND HYGIENE", "Allowed edit surfaces", "src/auth/rate-limit.js"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("expected %q in child SessionStart message: %s", want, msg)
+		}
+	}
+}
+
+func TestReleaseWorkflowTagInjectionFix_JDA001(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release.yml: %v", err)
+	}
+	text := string(raw)
+	if strings.Contains(text, `TAG="${{`) {
+		t.Error("release.yml must not interpolate ${{ ... }} directly into bash script")
+	}
+	if !strings.Contains(text, "RAW_TAG: ${{ inputs.tag || github.ref_name }}") {
+		t.Error("release.yml must pass inputs.tag || github.ref_name via RAW_TAG env var")
+	}
+	if !strings.Contains(text, "^v[0-9A-Za-z._-]+$") {
+		t.Error("release.yml must validate TAG against anchored allowlist ^v[0-9A-Za-z._-]+$")
+	}
+}
+
+func TestNativeSubagentOutsideCwdAndLargeTranscript_JDA004(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+
+	repo := initHookRepo(t)
+	outsidePath := filepath.Join(t.TempDir(), "outside.txt")
+
+	// 1. Read-only native subagent attempting to write outside cwd must be denied
+	roTranscript := filepath.Join(t.TempDir(), "ro.jsonl")
+	roLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] sender=parent-1 content=Inspect codebase\n</SYSTEM_MESSAGE>"}` + "\n"
+	if err := os.WriteFile(roTranscript, []byte(roLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: roTranscript},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": outsidePath}},
+	})
+	if roOut.Decision != "deny" {
+		t.Fatalf("expected read-only native subagent write outside cwd to be denied, got %+v", roOut)
+	}
+
+	// 2. Native writer with valid surfaces attempting to write outside cwd must be denied
+	largePad := strings.Repeat("A", 80*1024)
+	var sb strings.Builder
+	sb.WriteString(`{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"` + largePad + `"}` + "\n")
+	for i := 1; i <= 8; i++ {
+		sb.WriteString(`{"step_index":1,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"init"}` + "\n")
+	}
+	sb.WriteString(`{"step_index":9,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] sender=parent-1 content=Work\n\n## Allowed edit surfaces\n- src/auth/**\n</SYSTEM_MESSAGE>"}` + "\n")
+
+	largeTranscript := filepath.Join(t.TempDir(), "large.jsonl")
+	if err := os.WriteFile(largeTranscript, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outOutside := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: largeTranscript},
+		ToolCall:    ToolCallPayload{Name: "write_to_file", Args: map[string]any{"TargetFile": outsidePath}},
+	})
+	if outOutside.Decision != "deny" {
+		t.Fatalf("expected native writer write outside cwd on large transcript to be denied, got %+v", outOutside)
+	}
+
+	outWrongSurf := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: largeTranscript},
+		ToolCall:    ToolCallPayload{Name: "replace_file_content", Args: map[string]any{"TargetFile": filepath.Join(repo, "src", "other", "b.go")}},
+	})
+	if outWrongSurf.Decision != "deny" {
+		t.Fatalf("expected native writer write outside surfaces on large transcript to be denied, got %+v", outWrongSurf)
+	}
+
+	outAllowed := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: largeTranscript},
+		ToolCall:    ToolCallPayload{Name: "replace_file_content", Args: map[string]any{"TargetFile": filepath.Join(repo, "src", "auth", "a.go")}},
+	})
+	if outAllowed.Decision != "allow" {
+		t.Fatalf("expected native writer write inside surface on large transcript to be allowed, got %+v", outAllowed)
+	}
+}
+
+func TestHooksJSONIncludesAllWriteTools_JDA005(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "hooks.json"))
+	if err != nil {
+		t.Fatalf("read hooks.json: %v", err)
+	}
+	var cfg struct {
+		Lifecycle struct {
+			PreToolUse []struct {
+				Matcher string `json:"matcher"`
+			} `json:"PreToolUse"`
+			PostToolUse []struct {
+				Matcher string `json:"matcher"`
+			} `json:"PostToolUse"`
+		} `json:"gentle-odd-lifecycle"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("parse hooks.json: %v", err)
+	}
+	if len(cfg.Lifecycle.PreToolUse) == 0 || len(cfg.Lifecycle.PostToolUse) == 0 {
+		t.Fatal("missing PreToolUse or PostToolUse matcher in hooks.json")
+	}
+	preTools := map[string]bool{}
+	for _, m := range strings.Split(cfg.Lifecycle.PreToolUse[0].Matcher, "|") {
+		preTools[m] = true
+	}
+	postTools := map[string]bool{}
+	for _, m := range strings.Split(cfg.Lifecycle.PostToolUse[0].Matcher, "|") {
+		postTools[m] = true
+	}
+	for tool := range writeTools {
+		if !preTools[tool] {
+			t.Errorf("hooks.json PreToolUse matcher missing write tool %q", tool)
+		}
+		if !postTools[tool] {
+			t.Errorf("hooks.json PostToolUse matcher missing write tool %q", tool)
+		}
+	}
+
+	// Verify HandlePreToolUse enforces surfaces for replace_file_content, multi_replace_file_content, write_to_file
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	repo := initHookRepo(t)
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, tc := range []struct {
+		tool string
+		key  string
+	}{
+		{"replace_file_content", "TargetFile"},
+		{"multi_replace_file_content", "TargetFile"},
+		{"write_to_file", "AbsolutePath"},
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: tc.tool, Args: map[string]any{tc.key: filepath.Join(repo, "src", "other", "x.go")}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected %s outside surfaces to be denied, got %+v", tc.tool, out)
+		}
+	}
+}
+
+func TestChildShellMutationInHandlePreToolUse_JDB001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initHookRepo(t)
+	_ = os.MkdirAll(filepath.Join(repo, "src", "auth"), 0o755)
+
+	// 1. Read-only GENTLE_ODD_CHILD=1 (jd-judge-a) blocked on shell mutations, allowed on read-only checks
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "jd-judge-a")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, "")
+
+	for _, cmd := range []string{
+		"sed -i 's/a/b/' src/auth/a.go",
+		"tee src/auth/a.go",
+		"echo pwn > src/auth/a.go",
+		`python3 -c 'open("src/auth/a.go","w").write("x")'`,
+		`node -e 'require("fs").writeFileSync("src/auth/a.go","x")'`,
+		`git commit -m "bypass"`,
+		"git apply evil.patch",
+		"git worktree add ../wt",
+		`bash <<< "echo hi"`,
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected read-only child shell cmd %q to be denied, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"go test -v ./...",
+		"go -C scripts/src test ./...",
+		"node --test src/auth/a.test.js",
+		"git status",
+		"git diff --stat",
+		"rg Check src/",
+		"cat src/auth/a.go",
+		"ls -la",
+		"go test ./... 2>&1",
+		"ls 2>/dev/null",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected read-only child safe cmd %q to be allowed, got %+v", cmd, out)
+		}
+	}
+
+	// 2. Bounded writer child (gentle-ai-worker) enforced via strict shell allowlist (must use edit_file/write_file for edits)
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, cmd := range []string{
+		"echo ok > src/auth/a.go",
+		"echo pwn > src/billing/b.go",
+		"tee src/auth/a.go",
+		"sed -i 's/a/b/' src/auth/a.go",
+		`python3 -c 'print(1)'`,
+		`git commit -m "bypass"`,
+		"git add .",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected writer child shell cmd %q to be denied, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"go test ./... 2>/dev/null",
+		"go -C scripts/src test ./...",
+		"node --test src/auth/a.test.js",
+		"git status",
+		"git diff --stat",
+		"rg Check src/",
+		"cat src/auth/a.go",
+		"ls -la",
+		"go test ./... 2>&1",
+		"ls 2>/dev/null",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected writer child safe cmd %q to be allowed, got %+v", cmd, out)
+		}
+	}
+
+	// 3. Parent (non-child) run_command behavior remains unchanged (not gated by child allowlist)
+	t.Setenv(runner.EnvChild, "")
+	t.Setenv(runner.EnvRole, "")
+	parentOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "python3 -c 'print(1)'"}},
+	})
+	if parentOut.Decision != "allow" {
+		t.Errorf("expected parent run_command not to be restricted by child allowlist, got %+v", parentOut)
+	}
+
+	// 3. Native read-only subagent (isNativeChild without surfaces) blocked on shell mutations
+	t.Setenv(runner.EnvChild, "")
+	roTranscript := filepath.Join(t.TempDir(), "native-ro.jsonl")
+	roLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] sender=parent-1 content=Review only\n</SYSTEM_MESSAGE>"}` + "\n"
+	if err := os.WriteFile(roTranscript, []byte(roLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nativeOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: roTranscript},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "tee src/auth/a.go"}},
+	})
+	if nativeOut.Decision != "deny" {
+		t.Errorf("expected native read-only child tee to be denied, got %+v", nativeOut)
+	}
+}
+
+func TestPreToolUseRound2ASTGuards_JDA002_JDB001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initHookRepo(t)
+
+	// Parent session: destructive & sensitive AST bypass attempts trigger force_ask
+	t.Setenv(runner.EnvChild, "")
+	for _, cmd := range []string{
+		"echo $((1<<true))\nrm -rf /\ntrue",
+		"echo $'it\\'s <<EOF '\nrm -rf /\nEOF",
+		`echo $'\'' "$(rm -rf /)"`,
+		"echo \"$(# )\nrm -rf /)\"",
+		`echo "$(case x in x) rm -rf /;; esac)"`,
+		"echo $((1<<true))\ncat .env\ntrue",
+		`echo $'\'' "$(cat .env)"`,
+		"echo \"$(# )\ncat .env)\"",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "force_ask" {
+			t.Errorf("expected parent force_ask for %q, got %+v", cmd, out)
+		}
+	}
+
+	// Child session: Round 2 allowlist & AST bypasses trigger deny
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, cmd := range []string{
+		"echo pwn | uniq - src/outside.go",
+		"echo 70776e0a | xxd -r -p - src/outside.go",
+		"fd -Hx tee src/outside.go .",
+		"echo \"$(echo ok # )\necho pwn > src/outside.go)\"",
+		"echo \"$(echo ok # )\ngit commit -m pwn)\"",
+		`echo $'\'' "$(echo pwn > src/outside.go)"`,
+		"echo pwn >&1.txt",
+		"echo pwn >&-pwn.go",
+		"go test --exec=sh ./...",
+		"go test --toolexec=sh ./...",
+		"go vet -vettool=/bin/sh ./...",
+		"GOFLAGS=-exec=sh go test ./...",
+		"go test -c",
+		"go test -coverprofile=src/outside.go ./...",
+		"go test -mod=mod ./...",
+		"node --test --test-reporter-destination=src/outside.go",
+		"pytest --junitxml=src/outside.go",
+		"git config -- user.name --get",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected child deny for %q, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"go -C scripts/src test -v -count=1 ./...",
+		"go test -race ./...",
+		"node --test",
+		"git status",
+		"git diff",
+		"git config --get user.name",
+		"ls 2>/dev/null",
+		"go test ./... 2>&1",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected child allow for %q, got %+v", cmd, out)
+		}
+	}
+}
+
+func TestPreToolUseRound3ASTGuards_JDA002_JDB001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initHookRepo(t)
+
+	// Parent session: Round 3 destructive & sensitive bypass attempts trigger force_ask
+	t.Setenv(runner.EnvChild, "")
+	for _, cmd := range []string{
+		"sh <<< 'rm -rf /'",
+		"bash <<< 'rm -rf ~'",
+		"psql <<< 'DROP TABLE users;'",
+		"sh <<< 'cat .env'",
+		"if true; then sh; fi <<'EOF'\nrm -rf /\nEOF",
+		"if true; then sh; fi <<'EOF'\ncat .env\nEOF",
+		"sh <<'EOF' | psql\nrm -rf /\nEOF",
+		"caffeinate -i sh <<EOF\nrm -rf /\nEOF",
+		"doas sh <<EOF\ncat ~/.ssh/id_rsa\nEOF",
+		"setsid bash <<EOF\nrm -rf /\nEOF",
+		"busybox sh <<EOF\nrm -rf /\nEOF",
+		`r\m -rf /`,
+		`cat .e\nv`,
+		`cat $'\056env'`,
+		"{rm,-rf} /",
+		"cat {.env,foo}",
+		"sh -c -- 'rm -rf /'",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "force_ask" {
+			t.Errorf("expected parent force_ask for %q, got %+v", cmd, out)
+		}
+	}
+
+	// Parent benign heredoc remains allow
+	benignOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "cat <<'EOF'\nrm -rf /\nEOF"}},
+	})
+	if benignOut.Decision != "allow" {
+		t.Errorf("expected parent allow for benign cat heredoc, got %+v", benignOut)
+	}
+
+	// Child session: Round 3 allowlist bypass attempts trigger deny
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, cmd := range []string{
+		`find . -\exec tee src/outside.go \;`,
+		"find . -{delete,print}",
+		`go test -\exec=sh ./...`,
+		`git diff --\output=src/outside.go`,
+		`node --test -\e 'require("fs").writeFileSync("src/outside.go","x")'`,
+		`rg --\pre=sh foo src/`,
+		`echo 'a;#' | sed 's/[[:alpha:]//];#/pwn/w src/outside.go'`,
+		"sed -I.bak 's/x/y/' scripts/src/main.go",
+		"git remote -v add evil https://example.com",
+		"git grep -Osh foo",
+		"git grep -O'sed -i.bak s/a/b/' a",
+		"git diff --outpu=src/outside.go",
+		"sort --out=README.md f",
+		"go test -test.cpuprofile=src/outside.go ./...",
+		"go test -test.coverprofile=internal/hooks/handlers.go ./...",
+		"go test -args -test.cpuprofile=X ./...",
+		"go test -ldflags='-s' ./...",
+		"cargo clippy --fix --allow-dirty",
+		"RUSTC=/bin/sh cargo check",
+		"RIPGREP_CONFIG_PATH=/tmp/x rg foo",
+		"ls *(e:'touch pwned':)",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected child deny for %q, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"go -C scripts/src test -v -count=1 ./...",
+		"git status",
+		"git diff",
+		"git remote -v",
+		"git config --get user.name",
+		"ls 2>/dev/null",
+		"go test ./... 2>&1",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected child allow for %q, got %+v", cmd, out)
+		}
+	}
+}
+
+func TestPreToolUseRound4ASTGuards_JDA002_JDB001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initHookRepo(t)
+
+	// Parent session: Round 4 destructive & sensitive bypass attempts trigger force_ask
+	t.Setenv(runner.EnvChild, "")
+	for _, cmd := range []string{
+		"(cat <<'EOF') | sh\nrm -rf /\nEOF",
+		"{ cat <<'EOF'; } | psql\nDROP TABLE users;\nEOF",
+		"(cat <<'EOF') | sh\ncat .env\nEOF",
+		"sh -c \"$(cat <<'EOF'\nrm -rf /\nEOF\n)\"",
+		"eval \"$(cat <<'EOF'\nrm -rf /\nEOF\n)\"",
+		"sh -c \"$(cat <<'EOF'\ncat .env\nEOF\n)\"",
+		"cat <<'EOF' > >(sh)\nrm -rf ~/proj\nEOF",
+		"cat <<'EOF' > >(bash)\ncat ~/.ssh/id_rsa\nEOF",
+		"psql <<EOF\n\\! rm -rf ~/x\nEOF",
+		"psql <<EOF\n\\! cat .env\nEOF",
+		"sh -c -e 'rm -rf /'",
+		"bash -c -x 'cat .env'",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "force_ask" {
+			t.Errorf("expected parent force_ask for %q, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"cat <<'EOF'\nrm -rf /\nEOF",
+		"cat <<'EOF'\n.env\nEOF",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected parent allow for benign heredoc %q, got %+v", cmd, out)
+		}
+	}
+
+	// Child session: Round 4 positive allowlist denials & legitimate commands
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, cmd := range []string{
+		`node --test --test-reporter='data:text/javascript,import fs from "node:fs";fs.writeFileSync("src/outside.go","pwn");export default async function*(){}'`,
+		"node --test --experimental_loader=evil.mjs",
+		"node --test --test_reporter_destination=out.txt",
+		"node --test --prof --logfile=src/outside.go",
+		"git branch --abbrev pwn",
+		"git branch --abbrev -M --abbrev pwn",
+		"git branch --abbrev -d --abbrev feat",
+		"git tag --contains pwn",
+		"for HOME in src/auth; do git status; done",
+		"printf -v HOME src/auth",
+		"ag --pager=sh foo",
+		"tsc --noEmit false",
+		"sed --i 's/a/b/' src/x.go",
+		"sed --e='w pwned' README.md",
+		"file -C -m x",
+		"tree -R -H . -L 2",
+		"rg --hostname-bin=make --hyperlink-format=default x",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected child deny for %q, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"go test -v -count=1 ./...",
+		"go -C scripts/src test ./...",
+		"go test -race ./...",
+		"node --test src/auth/a.test.js",
+		"npm test",
+		"cargo test",
+		"cargo clippy",
+		"pytest -q",
+		"tsc --noEmit",
+		"agy plugin validate",
+		"git status",
+		"git diff --stat",
+		"git branch --show-current",
+		"git branch --list",
+		"git tag -l",
+		"git remote -v",
+		"git config --get user.name",
+		"rg Check src/",
+		"sed -n '1,10p' src/auth/a.go",
+		"find . -name '*.go' -type f",
+		"sort -u src/auth/a.go",
+		"codesign --verify -v bin",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected child allow for %q, got %+v", cmd, out)
+		}
+	}
+}
+
+func makeLargeBraceArg(prefix string, count int, suffix string) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	b.WriteString(prefix)
+	for i := 1; i <= count; i++ {
+		b.WriteString(",a")
+		b.WriteString(strconv.Itoa(i))
+	}
+	b.WriteByte(',')
+	b.WriteString(suffix)
+	b.WriteByte('}')
+	return b.String()
+}
+
+func TestPreToolUseRound5FinalMicroGaps_JDA002_JDB001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initHookRepo(t)
+
+	// Parent session: all JD-A-002 micro-gap bypasses trigger force_ask
+	t.Setenv(runner.EnvChild, "")
+	for _, cmd := range []string{
+		"sh <<EOF\necho \"\\$(rm -rf /)\"\nEOF",
+		"sh <<EOF\necho \"\\$(cat .env)\"\nEOF",
+		"sh -c +e 'rm -rf /'",
+		"sh -c -o noglob 'rm -rf /'",
+		"sh -c - 'rm -rf /'",
+		"sh -c +e 'cat .env'",
+		"sh -c -o noglob 'cat .env'",
+		"sh -c - 'cat .env'",
+		"rm " + makeLargeBraceArg("-f", 70, "-r") + " /",
+		"cat " + makeLargeBraceArg("/dev/null", 70, ".env"),
+		`cat "${x:-.env}"`,
+		`a=(.env); cat "${a[0]}"`,
+		`for f in .env; do cat "$f"; done`,
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "force_ask" {
+			t.Errorf("expected parent force_ask for %q, got %+v", cmd, out)
+		}
+	}
+
+	// Child session: all JD-B-001 micro-gap bypasses trigger deny; benign commands stay allow
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, cmd := range []string{
+		"echo pwned | sed 's/[\\]/x/;w src/outside.go\n#]/a/'",
+		"git config --comment --get --fi=src/outside.go core.pwned 1",
+		"git config --comment --get core.pwned 1",
+		"git symbolic-ref -qd HEAD",
+		"git symbolic-ref --del HEAD",
+		"git symbolic-ref HEAD refs/heads/evil",
+		"git grep --op=echo -e mvdan -- scripts/src/go.mod",
+		"git grep --op='touch pwned;' -e .",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected child deny for %q, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"git symbolic-ref -q --short HEAD",
+		"git grep -n pattern",
+		"git config --get user.name",
+		"sed -n '1,10p' src/auth/a.go",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected child allow for %q, got %+v", cmd, out)
+		}
+	}
+}
+
+func TestPreToolUseRound6SurgicalFixes_JDA002_JDB001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initHookRepo(t)
+
+	// Parent session: all Round 6 destructive & sensitive bypasses trigger force_ask
+	t.Setenv(runner.EnvChild, "")
+	for _, cmd := range []string{
+		"bash -c -O extglob 'rm -rf /'",
+		"bash -cO extglob 'cat .env'",
+		"sh -oc errexit 'rm -rf /'",
+		"sh -c psql <<'EOF'\nDROP TABLE users;\nEOF",
+		"eval psql <<'EOF'\nDROP TABLE users;\nEOF",
+		"sh -c psql <<< 'DROP TABLE users;'",
+		`f=x; cat "${f/x/.env}"`,
+		"builtin eval 'rm -rf /'",
+		"builtin eval 'cat .env'",
+		"env -S 'rm -rf /'",
+		"env -S 'cat .env'",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "force_ask" {
+			t.Errorf("expected parent force_ask for %q, got %+v", cmd, out)
+		}
+	}
+
+	// Parent benign heredoc stays allow
+	for _, cmd := range []string{
+		"cat <<'EOF'\nrm -rf /\nEOF",
+		"cat <<'EOF'\nDROP TABLE users;\nEOF",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected parent allow for %q, got %+v", cmd, out)
+		}
+	}
+
+	// Child session: Round 6 allowlist/AST bypasses trigger deny; benign commands stay allow
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, cmd := range []string{
+		"node script.js --test",
+		"node /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js pkg set name=pwned --test",
+		"echo pwned | sed 'w src/outside.go' /dev/stdin -e p",
+		"sed 'w src/outside.go' README.md -e p",
+		"[[ 'a[$(git commit -am x)]' -eq 0 ]]",
+		"(( a[$(touch pwn)] ))",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected child deny for %q, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"node --test src/auth/a.test.js",
+		"sed -n '1,10p' src/auth/a.go",
+		"sed 's/window/wall/g' src/auth/a.go",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected child allow for %q, got %+v", cmd, out)
 		}
 	}
 }
