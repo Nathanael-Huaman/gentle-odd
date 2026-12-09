@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"gentle-odd/internal/gitutil"
@@ -210,7 +211,19 @@ func isPermissionErr(err error) bool {
 	return errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "operation not permitted")
 }
 
+var validLineageIDRe = regexp.MustCompile(`\Alin-[0-9a-f]{16}\z`)
+
+func validateLineageID(lineageID string) error {
+	if !validLineageIDRe.MatchString(lineageID) {
+		return fmt.Errorf("invalid lineage ID %q (expected lin-<16 hex chars>)", lineageID)
+	}
+	return nil
+}
+
 func saveReceiptWithFallback(cwd, lineageID string, rec *Receipt) (string, error) {
+	if err := validateLineageID(lineageID); err != nil {
+		return "", err
+	}
 	rdir, err := receiptsDir(cwd)
 	if err != nil {
 		return "", err

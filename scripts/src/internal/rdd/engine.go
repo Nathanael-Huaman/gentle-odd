@@ -121,7 +121,43 @@ func Freeze(cwd, baseRef string, committedOnly bool, lenses []string, reason str
 	return rec, nil
 }
 
+func receiptStatusRank(status string) int {
+	switch status {
+	case "acknowledged":
+		return 3
+	case "approved", "correction_required", "escalated":
+		return 2
+	case "frozen":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func isFresherReceipt(cand *Receipt, candMtime int64, best *Receipt, bestMtime int64) bool {
+	if best == nil {
+		return true
+	}
+	cr, br := receiptStatusRank(cand.Status), receiptStatusRank(best.Status)
+	if cr != br {
+		return cr > br
+	}
+	if len(cand.RecordedLenses) != len(best.RecordedLenses) {
+		return len(cand.RecordedLenses) > len(best.RecordedLenses)
+	}
+	if cand.AcknowledgedAt != best.AcknowledgedAt {
+		return cand.AcknowledgedAt > best.AcknowledgedAt
+	}
+	if candMtime != bestMtime {
+		return candMtime > bestMtime
+	}
+	return true
+}
+
 func loadReceipt(cwd, lineageID string) (*Receipt, string, error) {
+	if err := validateLineageID(lineageID); err != nil {
+		return nil, "", err
+	}
 	rdir, err := receiptsDir(cwd)
 	if err != nil {
 		return nil, "", err
@@ -129,26 +165,55 @@ func loadReceipt(cwd, lineageID string) (*Receipt, string, error) {
 	primary := filepath.Join(rdir, lineageID+".json")
 	fallback := filepath.Join(fallbackReceiptsDir(cwd), lineageID+".json")
 
-	p := primary
-	data, err := os.ReadFile(primary)
-	if err != nil {
-		if fbData, fbErr := os.ReadFile(fallback); fbErr == nil {
-			p = fallback
-			data = fbData
-			err = nil
+	var bestRec *Receipt
+	var bestPath string
+	var bestMtime int64
+	var firstErr error
+	firstPath := primary
+
+	for _, cand := range []string{primary, fallback} {
+		info, sErr := os.Stat(cand)
+		if sErr != nil {
+			if firstErr == nil {
+				firstErr = sErr
+				firstPath = cand
+			}
+			continue
+		}
+		data, rErr := os.ReadFile(cand)
+		if rErr != nil {
+			if firstErr == nil {
+				firstErr = rErr
+				firstPath = cand
+			}
+			continue
+		}
+		var rec Receipt
+		if uErr := json.Unmarshal(data, &rec); uErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("parse receipt %s: %w", lineageID, uErr)
+				firstPath = cand
+			}
+			continue
+		}
+		if rec.RecordedLenses == nil {
+			rec.RecordedLenses = map[string]LensResult{}
+		}
+		modTime := info.ModTime().UnixNano()
+		if isFresherReceipt(&rec, modTime, bestRec, bestMtime) {
+			recCopy := rec
+			bestRec = &recCopy
+			bestPath = cand
+			bestMtime = modTime
 		}
 	}
-	if err != nil {
-		return nil, p, fmt.Errorf("read receipt %s: %w", lineageID, err)
+	if bestRec == nil {
+		if firstErr == nil {
+			firstErr = os.ErrNotExist
+		}
+		return nil, firstPath, fmt.Errorf("read receipt %s: %w", lineageID, firstErr)
 	}
-	var rec Receipt
-	if err := json.Unmarshal(data, &rec); err != nil {
-		return nil, p, fmt.Errorf("parse receipt %s: %w", lineageID, err)
-	}
-	if rec.RecordedLenses == nil {
-		rec.RecordedLenses = map[string]LensResult{}
-	}
-	return &rec, p, nil
+	return bestRec, bestPath, nil
 }
 
 // ValidateCompactV2 validates one reviewer lens output against the gentle-shell compact-v2 contract.
@@ -201,12 +266,18 @@ func ValidateCompactV2(expectedLens string, raw []byte) (LensResult, error) {
 
 // RecordLens validates and attaches a lens output to a frozen receipt and recomputes lineage status.
 func RecordLens(cwd, lineageID, lens string, raw []byte) (*Receipt, error) {
+	if err := validateLineageID(lineageID); err != nil {
+		return nil, err
+	}
 	rec, _, err := loadReceipt(cwd, lineageID)
 	if err != nil {
 		return nil, err
 	}
 	if rec.Status == "acknowledged" {
 		return nil, fmt.Errorf("lineage %s is already acknowledged and burned", lineageID)
+	}
+	if rec.Status != "frozen" {
+		return nil, fmt.Errorf("lineage %s cannot accept new lens results in status %q (must be frozen; freeze a new candidate after remediation)", lineageID, rec.Status)
 	}
 	inScope := false
 	for _, l := range rec.Lenses {
@@ -217,6 +288,9 @@ func RecordLens(cwd, lineageID, lens string, raw []byte) (*Receipt, error) {
 	}
 	if !inScope {
 		return nil, fmt.Errorf("lens %q was not frozen in lineage %s", lens, lineageID)
+	}
+	if _, exists := rec.RecordedLenses[lens]; exists {
+		return nil, fmt.Errorf("lens %q was already recorded for lineage %s and cannot be overwritten", lens, lineageID)
 	}
 
 	lr, err := ValidateCompactV2(lens, raw)
@@ -265,8 +339,11 @@ func RecordLens(cwd, lineageID, lens string, raw []byte) (*Receipt, error) {
 }
 
 // Acknowledge burns an approved receipt after verifying the candidate diff has not drifted,
-// and advances the reviewed boundary for the current branch.
+// and advances the reviewed boundary for the current branch when reviewing committed changes.
 func Acknowledge(cwd, lineageID string) (*Receipt, error) {
+	if err := validateLineageID(lineageID); err != nil {
+		return nil, err
+	}
 	rec, _, err := loadReceipt(cwd, lineageID)
 	if err != nil {
 		return nil, err
@@ -286,17 +363,29 @@ func Acknowledge(cwd, lineageID string) (*Receipt, error) {
 			rec.HeadSHA, rec.CandidateSHA256[:12], headSHA, currentHash[:12])
 	}
 
+	var branchToUpdate string
+	var bState *BoundaryState
+	if rec.CommittedOnly {
+		if branch, bErr := gitutil.RunGit(cwd, "symbolic-ref", "-q", "--short", "HEAD"); bErr == nil && branch != "" {
+			loaded, lErr := LoadBoundary(cwd)
+			if lErr != nil {
+				return nil, fmt.Errorf("load reviewed boundary: %w", lErr)
+			}
+			branchToUpdate = branch
+			bState = loaded
+		}
+	}
+
 	rec.Status = "acknowledged"
 	rec.AcknowledgedAt = time.Now().UTC().Format(time.RFC3339)
 	if _, err := saveReceiptWithFallback(cwd, lineageID, rec); err != nil {
 		return nil, err
 	}
 
-	if branch, bErr := gitutil.RunGit(cwd, "symbolic-ref", "-q", "--short", "HEAD"); bErr == nil && branch != "" {
-		bState, lErr := LoadBoundary(cwd)
-		if lErr == nil {
-			bState.Branches[branch] = rec.HeadSHA
-			_ = SaveBoundary(cwd, bState)
+	if branchToUpdate != "" && bState != nil {
+		bState.Branches[branchToUpdate] = rec.HeadSHA
+		if sErr := SaveBoundary(cwd, bState); sErr != nil {
+			return nil, fmt.Errorf("save reviewed boundary: %w", sErr)
 		}
 	}
 	return rec, nil
@@ -312,7 +401,11 @@ type StatusReport struct {
 }
 
 func loadAllReceipts(cwd string) []Receipt {
-	seen := map[string]Receipt{}
+	type receiptEntry struct {
+		rec   Receipt
+		mtime int64
+	}
+	seen := map[string]receiptEntry{}
 	dirs := []string{}
 	if rdir, err := receiptsDir(cwd); err == nil {
 		dirs = append(dirs, rdir)
@@ -328,26 +421,37 @@ func loadAllReceipts(cwd string) []Receipt {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 				continue
 			}
-			data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			fullPath := filepath.Join(dir, e.Name())
+			data, err := os.ReadFile(fullPath)
 			if err != nil {
 				continue
 			}
 			var rec Receipt
-			if err := json.Unmarshal(data, &rec); err != nil || rec.LineageID == "" {
+			if err := json.Unmarshal(data, &rec); err != nil || validateLineageID(rec.LineageID) != nil {
 				continue
 			}
 			if rec.RecordedLenses == nil {
 				rec.RecordedLenses = map[string]LensResult{}
 			}
-			if prev, exists := seen[rec.LineageID]; !exists || rec.CreatedAt > prev.CreatedAt {
-				seen[rec.LineageID] = rec
+			var modTime int64
+			if info, iErr := os.Stat(fullPath); iErr == nil {
+				modTime = info.ModTime().UnixNano()
+			}
+			prev, exists := seen[rec.LineageID]
+			if !exists {
+				seen[rec.LineageID] = receiptEntry{rec: rec, mtime: modTime}
+				continue
+			}
+			prevCopy := prev.rec
+			if isFresherReceipt(&rec, modTime, &prevCopy, prev.mtime) {
+				seen[rec.LineageID] = receiptEntry{rec: rec, mtime: modTime}
 			}
 		}
 	}
 
 	out := make([]Receipt, 0, len(seen))
-	for _, rec := range seen {
-		out = append(out, rec)
+	for _, entry := range seen {
+		out = append(out, entry.rec)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt == out[j].CreatedAt {
