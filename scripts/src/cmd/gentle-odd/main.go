@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	"gentle-odd/internal/design"
 	"gentle-odd/internal/hooks"
 	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/rdd"
@@ -41,6 +42,8 @@ func main() {
 		err = runner.RunCLI(os.Args[2:])
 	case "rdd":
 		err = rdd.RunCLI(os.Args[2:])
+	case "design":
+		err = design.RunCLI(os.Args[2:], version)
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -60,5 +63,6 @@ Usage:
   gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role> [flags]
   gentle-odd agent <run|run-parallel|roles> [flags]
   gentle-odd rdd <mode|status|assess|freeze|record-lens|ack> [flags]
+  gentle-odd design <mcp|serve|list|status> [flags]
   gentle-odd version`)
 }

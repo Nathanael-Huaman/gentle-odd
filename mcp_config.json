@@ -3,6 +3,10 @@
     "engram": {
       "command": "engram",
       "args": ["mcp", "--tools=agent"]
+    },
+    "gentle-design": {
+      "command": "gentle-odd",
+      "args": ["design", "mcp"]
     }
   }
 }

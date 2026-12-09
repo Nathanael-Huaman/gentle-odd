@@ -41,9 +41,11 @@ The installer:
 
 - **Rules (`rules/AGENTS.md`)**: Always-on ODD v1.7.0 7-step protocol, Task Size, 6 High-Risk items, 7 Delegation Triggers, `organic` & `full-delegation` modes, Language Boundary, and RDD entry rules.
 - **Lifecycle Hooks (`hooks.json`)**: Synchronous Go binary hooks (`~2-5 ms` startup) implementing `SessionStart`, `PreInvocation`, `PreToolUse` (destructive command guard, sensitive paths guard, full-delegation & child edit-surface enforcement), `PostToolUse` (evidence-budget tracker & commit-slice signal), and `Stop` (single-pass close verification check).
-- **Engram MCP (`mcp_config.json`)**: Connects `engram mcp --tools=agent` for persistent `odd/<feature>/tasks` memory mirroring.
+- **MCP Servers (`mcp_config.json`)**:
+  - `engram` (`engram mcp --tools=agent`): persistent `odd/<feature>/tasks` memory mirroring.
+  - `gentle-design` (`gentle-odd design mcp`): pure-Go stdio MCP server exposing `gentle_design` (`list`, `open`, `stop`, `implement`, `handoff`) and `gentle_design_comments` (`list`, `resolve`).
 - **Native Agents (`agents/*.md`)**: Focused Antigravity subagents (`gentle-ai-explore`, `gentle-ai-worker`, `gentle-ai-verify`, `review-risk`, `review-readability`, `review-reliability`, `review-resilience`, `jd-judge-a`, `jd-judge-b`, `jd-fix-agent`).
-- **Skills (`skills/`)**: `gentle-ai`, `rdd-4r-review`, `judgment-day`, `work-unit-commits`, `chained-pr`, and `branch-pr`.
+- **Skills (`skills/`)**: `gentle-ai`, `rdd-4r-review`, `judgment-day`, `work-unit-commits`, `chained-pr`, `branch-pr`, `gentle-design`, `gentle-ui-design`, `tui-design`, `cognitive-doc-design`, `comment-writer`, `issue-creation`, `skill-creator`, `skill-improver`, and `skill-registry`.
 
 ## Interactive TUI & CLI Commands
 
@@ -71,6 +73,12 @@ gentle-odd rdd assess --cwd <repo> [--base-ref <ref>] [--committed-only] [--json
 gentle-odd rdd freeze --cwd <repo> --lenses review-risk,review-reliability --lenses-reason "..."
 gentle-odd rdd record-lens --cwd <repo> --lineage <id> --lens review-risk --input findings.json
 gentle-odd rdd ack --cwd <repo> --lineage <id>
+
+# Gentle Design MCP & Canvas Studio
+gentle-odd design mcp [--cwd <repo>]
+gentle-odd design serve [--cwd <repo>] [--slug <slug>] [--port <n>] [--no-open]
+gentle-odd design list [--cwd <repo>] [--json]
+gentle-odd design status [--cwd <repo>]
 
 # Version
 gentle-odd version
