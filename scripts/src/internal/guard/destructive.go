@@ -1147,47 +1147,79 @@ func isKnownEnvFlag(v string) bool {
 
 const maxEnvSplices = 16
 
+func isEnvSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
 func splitEnvString(s string) []string {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	pBash := syntax.NewParser(syntax.Variant(syntax.LangBash))
-	file, err := pBash.Parse(strings.NewReader(s), "")
-	if err != nil {
-		pPosix := syntax.NewParser(syntax.Variant(syntax.LangPOSIX))
-		if posixFile, pErr := pPosix.Parse(strings.NewReader(s), ""); pErr == nil {
-			file = posixFile
-			err = nil
+	var tokens []string
+	var buf strings.Builder
+	hasToken := false
+	flush := func() {
+		if hasToken {
+			tokens = append(tokens, buf.String())
+			buf.Reset()
+			hasToken = false
 		}
 	}
-	if err == nil && file != nil {
-		if len(file.Stmts) == 0 {
-			return nil
+
+	i := 0
+	for i < len(s) {
+		ch := s[i]
+		if isEnvSpace(ch) {
+			flush()
+			i++
+			continue
 		}
-		if len(file.Stmts) == 1 && len(file.Stmts[0].Redirs) == 0 {
-			if call, ok := file.Stmts[0].Cmd.(*syntax.CallExpr); ok {
-				words := make([]string, 0, len(call.Assigns)+len(call.Args))
-				for _, a := range call.Assigns {
-					if a.Name == nil {
-						words = nil
-						break
-					}
-					val := ""
-					if a.Value != nil {
-						val = parseWord(a.Value).value
-					}
-					words = append(words, a.Name.Value+"="+val)
-				}
-				if len(call.Assigns) == 0 || len(words) == len(call.Assigns) {
-					for _, w := range call.Args {
-						words = append(words, parseWord(w).value)
-					}
-					return words
-				}
+		if ch == '\'' {
+			hasToken = true
+			i++
+			for i < len(s) && s[i] != '\'' {
+				buf.WriteByte(s[i])
+				i++
 			}
+			if i < len(s) && s[i] == '\'' {
+				i++
+			}
+			continue
 		}
+		if ch == '"' {
+			hasToken = true
+			i++
+			for i < len(s) && s[i] != '"' {
+				if s[i] == '\\' && i+1 < len(s) {
+					next := s[i+1]
+					if next == '\\' || next == '"' || next == '\'' || next == '$' {
+						buf.WriteByte(next)
+						i += 2
+						continue
+					}
+				}
+				buf.WriteByte(s[i])
+				i++
+			}
+			if i < len(s) && s[i] == '"' {
+				i++
+			}
+			continue
+		}
+		if ch == '\\' {
+			hasToken = true
+			if i+1 < len(s) {
+				buf.WriteByte(s[i+1])
+				i += 2
+			} else {
+				buf.WriteByte('\\')
+				i++
+			}
+			continue
+		}
+		hasToken = true
+		buf.WriteByte(ch)
+		i++
 	}
-	return strings.Fields(s)
+	flush()
+	return tokens
 }
 
 func shellJoin(args []string) string {
@@ -1377,6 +1409,15 @@ func envSplitStringPayloadsPerArg(restPerArg [][]parsedWord) []string {
 		return payloads
 	}
 
+	flat := make([]string, 1, 1+len(restPerArg))
+	flat[0] = "env"
+	for _, vs := range restPerArg {
+		for _, v := range vs {
+			flat = append(flat, v.value)
+		}
+	}
+	addSpliced(flat)
+
 	base := make([]string, 1+len(restPerArg))
 	base[0] = "env"
 	for i, vs := range restPerArg {
@@ -1393,6 +1434,20 @@ func envSplitStringPayloadsPerArg(restPerArg [][]parsedWord) []string {
 			addSpliced(base)
 		}
 		base[i+1] = orig
+	}
+	for i := 0; i+1 < len(restPerArg); i++ {
+		for _, sv := range restPerArg[i] {
+			fi := parseEnvFlag(sv.value)
+			if !(fi.isSplitNext && fi.takesNext) {
+				continue
+			}
+			pair := append([]string(nil), base...)
+			pair[i+1] = sv.value
+			for _, pv := range restPerArg[i+1] {
+				pair[i+2] = pv.value
+				addSpliced(pair)
+			}
+		}
 	}
 	return payloads
 }

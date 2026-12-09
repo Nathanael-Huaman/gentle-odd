@@ -1396,3 +1396,95 @@ func TestASTGuardEnvSplitStringAndFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitEnvStringTokenizer_RISK001(t *testing.T) {
+	cases := []struct {
+		input string
+		want  []string
+	}{
+		{`sh -c "rm -rf /" ; x`, []string{"sh", "-c", "rm -rf /", ";", "x"}},
+		{`sh -c "rm -rf /" >x`, []string{"sh", "-c", "rm -rf /", ">x"}},
+		{`sh -c 'cat .env' ; x`, []string{"sh", "-c", "cat .env", ";", "x"}},
+		{`sh -c 'cat .env' >x`, []string{"sh", "-c", "cat .env", ">x"}},
+		{`-a ;`, []string{"-a", ";"}},
+		{`-u ;`, []string{"-u", ";"}},
+		{`-a &`, []string{"-a", "&"}},
+		{`-u FOO`, []string{"-u", "FOO"}},
+		{`sh -c "echo a|b & c>d <e (f) #g"`, []string{"sh", "-c", "echo a|b & c>d <e (f) #g"}},
+		{`a '' "" b`, []string{"a", "", "", "b"}},
+		{`''`, []string{""}},
+		{`""`, []string{""}},
+		{`foo\ bar baz\`, []string{"foo bar", `baz\`}},
+		{`"a\\b\"c\'d\$e\q" 'x\y'`, []string{`a\b"c'd$e\q`, `x\y`}},
+		{"a\tb\nc\rd\ve\ff", []string{"a", "b", "c", "d", "e", "f"}},
+		{"   \t\n\r\v\f  ", nil},
+	}
+	for _, tc := range cases {
+		got := splitEnvString(tc.input)
+		if len(got) != len(tc.want) {
+			t.Errorf("splitEnvString(%q) = %#v, want %#v", tc.input, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("splitEnvString(%q)[%d] = %q, want %q (full got=%#v)", tc.input, i, got[i], tc.want[i], got)
+				break
+			}
+		}
+	}
+}
+
+func TestEnvSplitStringRegressions_RISK001_RISK002(t *testing.T) {
+	destructive := []string{
+		`env -S 'sh -c "rm -rf /" ; x'`,
+		`env -S 'sh -c "rm -rf /" >x'`,
+		`env -S '-a ;' -S 'rm -rf /'`,
+		`env -S '-u ;' -S 'rm -rf /'`,
+		`env -S '-a &' -S 'rm -rf /'`,
+		`env {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-S} {'sh -c "rm -rf /"',-i}`,
+		`env {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-S,-i} {-i,'sh -c "rm -rf /"'}`,
+	}
+	for _, cmd := range destructive {
+		matches := RecognizeDestructiveCommands(cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", cmd)
+			continue
+		}
+		if matches[0].Kind != KindFilesystem {
+			t.Errorf("for %q expected kind %q, got %q", cmd, KindFilesystem, matches[0].Kind)
+		}
+	}
+
+	sensitive := []string{
+		`env -S "sh -c 'cat .env' ; x"`,
+		`env -S "sh -c 'cat .env' >x"`,
+		`env -S '-a ;' -S 'cat .env'`,
+		`env {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-S} {'sh -c "cat .env"',-i}`,
+	}
+	for _, cmd := range sensitive {
+		if _, ok := FindSensitivePathInCommand(cmd); !ok {
+			t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", cmd)
+		}
+	}
+
+	safeDestructive := []string{
+		`env -S 'sh -c "echo ok" ; x'`,
+		`env -S 'sh -c "echo ok" >x'`,
+		`env {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-S} {'sh -c "echo ok"',-i}`,
+	}
+	for _, cmd := range safeDestructive {
+		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
+			t.Errorf("expected NO destructive match for %q, got %+v", cmd, matches)
+		}
+	}
+
+	safeSensitive := []string{
+		`env -S "sh -c 'cat src/main.go' ; x"`,
+		`env {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-v} {-i,-S} {'sh -c "cat src/main.go"',-i}`,
+	}
+	for _, cmd := range safeSensitive {
+		if got, ok := FindSensitivePathInCommand(cmd); ok {
+			t.Errorf("expected benign env command %q not to trigger sensitive path, got %q", cmd, got)
+		}
+	}
+}
