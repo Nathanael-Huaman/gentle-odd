@@ -407,6 +407,9 @@ func readDesignFile(path string, maxBytes int64) ([]byte, bool, error) {
 	if !finfo.Mode().IsRegular() {
 		return nil, true, newError("invalid-file", fmt.Sprintf("%s must be a regular file", filepath.Base(path)), ErrInvalidFile)
 	}
+	if !os.SameFile(info, finfo) {
+		return nil, true, newError("invalid-file", fmt.Sprintf("%s changed during open", filepath.Base(path)), ErrInvalidFile)
+	}
 	if finfo.Size() > maxBytes {
 		return nil, true, newError("invalid-file", fmt.Sprintf("%s is too large", filepath.Base(path)), ErrInvalidFile)
 	}

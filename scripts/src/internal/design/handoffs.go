@@ -275,6 +275,9 @@ func (s *HandoffStore) save(path string, doc *HandoffsDocument) error {
 		return err
 	}
 	data = append(data, '\n')
+	if len(data) > MaxHandoffFileBytes {
+		return newError("too-large", fmt.Sprintf("%s would grow to %d bytes, past the 1 MiB it can hold; nothing was written.", HandoffsFile, len(data)), ErrTooLarge)
+	}
 	return WriteAtomicFile(path, data, 0o644)
 }
 

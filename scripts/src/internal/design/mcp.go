@@ -65,6 +65,12 @@ func ServeMCP(ctx context.Context, in io.Reader, out io.Writer, defaultCwd strin
 	return ServeMCPWithService(ctx, in, out, NewService(), defaultCwd, version)
 }
 
+type mcpLineResult struct {
+	line    []byte
+	tooLong bool
+	err     error
+}
+
 // ServeMCPWithService runs ServeMCP using the provided Service instance.
 func ServeMCPWithService(ctx context.Context, in io.Reader, out io.Writer, svc *Service, defaultCwd string, version string) error {
 	if ctx == nil {
@@ -93,12 +99,42 @@ func ServeMCPWithService(ctx context.Context, in io.Reader, out io.Writer, svc *
 		return err
 	}
 
+	linesCh := make(chan mcpLineResult, 1)
+	stopRead := make(chan struct{})
+	defer close(stopRead)
+
+	go func() {
+		defer close(linesCh)
+		for {
+			line, tooLong, err := readMCPLine(reader, maxMCPLineBytes)
+			res := mcpLineResult{line: line, tooLong: tooLong, err: err}
+			select {
+			case linesCh <- res:
+			case <-stopRead:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	for {
+		var res mcpLineResult
+		var ok bool
+		select {
+		case <-ctx.Done():
+			return nil
+		case res, ok = <-linesCh:
+			if !ok {
+				return nil
+			}
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		line, tooLong, err := readMCPLine(reader, maxMCPLineBytes)
-		if tooLong {
+
+		if res.tooLong {
 			if werr := writeResp(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
@@ -106,16 +142,16 @@ func ServeMCPWithService(ctx context.Context, in io.Reader, out io.Writer, svc *
 			}); werr != nil {
 				return werr
 			}
-			if errors.Is(err, io.EOF) {
+			if errors.Is(res.err, io.EOF) {
 				return nil
 			}
 			continue
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
+		if res.err != nil && !errors.Is(res.err, io.EOF) {
+			return res.err
 		}
 
-		trimmed := bytes.TrimSpace(line)
+		trimmed := bytes.TrimSpace(res.line)
 		if len(trimmed) > 0 {
 			resp := handleMCPMessage(ctx, svc, defaultCwd, version, trimmed)
 			if resp != nil {
@@ -125,7 +161,7 @@ func ServeMCPWithService(ctx context.Context, in io.Reader, out io.Writer, svc *
 			}
 		}
 
-		if errors.Is(err, io.EOF) {
+		if errors.Is(res.err, io.EOF) {
 			return nil
 		}
 	}
@@ -251,6 +287,25 @@ func handleMCPMessage(ctx context.Context, svc *Service, defaultCwd, version str
 	}
 }
 
+func decodeStrictJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("unexpected trailing JSON token")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
 func handleMCPToolCall(ctx context.Context, svc *Service, defaultCwd string, id, rawParams json.RawMessage) *rpcResponse {
 	var call struct {
 		Name      string          `json:"name"`
@@ -276,7 +331,7 @@ func handleMCPToolCall(ctx context.Context, svc *Service, defaultCwd string, id,
 	switch call.Name {
 	case DesignToolName:
 		var params DesignToolParams
-		if uerr := json.Unmarshal(argsBytes, &params); uerr != nil {
+		if uerr := decodeStrictJSON(argsBytes, &params); uerr != nil {
 			return &rpcResponse{
 				JSONRPC: "2.0",
 				ID:      id,
@@ -287,7 +342,7 @@ func handleMCPToolCall(ctx context.Context, svc *Service, defaultCwd string, id,
 
 	case DesignCommentsToolName:
 		var params CommentsToolParams
-		if uerr := json.Unmarshal(argsBytes, &params); uerr != nil {
+		if uerr := decodeStrictJSON(argsBytes, &params); uerr != nil {
 			return &rpcResponse{
 				JSONRPC: "2.0",
 				ID:      id,

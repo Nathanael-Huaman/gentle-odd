@@ -16,23 +16,27 @@ import (
 
 // RunCLI executes the `gentle-odd design` CLI subcommands (`mcp`, `serve`, `list`, `status`).
 func RunCLI(args []string, version string) error {
+	return runCLIWithIO(args, version, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runCLIWithIO(args []string, version string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		printDesignUsage(os.Stdout)
+		printDesignUsage(out)
 		return nil
 	}
 
 	switch args[0] {
 	case "-h", "--help", "help":
-		printDesignUsage(os.Stdout)
+		printDesignUsage(out)
 		return nil
 	case "mcp":
-		return runMCPCLI(args[1:], version)
+		return runMCPCLIWithIO(nil, args[1:], version, in, out, errOut)
 	case "serve":
-		return runServeCLI(args[1:])
+		return runServeCLIWithIO(nil, args[1:], out, errOut)
 	case "list":
-		return runListCLI(args[1:])
+		return runListCLIWithWriter(args[1:], out, errOut)
 	case "status":
-		return runStatusCLI(args[1:])
+		return runStatusCLIWithWriter(args[1:], out, errOut)
 	default:
 		return fmt.Errorf("unknown design subcommand %q (expected mcp, serve, list, or status)", args[0])
 	}
@@ -56,9 +60,9 @@ func parseFlagSet(fs *flag.FlagSet, args []string) (bool, error) {
 	return false, err
 }
 
-func runMCPCLI(args []string, version string) error {
+func runMCPCLIWithIO(ctx context.Context, args []string, version string, in io.Reader, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("design mcp", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(errOut)
 	var cwd string
 	fs.StringVar(&cwd, "cwd", "", "Default workspace directory")
 	if helped, err := parseFlagSet(fs, args); helped || err != nil {
@@ -67,19 +71,35 @@ func runMCPCLI(args []string, version string) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("design mcp takes no positional arguments (got %q)", fs.Arg(0))
 	}
+	cwdExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cwd" {
+			cwdExplicit = true
+		}
+	})
 	resolvedCwd, err := resolveWorkspaceCwd(cwd, "")
 	if err != nil {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return ServeMCP(ctx, os.Stdin, os.Stdout, resolvedCwd, version)
+	if ctx == nil {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+	}
+	if cwdExplicit {
+		svc := NewServiceWithOptions(ServiceOptions{
+			PinnedCwd:    resolvedCwd,
+			PinWorkspace: true,
+		})
+		return ServeMCPWithService(ctx, in, out, svc, resolvedCwd, version)
+	}
+	return ServeMCP(ctx, in, out, resolvedCwd, version)
 }
 
-func runServeCLI(args []string) error {
+func runServeCLIWithIO(ctx context.Context, args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("design serve", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(errOut)
 	var (
 		cwd    string
 		slug   string
@@ -125,8 +145,11 @@ func runServeCLI(args []string) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if ctx == nil {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+	}
 
 	if err := srv.Start(ctx); err != nil {
 		return err
@@ -134,15 +157,15 @@ func runServeCLI(args []string) error {
 	defer func() { _ = srv.Close() }()
 
 	canvasURL := srv.URL(targetSlug)
-	fmt.Printf("Design canvas: %s\n", canvasURL)
+	_, _ = fmt.Fprintf(out, "Design canvas: %s\n", canvasURL)
 
 	if !noOpen && os.Getenv("GENTLE_DESIGN_OPEN_BROWSER") != "0" {
 		opened, berr := OpenBrowser(canvasURL)
 		if !opened {
 			if berr != nil {
-				fmt.Fprintf(os.Stderr, "The browser could not be opened (%v). Open the URL manually.\n", berr)
+				_, _ = fmt.Fprintf(errOut, "The browser could not be opened (%v). Open the URL manually.\n", berr)
 			} else {
-				fmt.Fprintln(os.Stderr, "The browser could not be opened. Open the URL manually.")
+				_, _ = fmt.Fprintln(errOut, "The browser could not be opened. Open the URL manually.")
 			}
 		}
 	}
@@ -151,9 +174,9 @@ func runServeCLI(args []string) error {
 	return nil
 }
 
-func runListCLI(args []string) error {
+func runListCLIWithWriter(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("design list", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(errOut)
 	var (
 		cwd      string
 		jsonMode bool
@@ -173,17 +196,17 @@ func runListCLI(args []string) error {
 		return err
 	}
 	if jsonMode {
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(res.Details)
 	}
-	fmt.Println(strings.Join(res.Texts, "\n"))
+	_, _ = fmt.Fprintln(out, strings.Join(res.Texts, "\n"))
 	return nil
 }
 
-func runStatusCLI(args []string) error {
+func runStatusCLIWithWriter(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("design status", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(errOut)
 	var cwd string
 	fs.StringVar(&cwd, "cwd", "", "Workspace directory")
 	if helped, err := parseFlagSet(fs, args); helped || err != nil {
@@ -212,24 +235,24 @@ func runStatusCLI(args []string) error {
 		return err
 	}
 
-	fmt.Printf("Workspace: %s\n", resolvedCwd)
-	fmt.Printf("Design dir: %s\n", designRoot)
-	fmt.Printf("Designs: %d\n", len(designs))
+	_, _ = fmt.Fprintf(out, "Workspace: %s\n", resolvedCwd)
+	_, _ = fmt.Fprintf(out, "Design dir: %s\n", designRoot)
+	_, _ = fmt.Fprintf(out, "Designs: %d\n", len(designs))
 	if hasSysBoard {
-		fmt.Println("System board: design/system.html (present)")
+		_, _ = fmt.Fprintln(out, "System board: design/system.html (present)")
 	} else {
-		fmt.Println("System board: missing")
+		_, _ = fmt.Fprintln(out, "System board: missing")
 	}
 	if !sourcesRes.SystemExists {
-		fmt.Printf("System tokens: design/system.md missing (%d source(s) detected)\n", len(sourcesRes.Sources))
+		_, _ = fmt.Fprintf(out, "System tokens: design/system.md missing (%d source(s) detected)\n", len(sourcesRes.Sources))
 	} else if len(sourcesRes.StaleSources) > 0 {
-		fmt.Printf("System tokens: design/system.md stale (%d source(s) newer)\n", len(sourcesRes.StaleSources))
+		_, _ = fmt.Fprintf(out, "System tokens: design/system.md stale (%d source(s) newer)\n", len(sourcesRes.StaleSources))
 	} else {
-		fmt.Printf("System tokens: design/system.md up to date (%d source(s))\n", len(sourcesRes.Sources))
+		_, _ = fmt.Fprintf(out, "System tokens: design/system.md up to date (%d source(s))\n", len(sourcesRes.Sources))
 	}
-	fmt.Printf("Open comments: %d\n", len(openComments))
+	_, _ = fmt.Fprintf(out, "Open comments: %d\n", len(openComments))
 	for _, p := range problems {
-		fmt.Printf("Warning: %s\n", p)
+		_, _ = fmt.Fprintf(out, "Warning: %s\n", p)
 	}
 	return nil
 }

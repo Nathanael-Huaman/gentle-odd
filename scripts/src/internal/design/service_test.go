@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -421,5 +422,135 @@ func TestServiceCommentsListAndResolve(t *testing.T) {
 	}
 	if _, err := svc.RunCommentsTool(ws, CommentsToolParams{Action: "resolve", Slug: "alpha"}); err == nil {
 		t.Fatal("expected error when ids empty on resolve")
+	}
+}
+
+func TestServicePinnedWorkspaceAndSymlinkCanonicalization(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	parent := t.TempDir()
+	realWS := createServiceTestWorkspace(t)
+	outside := t.TempDir()
+
+	// Create a symlink pointing to realWS and a subdir inside realWS.
+	wsLink := filepath.Join(parent, "ws-link")
+	if err := os.Symlink(realWS, wsLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	sub := filepath.Join(realWS, "nested")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(realWS, "escape")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	resolvedLink, err := resolveWorkspaceCwd(wsLink, "")
+	if err != nil {
+		t.Fatalf("resolveWorkspaceCwd failed: %v", err)
+	}
+	canonicalReal, err := filepath.EvalSymlinks(realWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolvedLink != canonicalReal {
+		t.Fatalf("resolveWorkspaceCwd did not canonicalize symlink: got %q, want %q", resolvedLink, canonicalReal)
+	}
+
+	svc := NewServiceWithOptions(ServiceOptions{PinnedCwd: wsLink})
+	if _, err := svc.RunDesignTool(ctx, realWS, DesignToolParams{Action: "list"}); err != nil {
+		t.Fatalf("pinned service list failed: %v", err)
+	}
+	if _, err := svc.RunDesignTool(ctx, realWS, DesignToolParams{Action: "list", Cwd: realWS}); err != nil {
+		t.Fatalf("pinned service list with exact canonical cwd failed: %v", err)
+	}
+	if _, err := svc.RunDesignTool(ctx, realWS, DesignToolParams{Action: "list", Cwd: sub}); err != nil {
+		t.Fatalf("pinned service list with subdirectory failed: %v", err)
+	}
+	if _, err := svc.RunDesignTool(ctx, realWS, DesignToolParams{Action: "list", Cwd: outside}); err == nil {
+		t.Fatal("expected escaping absolute cwd to be rejected")
+	}
+	if _, err := svc.RunDesignTool(ctx, realWS, DesignToolParams{Action: "list", Cwd: escapeLink}); err == nil {
+		t.Fatal("expected escaping symlink cwd to be rejected")
+	}
+	if _, err := svc.RunCommentsTool(realWS, CommentsToolParams{Action: "list", Cwd: outside}); err == nil {
+		t.Fatal("expected RunCommentsTool to reject escaping cwd")
+	}
+
+	// PinWorkspace: true without PinnedCwd pins against defaultCwd.
+	svcPinDefault := NewServiceWithOptions(ServiceOptions{PinWorkspace: true})
+	if _, err := svcPinDefault.RunDesignTool(ctx, realWS, DesignToolParams{Action: "list", Cwd: outside}); err == nil {
+		t.Fatal("expected PinWorkspace: true to pin against defaultCwd")
+	}
+}
+
+func TestServiceOpenStopConcurrencyRace(t *testing.T) {
+	t.Setenv("GENTLE_DESIGN_OPEN_BROWSER", "0")
+	ctx := context.Background()
+	ws1 := createServiceTestWorkspace(t)
+	ws2 := createServiceTestWorkspace(t)
+
+	svc := NewService()
+	defer svc.Stop()
+
+	// Probe whether socket bind is allowed in this environment.
+	if _, err := svc.RunDesignTool(ctx, ws1, DesignToolParams{Action: "open"}); err != nil {
+		skipIfBindBlocked(t, err)
+		t.Fatalf("initial open failed: %v", err)
+	}
+
+	var mu sync.Mutex
+	var observed []*Server
+	record := func() {
+		svc.mu.Lock()
+		srv := svc.server
+		svc.mu.Unlock()
+		if srv != nil {
+			mu.Lock()
+			observed = append(observed, srv)
+			mu.Unlock()
+		}
+	}
+	record()
+
+	const workers = 6
+	const iters = 8
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				switch (w + i) % 4 {
+				case 0:
+					_, _ = svc.RunDesignTool(ctx, ws1, DesignToolParams{Action: "open"})
+					record()
+				case 1:
+					_, _ = svc.RunDesignTool(ctx, ws2, DesignToolParams{Action: "open"})
+					record()
+				case 2:
+					svc.Stop()
+				case 3:
+					st := svc.Status()
+					if st.Running && st.URL == "" {
+						t.Errorf("inconsistent running status with empty URL: %+v", st)
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Final Stop must leave no running active server and no leaked historical server.
+	svc.Stop()
+	if st := svc.Status(); st.Running {
+		t.Fatalf("expected stopped service after final Stop(), got %+v", st)
+	}
+	for i, srv := range observed {
+		if srv.Running() {
+			t.Fatalf("leaked running server #%d after concurrent open/stop and final Stop()", i)
+		}
 	}
 }

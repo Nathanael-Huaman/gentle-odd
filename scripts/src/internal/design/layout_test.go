@@ -60,6 +60,29 @@ func TestLayoutStoreReadSaveAndValidation(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput for NaN coord, got %v", err)
 	}
 
+	// Reject non-integer float64 coordinates in both Save and ParseLayout
+	if err := store.Save("hero", &Layout{
+		Arrangement: "free",
+		Positions:   map[string]Position{"01.html": {X: 10.5, Y: 0}},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for fractional X coord, got %v", err)
+	}
+	if err := store.Save("hero", &Layout{
+		Arrangement: "free",
+		Positions:   map[string]Position{"01.html": {X: 0, Y: -0.25}},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for fractional Y coord, got %v", err)
+	}
+	if _, err := ParseLayout([]byte(`{"arrangement":"free","positions":{"01.html":{"x":12.5,"y":0}}}`)); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput from ParseLayout for fractional x, got %v", err)
+	}
+	if _, err := ParseLayout([]byte(`{"arrangement":"free","positions":{"01.html":{"x":0,"y":-3.14}}}`)); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput from ParseLayout for fractional y, got %v", err)
+	}
+	if parsed, err := ParseLayout([]byte(`{"arrangement":"free","positions":{"01.html":{"x":10.0,"y":-20.0}}}`)); err != nil || parsed.Positions["01.html"].X != 10 || parsed.Positions["01.html"].Y != -20 {
+		t.Fatalf("expected integral float JSON coordinates to pass, got %+v, %v", parsed, err)
+	}
+
 	// Reject invalid position key
 	if err := store.Save("hero", &Layout{
 		Arrangement: "row",

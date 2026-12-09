@@ -94,17 +94,22 @@ func doReq(h http.Handler, method, host, target string, headers map[string]strin
 	return rec
 }
 
-func assertBaseHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
+func assertBaseHeadersOn(t *testing.T, h http.Header) {
 	t.Helper()
-	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+	if got := h.Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
-	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+	if got := h.Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
 	}
-	if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+	if got := h.Get("Referrer-Policy"); got != "no-referrer" {
 		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
 	}
+}
+
+func assertBaseHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	assertBaseHeadersOn(t, rec.Header())
 }
 
 func TestAssetsAllowlistAndReads(t *testing.T) {
@@ -302,6 +307,35 @@ func TestServerSecurityInvariants(t *testing.T) {
 	if rec.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("POST bad Content-Type status=%d, want 415", rec.Code)
 	}
+	// Multi-header Origin / Content-Type smuggling checks
+	for _, origins := range [][]string{{origin, "https://evil.example"}, {"https://evil.example", origin}, {origin, origin}} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/", bytes.NewReader([]byte("{}")))
+		req.Host = host
+		req.RequestURI = "/" + tok + "/api/comments"
+		for _, o := range origins {
+			req.Header.Add("Origin", o)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		mrec := httptest.NewRecorder()
+		h.ServeHTTP(mrec, req)
+		if mrec.Code != http.StatusForbidden {
+			t.Fatalf("POST multi-Origin %v status=%d, want 403", origins, mrec.Code)
+		}
+	}
+	for _, cts := range [][]string{{"application/json", "text/plain"}, {"text/plain", "application/json"}, {"application/json", "application/json"}} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/", bytes.NewReader([]byte("{}")))
+		req.Host = host
+		req.RequestURI = "/" + tok + "/api/comments"
+		req.Header.Set("Origin", origin)
+		for _, ct := range cts {
+			req.Header.Add("Content-Type", ct)
+		}
+		mrec := httptest.NewRecorder()
+		h.ServeHTTP(mrec, req)
+		if mrec.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("POST multi-Content-Type %v status=%d, want 415", cts, mrec.Code)
+		}
+	}
 
 	// 6. GET Origin rules: null allowed ONLY on files/*, system.html, assets/inspector.js
 	for _, p := range []string{"/" + tok + "/files/demo/01-hero.html", "/" + tok + "/system.html", "/" + tok + "/assets/inspector.js"} {
@@ -356,10 +390,25 @@ func TestServerSecurityInvariants(t *testing.T) {
 		t.Fatalf("unexpected #gd-config delivery when OnDeliver==nil: %+v", cfg.Delivery)
 	}
 
-	// 8. /assets/index.html blocked, inspector.js served
+	// 8. /assets/index.html blocked, inspector.js omits CORP, other 28 canvas assets send CORP: same-origin
 	rec = doReq(h, http.MethodGet, host, "/"+tok+"/assets/index.html", nil, nil)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("/assets/index.html status=%d, want 404", rec.Code)
+	}
+	for name := range CanvasAssetAllowlist {
+		arec := doReq(h, http.MethodGet, host, "/"+tok+"/assets/"+name, nil, nil)
+		if arec.Code != http.StatusOK {
+			t.Fatalf("GET /assets/%s status=%d, want 200", name, arec.Code)
+		}
+		assertBaseHeaders(t, arec)
+		corp := arec.Header().Get("Cross-Origin-Resource-Policy")
+		if name == "inspector.js" {
+			if corp != "" {
+				t.Fatalf("GET /assets/inspector.js CORP = %q, want empty", corp)
+			}
+		} else if corp != "same-origin" {
+			t.Fatalf("GET /assets/%s CORP = %q, want same-origin", name, corp)
+		}
 	}
 
 	// 9. Symlink escape, disallowed ext, masked ext -> 404
@@ -383,7 +432,7 @@ func TestServerSecurityInvariants(t *testing.T) {
 	}
 	assertBaseHeaders(t, rec)
 	csp := rec.Header().Get("Content-Security-Policy")
-	if !strings.Contains(csp, "sandbox allow-scripts") || !strings.Contains(csp, "connect-src 'none'") || !strings.Contains(csp, "frame-ancestors http://127.0.0.1:41234 http://localhost:41234") {
+	if !strings.Contains(csp, "sandbox allow-scripts") || !strings.Contains(csp, "connect-src 'none'") || !strings.Contains(csp, "frame-src 'none'") || !strings.Contains(csp, "frame-ancestors http://127.0.0.1:41234 http://localhost:41234") {
 		t.Fatalf("unexpected artboard CSP: %q", csp)
 	}
 	wantTag := `<script src="/` + tok + `/assets/inspector.js"></script>`
@@ -392,6 +441,12 @@ func TestServerSecurityInvariants(t *testing.T) {
 	}
 	if got := InjectInspector("<div>no body</div>", "/t/"); got != "<div>no body</div><script src=\"/t/assets/inspector.js\"></script>" {
 		t.Fatalf("InjectInspector without body = %q", got)
+	}
+	// Unicode case-folding regression: U+0130 ('İ') expands and U+212A ('K') shrinks under strings.ToLower
+	unicodeHTML := "<html><body><p>İstanbul Kelvin İİKK</p></BODY></html>"
+	wantUnicode := "<html><body><p>İstanbul Kelvin İİKK</p><script src=\"/t/assets/inspector.js\"></script></BODY></html>"
+	if got := InjectInspector(unicodeHTML, "/t/"); got != wantUnicode {
+		t.Fatalf("InjectInspector Unicode regression:\ngot:  %q\nwant: %q", got, wantUnicode)
 	}
 
 	// 11. Body limits -> 413 with Connection: close
@@ -586,6 +641,132 @@ func TestServerAPIFlowsWithAndWithoutDelivery(t *testing.T) {
 	if rec.Code != http.StatusNotImplemented {
 		t.Fatalf("OnDeliver==nil variant = %d, want 501", rec.Code)
 	}
+	rec = doReq(hNoPush, http.MethodPost, host, "/"+tok2+"/api/designs/demo/implement-part", postHeaders, []byte(`{"file":"01-hero.html","selector":"h1","excerpt":"Hero","note":"Saved part"}`))
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"queued":false`) {
+		t.Fatalf("OnDeliver==nil implement-part = %d %s, want 202 queued:false", rec.Code, rec.Body.String())
+	}
+	var noPushPart struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &noPushPart)
+	rec = doReq(hNoPush, http.MethodGet, host, "/"+tok2+"/api/designs/demo/parts", nil, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), noPushPart.ID) {
+		t.Fatalf("OnDeliver==nil part should persist on disk: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestServerFailurePathsAndCorruptStores(t *testing.T) {
+	designRoot := setupTestDesignRoot(t)
+	host := "127.0.0.1:41234"
+	origin := "http://" + host
+	postHeaders := map[string]string{"Origin": origin, "Content-Type": "application/json"}
+
+	var deliverErr error
+	srv, h, tok := newTestServerHandler(t, designRoot, func(msg DeliveryMessage) (bool, error) {
+		return false, deliverErr
+	})
+
+	// 1. OnDeliver error on POST /api/comments (mode: "send") -> 500 with saved:true and sent:false
+	deliverErr = errors.New("agent down")
+	rec := doReq(h, http.MethodPost, host, "/"+tok+"/api/comments", postHeaders, []byte(`{"slug":"demo","file":"01-hero.html","selector":"h1","comment":"Will fail send","mode":"send"}`))
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), `"saved":true`) || !strings.Contains(rec.Body.String(), `"sent":false`) {
+		t.Fatalf("POST comment delivery failure = %d %s, want 500 saved:true sent:false", rec.Code, rec.Body.String())
+	}
+	var failCommentResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &failCommentResp)
+
+	// 2. OnDeliver error on POST /api/designs/demo/comments/send-all -> 500 with saved:true and sent:false
+	rec = doReq(h, http.MethodPost, host, "/"+tok+"/api/designs/demo/comments/send-all", postHeaders, []byte{})
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), `"saved":true`) || !strings.Contains(rec.Body.String(), `"sent":false`) {
+		t.Fatalf("POST send-all delivery failure = %d %s, want 500 saved:true sent:false", rec.Code, rec.Body.String())
+	}
+
+	// 3. Deliver a comment cleanly, then fail OnDeliver on POST /api/designs/demo/comments/<id>/text -> 500 with saved:true
+	deliverErr = nil
+	rec = doReq(h, http.MethodPost, host, "/"+tok+"/api/comments", postHeaders, []byte(`{"slug":"demo","file":"01-hero.html","selector":"h1","comment":"Initial sent text","mode":"send"}`))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST comment setup = %d %s", rec.Code, rec.Body.String())
+	}
+	var sentResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &sentResp)
+
+	deliverErr = errors.New("edit failed")
+	rec = doReq(h, http.MethodPost, host, "/"+tok+"/api/designs/demo/comments/"+sentResp.ID+"/text", postHeaders, []byte(`{"comment":"Edited text saved locally"}`))
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), `"saved":true`) || !strings.Contains(rec.Body.String(), `"sent":false`) {
+		t.Fatalf("POST text edit delivery failure = %d %s, want 500 saved:true sent:false", rec.Code, rec.Body.String())
+	}
+	rec = doReq(h, http.MethodGet, host, "/"+tok+"/api/designs/demo/comments", nil, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Edited text saved locally") {
+		t.Fatalf("edited text should persist on disk despite delivery failure: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. OnDeliver error on POST /api/designs/demo/implement-part -> 500 and rolls back part from parts.json
+	rec = doReq(h, http.MethodPost, host, "/"+tok+"/api/designs/demo/implement-part", postHeaders, []byte(`{"file":"01-hero.html","selector":"h1","excerpt":"Hero","note":"Should roll back"}`))
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), `"delivery-failed"`) {
+		t.Fatalf("POST implement-part failure = %d %s, want 500 delivery-failed", rec.Code, rec.Body.String())
+	}
+	rec = doReq(h, http.MethodGet, host, "/"+tok+"/api/designs/demo/parts", nil, nil)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Should roll back") {
+		t.Fatalf("failed implement-part should have rolled back: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. HTTP 400 invalid screenshot (forged magic bytes and bad mimeType)
+	forgedB64 := base64.StdEncoding.EncodeToString([]byte("<html>not png</html>"))
+	rec = doReq(h, http.MethodPost, host, "/"+tok+"/api/comments", postHeaders, []byte(fmt.Sprintf(`{"slug":"demo","file":"01-hero.html","selector":"h1","comment":"bad shot","screenshot":{"mimeType":"image/png","data":%q}}`, forgedB64)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid-screenshot") {
+		t.Fatalf("forged screenshot = %d %s, want 400 invalid-screenshot", rec.Code, rec.Body.String())
+	}
+	rec = doReq(h, http.MethodPost, host, "/"+tok+"/api/comments", postHeaders, []byte(`{"slug":"demo","file":"01-hero.html","selector":"h1","comment":"bad mime","screenshot":{"mimeType":"image/svg+xml","data":"AAAA"}}`))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid-screenshot") {
+		t.Fatalf("bad mime screenshot = %d %s, want 400 invalid-screenshot", rec.Code, rec.Body.String())
+	}
+
+	// 6. HTTP 409 part-not-sent when removing a non-sent part
+	deliverErr = nil
+	rec = doReq(h, http.MethodPost, host, "/"+tok+"/api/designs/demo/implement-part", postHeaders, []byte(`{"file":"01-hero.html","selector":"h1","excerpt":"Hero","note":"In progress part"}`))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST implement-part setup = %d %s", rec.Code, rec.Body.String())
+	}
+	var partResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &partResp)
+	if _, err := srv.parts.SetStatus("demo", partResp.ID, "in_progress", ""); err != nil {
+		t.Fatalf("SetStatus in_progress failed: %v", err)
+	}
+	rec = doReq(h, http.MethodPost, host, "/"+tok+"/api/designs/demo/parts/remove", postHeaders, []byte(fmt.Sprintf(`{"id":%q}`, partResp.ID)))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "part-not-sent") {
+		t.Fatalf("POST parts/remove on in_progress part = %d %s, want 409 part-not-sent", rec.Code, rec.Body.String())
+	}
+
+	// 7. HTTP 422 on corrupt design.json, comments.json, handoffs.json, parts.json, layout.json
+	corruptRoot := filepath.Join(designRoot, "corrupt")
+	if err := os.MkdirAll(corruptRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		file     string
+		endpoint string
+		wantErr  string
+	}{
+		{"design.json", "/api/designs/corrupt", "invalid-manifest"},
+		{"comments.json", "/api/designs/corrupt/comments", "invalid-comments"},
+		{"handoffs.json", "/api/designs/corrupt/handoffs", "invalid-handoffs"},
+		{"parts.json", "/api/designs/corrupt/parts", "invalid-parts"},
+		{"layout.json", "/api/designs/corrupt/layout", "unreadable-layout"},
+	} {
+		if err := os.WriteFile(filepath.Join(corruptRoot, tc.file), []byte("{corrupt"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		crec := doReq(h, http.MethodGet, host, "/"+tok+tc.endpoint, nil, nil)
+		if crec.Code != http.StatusUnprocessableEntity || !strings.Contains(crec.Body.String(), tc.wantErr) {
+			t.Fatalf("GET %s with corrupt %s = %d %s, want 422 %s", tc.endpoint, tc.file, crec.Code, crec.Body.String(), tc.wantErr)
+		}
+	}
 }
 
 type pipeResponseWriter struct {
@@ -645,6 +826,13 @@ func TestServerSSEStreamWatcherAndClientCap(t *testing.T) {
 	line1, err := reader.ReadString('\n')
 	if err != nil || !strings.Contains(line1, "retry: 2000") {
 		t.Fatalf("expected retry: 2000, got %q err=%v", line1, err)
+	}
+	assertBaseHeadersOn(t, rw.Header())
+	if got := rw.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+		t.Fatalf("/events CORP = %q, want same-origin", got)
+	}
+	if got := rw.Header().Get("Content-Security-Policy"); got != "frame-ancestors 'none'" {
+		t.Fatalf("/events CSP = %q, want frame-ancestors 'none'", got)
 	}
 	if !srv.WatcherRunning() {
 		t.Fatal("watcher must be running while SSE client is connected")

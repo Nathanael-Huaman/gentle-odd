@@ -2,7 +2,9 @@ package design
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,5 +155,88 @@ func TestHandoffStoreQueueAndRevert(t *testing.T) {
 	}
 	if _, exists := doc.Handoffs["02.html"]; exists {
 		t.Fatal("expected 02.html removed after RevertSent")
+	}
+}
+
+func TestHandoffStoreRejectsOversizedSave(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "design")
+	setupDesignSlug(t, root, "bigh")
+	store := NewHandoffStore(root)
+
+	bigNote := strings.Repeat("€", MaxHandoffNoteLength) // 3000 UTF-8 bytes
+	bigURL := "http://localhost:3000/" + strings.Repeat("a", 2000)
+	sample := HandoffEntry{
+		Status:     "implemented",
+		SentAt:     "2026-12-09T12:00:00.000Z",
+		Note:       bigNote,
+		PreviewURL: bigURL,
+	}
+	sampleBytes, err := json.MarshalIndent(sample, "    ", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entrySize := len(sampleBytes) + 32
+	targetCount := (MaxHandoffFileBytes - 1024) / entrySize
+	doc := HandoffsDocument{
+		Version:  1,
+		Handoffs: make(map[string]HandoffEntry, targetCount),
+	}
+	for i := 0; i < targetCount; i++ {
+		key := fmt.Sprintf("dir/%04d-artboard.html", i)
+		doc.Handoffs[key] = sample
+	}
+	encoded, err := json.MarshalIndent(&doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for len(encoded)+1 <= MaxHandoffFileBytes-entrySize {
+		key := fmt.Sprintf("dir/%04d-artboard.html", len(doc.Handoffs))
+		doc.Handoffs[key] = sample
+		encoded, err = json.MarshalIndent(&doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; len(encoded)+1 <= MaxHandoffFileBytes-180; i++ {
+		remaining := MaxHandoffFileBytes - (len(encoded) + 1)
+		note := ""
+		if remaining > 1200 {
+			note = strings.Repeat("a", 1000)
+		} else if remaining > 250 {
+			note = strings.Repeat("a", remaining-200)
+		}
+		doc.Handoffs[fmt.Sprintf("pad-%d.html", i)] = HandoffEntry{
+			Status: "sent",
+			SentAt: "2026-12-09T12:00:00.000Z",
+			Note:   note,
+		}
+		encoded, err = json.MarshalIndent(&doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	initialBytes, err := json.MarshalIndent(&doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialBytes = append(initialBytes, '\n')
+	if len(initialBytes) > MaxHandoffFileBytes {
+		t.Fatalf("setup exceeded MaxHandoffFileBytes: %d", len(initialBytes))
+	}
+	handoffsPath := filepath.Join(root, "bigh", HandoffsFile)
+	if err := os.WriteFile(handoffsPath, initialBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = store.MarkSent("bigh", "overflow-"+strings.Repeat("x", 200)+".html", false, "")
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("expected ErrTooLarge on oversized handoffs save, got %v", err)
+	}
+	after, err := os.ReadFile(handoffsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, initialBytes) {
+		t.Fatal("oversized save modified handoffs.json on disk")
 	}
 }

@@ -669,12 +669,16 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isPOST {
-		origin := r.Header.Get("Origin")
-		if _, ok := ownOrigins[origin]; !ok {
+		origins := r.Header["Origin"]
+		if len(origins) != 1 {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"}, nil)
 			return
 		}
-		if mediaTypeOf(r) != "application/json" {
+		if _, ok := ownOrigins[origins[0]]; !ok {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"}, nil)
+			return
+		}
+		if len(r.Header["Content-Type"]) != 1 || mediaTypeOf(r) != "application/json" {
 			writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "unsupported-media-type"}, nil)
 			return
 		}
@@ -935,7 +939,11 @@ func (s *Server) matchGetRoute(rest []string) (routeHandler, error) {
 }
 
 func mediaTypeOf(r *http.Request) string {
-	ct := r.Header.Get("Content-Type")
+	cts := r.Header["Content-Type"]
+	if len(cts) != 1 {
+		return ""
+	}
+	ct := cts[0]
 	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
 		ct = ct[:idx]
 	}
@@ -1007,12 +1015,41 @@ func inspectorTag(base string) string {
 	return `<script src="` + escapeHTMLAttr(base) + `assets/inspector.js"></script>`
 }
 
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func lastIndexASCIIFold(s, target string) int {
+	n := len(target)
+	if n == 0 {
+		return len(s)
+	}
+	if len(s) < n {
+		return -1
+	}
+	for i := len(s) - n; i >= 0; i-- {
+		match := true
+		for j := 0; j < n; j++ {
+			if asciiLower(s[i+j]) != asciiLower(target[j]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
 // InjectInspector inserts the inspector script tag immediately before the last
-// </body> (case-insensitive) or appends it when absent.
+// </body> (ASCII case-insensitive, byte-preserving) or appends it when absent.
 func InjectInspector(html, base string) string {
 	tag := inspectorTag(base)
-	lower := strings.ToLower(html)
-	idx := strings.LastIndex(lower, "</body>")
+	idx := lastIndexASCIIFold(html, "</body>")
 	if idx == -1 {
 		return html + tag
 	}
@@ -1024,7 +1061,7 @@ func (s *Server) artboardCSP(host string) string {
 	port := s.port
 	s.mu.RUnlock()
 	return fmt.Sprintf(
-		"sandbox allow-scripts; default-src 'self' http://%s 'unsafe-inline' data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:%d http://localhost:%d",
+		"sandbox allow-scripts; default-src 'self' http://%s 'unsafe-inline' data: blob:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:%d http://localhost:%d",
 		host, port, port,
 	)
 }
@@ -1067,7 +1104,11 @@ func (s *Server) handleServeAsset(w http.ResponseWriter, name string) error {
 		}
 		return err
 	}
-	writeRawArtboard(w, contentType, data, nil)
+	if name == "inspector.js" {
+		writeRawArtboard(w, contentType, data, nil)
+		return nil
+	}
+	writeBytesSameOrigin(w, http.StatusOK, contentType, data, nil)
 	return nil
 }
 
@@ -1120,6 +1161,17 @@ func (s *Server) handleServeSystem(w http.ResponseWriter, r *http.Request) error
 }
 
 func (s *Server) serveResolvedFile(w http.ResponseWriter, r *http.Request, target, contentType string) error {
+	linfo, err := os.Lstat(target)
+	if err != nil {
+		if isMissingErr(err) {
+			return &httpErr{status: http.StatusNotFound, reason: "not-found"}
+		}
+		return err
+	}
+	if !linfo.Mode().IsRegular() {
+		return &httpErr{status: http.StatusNotFound, reason: "not-found"}
+	}
+
 	f, err := os.Open(target)
 	if err != nil {
 		if isMissingErr(err) {
@@ -1130,7 +1182,7 @@ func (s *Server) serveResolvedFile(w http.ResponseWriter, r *http.Request, targe
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
 		return &httpErr{status: http.StatusNotFound, reason: "not-found"}
 	}
 	if info.Size() > maxServedFileBytes {
@@ -1884,6 +1936,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) error {
 
 	h := w.Header()
 	setBaseHeaders(h)
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
 	h.Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)

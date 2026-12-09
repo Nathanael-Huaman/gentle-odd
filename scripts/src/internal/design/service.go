@@ -58,8 +58,25 @@ type ToolResult struct {
 	Details map[string]any
 }
 
+// ServiceOptions configures a Service created via NewServiceWithOptions.
+type ServiceOptions struct {
+	PinnedCwd    string
+	PinWorkspace bool
+	OnDeliver    func(DeliveryMessage) (bool, error)
+	OpenBrowser  func(string) (bool, error)
+	Getenv       func(string) string
+}
+
 // ServiceOption configures a Service instance.
 type ServiceOption func(*Service)
+
+// WithServicePinnedCwd pins the workspace root so tool calls cannot escape it via cwd overrides.
+func WithServicePinnedCwd(cwd string) ServiceOption {
+	return func(s *Service) {
+		s.pinnedCwd = cwd
+		s.pinWorkspace = true
+	}
+}
 
 // WithServiceDeliver sets a delivery callback passed to newly started canvas servers.
 func WithServiceDeliver(fn func(DeliveryMessage) (bool, error)) ServiceOption {
@@ -79,15 +96,18 @@ func WithServiceGetenv(fn func(string) string) ServiceOption {
 // Service manages a single per-workspace loopback Design Canvas Server lifecycle
 // and executes gentle_design / gentle_design_comments operations.
 type Service struct {
-	mu         sync.Mutex
-	server     *Server
-	designRoot string
-	url        string
-	slug       *string
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	server      *Server
+	designRoot  string
+	url         string
+	slug        *string
 
-	onDeliver   func(DeliveryMessage) (bool, error)
-	openBrowser func(string) (bool, error)
-	getenv      func(string) string
+	pinnedCwd    string
+	pinWorkspace bool
+	onDeliver    func(DeliveryMessage) (bool, error)
+	openBrowser  func(string) (bool, error)
+	getenv       func(string) string
 }
 
 // NewService creates a configured Service. A zero-value &Service{} is also ready to use.
@@ -97,6 +117,17 @@ func NewService(opts ...ServiceOption) *Service {
 		opt(s)
 	}
 	return s
+}
+
+// NewServiceWithOptions creates a Service configured with explicit ServiceOptions.
+func NewServiceWithOptions(opts ServiceOptions) *Service {
+	return &Service{
+		pinnedCwd:    opts.PinnedCwd,
+		pinWorkspace: opts.PinWorkspace || strings.TrimSpace(opts.PinnedCwd) != "",
+		onDeliver:    opts.OnDeliver,
+		openBrowser:  opts.OpenBrowser,
+		getenv:       opts.Getenv,
+	}
 }
 
 func (s *Service) launchBrowser(rawURL string) (bool, error) {
@@ -116,6 +147,9 @@ func (s *Service) getEnv(key string) string {
 // Stop closes the active Design Canvas server if one is running.
 // Returns true if a server was stopped, false otherwise.
 func (s *Service) Stop() bool {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	s.mu.Lock()
 	srv := s.server
 	s.server = nil
@@ -177,14 +211,43 @@ func resolveWorkspaceCwd(override, defaultCwd string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve workspace path %q: %w", cwd, err)
 	}
-	info, err := os.Stat(abs)
+	realPath, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return "", fmt.Errorf("workspace directory %q is not accessible: %w", abs, err)
 	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("workspace path %q is not a directory", abs)
+	info, err := os.Stat(realPath)
+	if err != nil {
+		return "", fmt.Errorf("workspace directory %q is not accessible: %w", realPath, err)
 	}
-	return abs, nil
+	if !info.IsDir() {
+		return "", fmt.Errorf("workspace path %q is not a directory", realPath)
+	}
+	return realPath, nil
+}
+
+func (s *Service) resolveWorkspaceCwd(override, defaultCwd string) (string, error) {
+	if !s.pinWorkspace && strings.TrimSpace(s.pinnedCwd) == "" {
+		return resolveWorkspaceCwd(override, defaultCwd)
+	}
+	pinTarget := strings.TrimSpace(s.pinnedCwd)
+	if pinTarget == "" {
+		pinTarget = strings.TrimSpace(defaultCwd)
+	}
+	pinnedRoot, err := resolveWorkspaceCwd("", pinTarget)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(override) == "" {
+		return pinnedRoot, nil
+	}
+	resolvedCwd, err := resolveWorkspaceCwd(override, pinnedRoot)
+	if err != nil {
+		return "", err
+	}
+	if !Within(pinnedRoot, resolvedCwd) {
+		return "", fmt.Errorf("workspace directory %q escapes pinned workspace root %q", resolvedCwd, pinnedRoot)
+	}
+	return resolvedCwd, nil
 }
 
 // RunDesignTool executes one gentle_design tool action (list, open, stop, implement, handoff).
@@ -207,7 +270,7 @@ func (s *Service) RunDesignTool(ctx context.Context, defaultCwd string, params D
 		}, nil
 	}
 
-	cwd, err := resolveWorkspaceCwd(params.Cwd, defaultCwd)
+	cwd, err := s.resolveWorkspaceCwd(params.Cwd, defaultCwd)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +291,7 @@ func (s *Service) RunDesignTool(ctx context.Context, defaultCwd string, params D
 
 // RunCommentsTool executes one gentle_design_comments tool action (list or resolve).
 func (s *Service) RunCommentsTool(defaultCwd string, params CommentsToolParams) (*ToolResult, error) {
-	cwd, err := resolveWorkspaceCwd(params.Cwd, defaultCwd)
+	cwd, err := s.resolveWorkspaceCwd(params.Cwd, defaultCwd)
 	if err != nil {
 		return nil, err
 	}
@@ -495,6 +558,8 @@ func (s *Service) openCanvas(cwd, requestedSlug string) (*ToolResult, error) {
 		return nil, err
 	}
 
+	s.lifecycleMu.Lock()
+
 	s.mu.Lock()
 	reused := s.server != nil && s.server.Running() && s.designRoot == designRoot
 	var oldSrv *Server
@@ -519,9 +584,11 @@ func (s *Service) openCanvas(cwd, requestedSlug string) (*ToolResult, error) {
 			OnDeliver:   s.onDeliver,
 		})
 		if err != nil {
+			s.lifecycleMu.Unlock()
 			return nil, fmt.Errorf("the design canvas could not start: %w", err)
 		}
 		if err := created.Start(context.Background()); err != nil {
+			s.lifecycleMu.Unlock()
 			return nil, fmt.Errorf("the design canvas could not start: %w", err)
 		}
 		srv = created
@@ -535,10 +602,16 @@ func (s *Service) openCanvas(cwd, requestedSlug string) (*ToolResult, error) {
 	}
 
 	s.mu.Lock()
+	if reused && (s.server != srv || !srv.Running()) {
+		s.mu.Unlock()
+		s.lifecycleMu.Unlock()
+		return nil, errors.New("design canvas state changed concurrently; retry open")
+	}
 	if !reused && s.server != nil && s.server != srv {
 		// Another concurrent open replaced the server; close ours and fail cleanly.
 		s.mu.Unlock()
 		_ = srv.Close()
+		s.lifecycleMu.Unlock()
 		return nil, errors.New("design canvas state changed concurrently; retry open")
 	}
 	s.server = srv
@@ -547,7 +620,10 @@ func (s *Service) openCanvas(cwd, requestedSlug string) (*ToolResult, error) {
 	s.slug = slugPtr
 	s.mu.Unlock()
 
-	if reused && srv.ConnectedClients() > 0 && srv.Show(slug) > 0 {
+	refreshed := reused && srv.ConnectedClients() > 0 && srv.Show(slug) > 0
+	s.lifecycleMu.Unlock()
+
+	if refreshed {
 		return &ToolResult{
 			Texts: []string{fmt.Sprintf("Design canvas refreshed: %s", canvasURL)},
 			Details: map[string]any{

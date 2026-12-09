@@ -278,3 +278,76 @@ func TestCommentStoreConcurrentAddRace(t *testing.T) {
 		t.Fatalf("expected 20 comments after concurrent adds, got %d", len(list))
 	}
 }
+
+func TestCommentStoreRejectsOversizedSave(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "design")
+	setupDesignSlug(t, root, "big")
+	store := NewCommentStore(root)
+
+	bigText := strings.Repeat("€", MaxCommentLength) // 6000 UTF-8 bytes
+	sample := Comment{
+		ID:         "c0000",
+		File:       "01.html",
+		Selector:   strings.Repeat("€", MaxSelectorLength), // 1500 UTF-8 bytes
+		Excerpt:    strings.Repeat("€", MaxExcerptLength),  // 900 UTF-8 bytes
+		Comment:    bigText,
+		CreatedAt:  "2026-12-09T12:00:00.000Z",
+		Status:     "resolved",
+		Resolution: strings.Repeat("€", MaxNoteLength), // 1500 UTF-8 bytes
+	}
+	sampleBytes, err := json.MarshalIndent(sample, "    ", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entrySize := len(sampleBytes) + 2
+	targetCount := (MaxCommentBytes - 12000) / entrySize
+	if targetCount >= MaxComments {
+		targetCount = MaxComments - 1
+	}
+	doc := CommentsDocument{Version: 1, Comments: make([]Comment, targetCount)}
+	for i := 0; i < targetCount; i++ {
+		c := sample
+		c.ID = fmt.Sprintf("c%04d", i)
+		doc.Comments[i] = c
+	}
+	initialBytes, err := json.MarshalIndent(&doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// If there is room for more, pad last comment's excerpt/selector isn't needed;
+	// verify adding one 9KB comment exceeds MaxCommentBytes.
+	for len(initialBytes)+1 <= MaxCommentBytes-8000 && len(doc.Comments) < MaxComments-1 {
+		c := sample
+		c.ID = fmt.Sprintf("c%04d", len(doc.Comments))
+		doc.Comments = append(doc.Comments, c)
+		initialBytes, err = json.MarshalIndent(&doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	initialBytes = append(initialBytes, '\n')
+	if len(initialBytes) > MaxCommentBytes {
+		t.Fatalf("setup exceeded MaxCommentBytes: %d", len(initialBytes))
+	}
+	commentsPath := filepath.Join(root, "big", CommentsFile)
+	if err := os.WriteFile(commentsPath, initialBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = store.Add("big", CommentInput{
+		File:     "01.html",
+		Selector: strings.Repeat("€", MaxSelectorLength),
+		Excerpt:  strings.Repeat("€", MaxExcerptLength),
+		Comment:  bigText,
+	})
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("expected ErrTooLarge on oversized save, got %v", err)
+	}
+	after, err := os.ReadFile(commentsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, initialBytes) {
+		t.Fatal("oversized save modified comments.json on disk")
+	}
+}

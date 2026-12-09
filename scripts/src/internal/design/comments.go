@@ -424,6 +424,9 @@ func (s *CommentStore) save(path string, doc *CommentsDocument) error {
 		return err
 	}
 	data = append(data, '\n')
+	if len(data) > MaxCommentBytes {
+		return newError("too-large", fmt.Sprintf("%s would grow to %d bytes, past the 4 MiB it can hold; nothing was written.", CommentsFile, len(data)), ErrTooLarge)
+	}
 	return WriteAtomicFile(path, data, 0o644)
 }
 
@@ -913,7 +916,7 @@ func (s *CommentStore) ReadScreenshot(slug, id string) (*Screenshot, error) {
 	defer func() { _ = f.Close() }()
 
 	finfo, err := f.Stat()
-	if err != nil || !finfo.Mode().IsRegular() || finfo.Size() > MaxScreenshotBytes {
+	if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) || finfo.Size() > MaxScreenshotBytes {
 		return nil, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(f, MaxScreenshotBytes+1))

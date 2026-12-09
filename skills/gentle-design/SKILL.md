@@ -14,7 +14,7 @@ Use this skill by default whenever the user asks, in plain words, for a UI desig
 
 Every action works from a plain request through this skill and the `gentle_design` and `gentle_design_comments` MCP tools (provided by the `gentle-design` MCP server in `gentle-odd`). When needed from the CLI, `gentle-odd design serve <slug>`, `gentle-odd design list`, and `gentle-odd design status` are also available.
 
-In Antigravity stdio MCP mode there is no live push channel from the browser canvas into an active turn, so canvas comments, handoffs, and selected parts are saved cleanly to `design/<slug>/comments.json`, `design/<slug>/handoffs.json`, and `design/<slug>/parts.json` for agent pickup via `gentle_design` and `gentle_design_comments` when the user asks to apply or implement them.
+In Antigravity stdio MCP mode there is no live push channel from the browser canvas into an active turn (`#gd-config` sets `delivery.comment` to `true` and live push flags `batch`, `implement`, `variant`, and `part` to `false`): canvas comments and layout persist directly to `design/<slug>/comments.json` and `design/<slug>/layout.json` (and any saved handoffs/parts to `design/<slug>/handoffs.json` and `design/<slug>/parts.json`), while artboard/part implementation handoffs are tracked via `gentle_design` (`implement`/`handoff`) in `handoffs.json`/`parts.json` and open comments are picked up via `gentle_design_comments` when the user asks to apply or implement them.
 
 ## Hard Rules
 

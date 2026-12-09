@@ -45,7 +45,7 @@ func validArrangement(a string) bool {
 }
 
 func validCoord(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && math.Abs(v) <= LayoutCoordinateMax
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v == math.Trunc(v) && math.Abs(v) <= LayoutCoordinateMax
 }
 
 func strictJSONFloat(v any) (float64, bool) {
@@ -79,7 +79,7 @@ func ValidateLayout(l *Layout) error {
 			return newError("invalid-input", fmt.Sprintf(`positions keys must be relative .html artboard paths or %q`, LayoutSystemKey), ErrInvalidInput)
 		}
 		if !validCoord(pos.X) || !validCoord(pos.Y) {
-			return newError("invalid-input", fmt.Sprintf(`positions[%q] x and y must be finite numbers between -%d and %d`, k, LayoutCoordinateMax, LayoutCoordinateMax), ErrInvalidInput)
+			return newError("invalid-input", fmt.Sprintf(`positions[%q] x and y must be integers between -%d and %d`, k, LayoutCoordinateMax, LayoutCoordinateMax), ErrInvalidInput)
 		}
 	}
 	return nil
@@ -137,7 +137,7 @@ func ParseLayout(raw []byte) (*Layout, error) {
 		x, okX := strictJSONFloat(entry["x"])
 		y, okY := strictJSONFloat(entry["y"])
 		if !okX || !okY {
-			return nil, newError("invalid-input", fmt.Sprintf(`positions[%q] x and y must be finite numbers between -%d and %d`, k, LayoutCoordinateMax, LayoutCoordinateMax), ErrInvalidInput)
+			return nil, newError("invalid-input", fmt.Sprintf(`positions[%q] x and y must be integers between -%d and %d`, k, LayoutCoordinateMax, LayoutCoordinateMax), ErrInvalidInput)
 		}
 		positions[k] = Position{X: x, Y: y}
 	}
