@@ -1112,6 +1112,15 @@ func TestPreToolUseEnvSplitStringAndFlags(t *testing.T) {
 		"env -P /usr/bin -S 'rm -rf /'",
 		"env -P /usr/bin env -S 'cat .env'",
 		"env -a fake env -S 'rm -rf /'",
+		"env -S '-i' -S 'rm -rf /'",
+		"env -S '-i' env -S 'rm -rf /'",
+		"env -S '-i' -S 'cat .env'",
+		"env -S '-i' env -S 'cat .env'",
+		"env {-i,-v} -S '-i' env -S 'rm -rf /'",
+		"env -S '-u FOO' -i rm -rf /",
+		"env -S '-C /tmp' -i rm -rf /",
+		"env -S '-P /usr/bin' -i rm -rf /",
+		"env -S '-u FOO' -i sh -c 'cat .env'",
 	} {
 		out := HandlePreToolUse(PreToolUseInput{
 			CommonInput: CommonInput{Cwd: repo},
@@ -1126,6 +1135,8 @@ func TestPreToolUseEnvSplitStringAndFlags(t *testing.T) {
 		"env -S sh -u -c 'echo hello'",
 		"env - env -S 'echo hello'",
 		"env -P /usr/bin env -S 'cat src/main.go'",
+		"env -S '-u rm' echo hello",
+		"env -S '-u FOO' -i sh -c 'cat src/main.go'",
 	} {
 		out := HandlePreToolUse(PreToolUseInput{
 			CommonInput: CommonInput{Cwd: repo},

@@ -621,9 +621,37 @@ func envFlagTakesNextArg(flag string) bool {
 }
 
 func envSplitStringValLooksLikeFlagOrAssign(val string) bool {
-	for _, f := range strings.Fields(val) {
-		if !isKnownEnvFlag(f) && !envAssignRe.MatchString(f) {
+	return envTokensLookLikeFlagsOrAssigns(splitEnvString(val), 0)
+}
+
+func envTokensLookLikeFlagsOrAssigns(tokens []string, depth int) bool {
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if envAssignRe.MatchString(tok) {
+			continue
+		}
+		if !isKnownEnvFlag(tok) {
 			return false
+		}
+		info := parseEnvFlag(tok)
+		if info.isSplitAttached {
+			if depth >= 4 || !envTokensLookLikeFlagsOrAssigns(splitEnvString(info.attachedPayload), depth+1) {
+				return false
+			}
+			continue
+		}
+		if info.isSplitNext {
+			if i+1 >= len(tokens) || depth >= 4 || !envTokensLookLikeFlagsOrAssigns(splitEnvString(tokens[i+1]), depth+1) {
+				return false
+			}
+			i++
+			continue
+		}
+		if info.takesNext {
+			if i+1 >= len(tokens) {
+				return false
+			}
+			i++
 		}
 	}
 	return true
@@ -643,9 +671,12 @@ func headCursor(args []parsedWord) int {
 		}
 		cursor++
 		valOpts := wrapperValueOptions[name]
-		for cursor < len(args) && strings.HasPrefix(args[cursor].value, "-") {
+		for cursor < len(args) && (strings.HasPrefix(args[cursor].value, "-") || (name == "env" && envAssignRe.MatchString(args[cursor].value))) {
 			flag := args[cursor].value
 			cursor++
+			if envAssignRe.MatchString(flag) {
+				continue
+			}
 			if flag == "--" {
 				break
 			}
@@ -1094,6 +1125,7 @@ func isKnownEnvFlag(v string) bool {
 		opt, _, _ := strings.Cut(v, "=")
 		switch opt {
 		case "--ignore-environment", "--null", "--debug", "--help", "--version",
+			"--block-signal", "--default-signal", "--ignore-signal",
 			"--unset", "--chdir", "--argv0", "--split-string":
 			return true
 		}
@@ -1113,208 +1145,255 @@ func isKnownEnvFlag(v string) bool {
 	return true
 }
 
-func appendEnvPayloadsWithRest(rawPayloads []string, rest []parsedWord, addPayload func(string)) {
-	if len(rawPayloads) == 0 {
-		return
+const maxEnvSplices = 16
+
+func splitEnvString(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
 	}
-	if len(rest) == 0 {
-		for _, p := range rawPayloads {
-			addPayload(p)
+	pBash := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := pBash.Parse(strings.NewReader(s), "")
+	if err != nil {
+		pPosix := syntax.NewParser(syntax.Variant(syntax.LangPOSIX))
+		if posixFile, pErr := pPosix.Parse(strings.NewReader(s), ""); pErr == nil {
+			file = posixFile
+			err = nil
 		}
-		return
 	}
-	quotedRest := make([]string, 0, len(rest))
-	for _, a := range rest {
-		quotedRest = append(quotedRest, shellQuoteValue(a.value))
+	if err == nil && file != nil {
+		if len(file.Stmts) == 0 {
+			return nil
+		}
+		if len(file.Stmts) == 1 && len(file.Stmts[0].Redirs) == 0 {
+			if call, ok := file.Stmts[0].Cmd.(*syntax.CallExpr); ok {
+				words := make([]string, 0, len(call.Assigns)+len(call.Args))
+				for _, a := range call.Assigns {
+					if a.Name == nil {
+						words = nil
+						break
+					}
+					val := ""
+					if a.Value != nil {
+						val = parseWord(a.Value).value
+					}
+					words = append(words, a.Name.Value+"="+val)
+				}
+				if len(call.Assigns) == 0 || len(words) == len(call.Assigns) {
+					for _, w := range call.Args {
+						words = append(words, parseWord(w).value)
+					}
+					return words
+				}
+			}
+		}
 	}
-	restSuffix := " " + strings.Join(quotedRest, " ")
-	for _, p := range rawPayloads {
-		addPayload(p)
-		addPayload(p + restSuffix)
-	}
+	return strings.Fields(s)
 }
 
-func envSplitStringPayloads(args []parsedWord) []string {
-	var allPayloads []string
-	seen := make(map[string]bool)
-	addPayload := func(s string) {
-		if s != "" && !seen[s] {
-			seen[s] = true
-			allPayloads = append(allPayloads, s)
-		}
+func shellJoin(args []string) string {
+	if len(args) == 0 {
+		return ""
 	}
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = shellQuoteValue(a)
+	}
+	return strings.Join(quoted, " ")
+}
 
-	cursor := 0
-	for cursor < len(args) {
-		val := args[cursor].value
+func spliceEnvArgs(args []string) ([]string, bool) {
+	cur := append([]string(nil), args...)
+	didSplice := false
+	splices := 0
+
+	i := 0
+	for i < len(cur) && splices < maxEnvSplices {
+		val := cur[i]
 		if envAssignRe.MatchString(val) {
-			cursor++
+			i++
 			continue
 		}
 		name := executableName(val)
 		if !wrappers[name] {
 			break
 		}
-		cursor++
+		i++
 		if name != "env" {
 			valOpts := wrapperValueOptions[name]
-			for cursor < len(args) && strings.HasPrefix(args[cursor].value, "-") {
-				flag := args[cursor].value
-				cursor++
+			for i < len(cur) && strings.HasPrefix(cur[i], "-") {
+				flag := cur[i]
+				i++
 				if flag == "--" {
 					break
 				}
-				if valOpts != nil && valOpts[flag] && cursor < len(args) {
-					cursor++
+				if valOpts != nil && valOpts[flag] && i < len(cur) {
+					i++
 				}
 			}
-			if name == "timeout" && cursor < len(args) {
-				cursor++
+			if name == "timeout" && i < len(cur) {
+				i++
 			}
 			continue
 		}
 
-		i := cursor
-		for i < len(args) {
-			v := args[i].value
+		j := i
+		for j < len(cur) && splices < maxEnvSplices {
+			v := cur[j]
 			if v == "--" {
-				i++
+				j++
 				break
+			}
+			if envAssignRe.MatchString(v) {
+				j++
+				continue
 			}
 			if !strings.HasPrefix(v, "-") {
 				break
 			}
 			info := parseEnvFlag(v)
 			if info.isSplitAttached {
-				next := i + 1
-				if strings.TrimSpace(info.attachedPayload) != "" {
-					appendEnvPayloadsWithRest([]string{info.attachedPayload}, args[next:], addPayload)
-					return allPayloads
-				}
-				i = next
+				spliced := splitEnvString(info.attachedPayload)
+				next := make([]string, 0, len(cur)-1+len(spliced))
+				next = append(next, cur[:j]...)
+				next = append(next, spliced...)
+				next = append(next, cur[j+1:]...)
+				cur = next
+				didSplice = true
+				splices++
 				continue
 			}
 			if info.isSplitNext {
-				if i+1 < len(args) {
-					payload := args[i+1].value
-					next := i + 2
-					if strings.TrimSpace(payload) != "" {
-						appendEnvPayloadsWithRest([]string{payload}, args[next:], addPayload)
-						return allPayloads
-					}
-					i = next
-					continue
+				if j+1 >= len(cur) {
+					j++
+					break
 				}
-				i++
+				spliced := splitEnvString(cur[j+1])
+				next := make([]string, 0, len(cur)-2+len(spliced))
+				next = append(next, cur[:j]...)
+				next = append(next, spliced...)
+				next = append(next, cur[j+2:]...)
+				cur = next
+				didSplice = true
+				splices++
 				continue
 			}
-			if info.takesNext && i+1 < len(args) {
-				i += 2
+			if info.takesNext {
+				if j+1 < len(cur) {
+					j += 2
+				} else {
+					j++
+				}
 				continue
 			}
-			i++
+			j++
 		}
-		cursor = i
+		i = j
 	}
-	return allPayloads
+	return cur, didSplice
+}
+
+func envSplitStringPayloads(args []parsedWord) []string {
+	raw := make([]string, len(args))
+	for i, a := range args {
+		raw[i] = a.value
+	}
+	spliced, didSplice := spliceEnvArgs(raw)
+	if !didSplice {
+		return nil
+	}
+	joined := shellJoin(spliced)
+	if joined == "" {
+		return nil
+	}
+	return []string{joined}
+}
+
+func pickEnvRepArg(variants []parsedWord) string {
+	for _, w := range variants {
+		v := w.value
+		if strings.HasPrefix(v, "-") && v != "--" {
+			info := parseEnvFlag(v)
+			if !info.takesNext && !info.isSplitAttached {
+				return v
+			}
+		}
+	}
+	for _, w := range variants {
+		v := w.value
+		if strings.HasPrefix(v, "-") && v != "--" {
+			return v
+		}
+	}
+	for _, w := range variants {
+		if executableName(w.value) == "env" || envAssignRe.MatchString(w.value) {
+			return w.value
+		}
+	}
+	if len(variants) > 0 {
+		return variants[0].value
+	}
+	return ""
 }
 
 func envSplitStringPayloadsPerArg(restPerArg [][]parsedWord) []string {
 	var payloads []string
 	seen := make(map[string]bool)
-	addPayload := func(s string) {
-		if s != "" && !seen[s] {
-			seen[s] = true
-			payloads = append(payloads, s)
-		}
-	}
-
-	visited := make(map[int]bool)
-	var walk func(i int)
-	walk = func(i int) {
-		if i >= len(restPerArg) || visited[i] {
+	addSpliced := func(rawArgs []string) {
+		spliced, didSplice := spliceEnvArgs(rawArgs)
+		if !didSplice {
 			return
 		}
-		visited[i] = true
-
-		hasNoArgFlag := false
-		hasValFlag := false
-		hasEndOfFlags := false
-		canStepWrapper := false
-		var attachedPayloads []string
-		var nextPayloads []string
-
-		for _, w := range restPerArg[i] {
-			v := w.value
-			if v == "--" {
-				hasEndOfFlags = true
-				continue
-			}
-			if !strings.HasPrefix(v, "-") {
-				if envAssignRe.MatchString(v) || executableName(v) == "env" {
-					canStepWrapper = true
-				}
-				continue
-			}
-			info := parseEnvFlag(v)
-			if info.isSplitAttached {
-				if strings.TrimSpace(info.attachedPayload) != "" {
-					attachedPayloads = append(attachedPayloads, info.attachedPayload)
-				} else {
-					hasNoArgFlag = true
-				}
-				continue
-			}
-			if info.isSplitNext {
-				added := false
-				if i+1 < len(restPerArg) {
-					for _, nw := range restPerArg[i+1] {
-						if strings.TrimSpace(nw.value) != "" {
-							nextPayloads = append(nextPayloads, nw.value)
-							added = true
-						}
-					}
-				}
-				if !added {
-					hasValFlag = true
-				}
-				continue
-			}
-			if info.takesNext {
-				hasValFlag = true
-			} else {
-				hasNoArgFlag = true
-			}
-		}
-
-		if len(attachedPayloads) > 0 {
-			appendEnvPayloadsWithRest(attachedPayloads, flattenUnionArgs(restPerArg[i+1:], false), addPayload)
-		}
-		if len(nextPayloads) > 0 {
-			var rest [][]parsedWord
-			if i+2 < len(restPerArg) {
-				rest = restPerArg[i+2:]
-			}
-			appendEnvPayloadsWithRest(nextPayloads, flattenUnionArgs(rest, false), addPayload)
-		}
-
-		if hasNoArgFlag || canStepWrapper {
-			walk(i + 1)
-		}
-		if hasValFlag {
-			walk(i + 2)
-		}
-		if hasEndOfFlags && i+1 < len(restPerArg) {
-			for _, nw := range restPerArg[i+1] {
-				if envAssignRe.MatchString(nw.value) || executableName(nw.value) == "env" {
-					walk(i + 2)
-					break
-				}
-			}
+		joined := shellJoin(spliced)
+		if joined != "" && !seen[joined] {
+			seen[joined] = true
+			payloads = append(payloads, joined)
 		}
 	}
 
-	walk(0)
+	total := 1
+	for _, vs := range restPerArg {
+		if len(vs) > 0 {
+			total *= len(vs)
+			if total > 64 {
+				break
+			}
+		}
+	}
+	if total <= 64 {
+		buf := make([]string, 1+len(restPerArg))
+		buf[0] = "env"
+		var walkCombo func(idx int)
+		walkCombo = func(idx int) {
+			if idx == len(restPerArg) {
+				addSpliced(buf)
+				return
+			}
+			for _, v := range restPerArg[idx] {
+				buf[idx+1] = v.value
+				walkCombo(idx + 1)
+			}
+		}
+		walkCombo(0)
+		return payloads
+	}
+
+	base := make([]string, 1+len(restPerArg))
+	base[0] = "env"
+	for i, vs := range restPerArg {
+		base[i+1] = pickEnvRepArg(vs)
+	}
+	addSpliced(base)
+	for i, vs := range restPerArg {
+		if len(vs) <= 1 {
+			continue
+		}
+		orig := base[i+1]
+		for _, v := range vs {
+			base[i+1] = v.value
+			addSpliced(base)
+		}
+		base[i+1] = orig
+	}
 	return payloads
 }
 

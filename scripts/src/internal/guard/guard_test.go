@@ -1314,6 +1314,18 @@ func TestASTGuardEnvSplitStringAndFlags(t *testing.T) {
 		"env " + makeLargeBraceList("-i", 70, "-v") + " -S sh -u -c 'rm -rf /'",
 		"env " + makeLargeBraceList("-i", 70, "-v") + " -P /usr/bin env -S 'rm -rf /'",
 		"env " + makeLargeBraceList("-i", 70, "-v") + " - env -S 'rm -rf /'",
+		"env -S '-i' -S 'rm -rf /'",
+		"env -S '-i' env -S 'rm -rf /'",
+		"env {-i,-v} -S '-i' env -S 'rm -rf /'",
+		"env " + makeLargeBraceList("-i", 70, "-v") + " -S '-i' env -S 'rm -rf /'",
+		"env -S '-u FOO' -i rm -rf /",
+		"env -S '-C /tmp' -i rm -rf /",
+		"env -S '-P /usr/bin' -i rm -rf /",
+		"env -S '-u FOO' -i sh -c 'rm -rf /'",
+		"env -S '-i' -S 'sh -u' -c 'rm -rf /'",
+		"env -S '-u FOO' -C /tmp env -S 'rm -rf /'",
+		"env -- env -S 'rm -rf /'",
+		"env -S \"env -S 'rm -rf /'\"",
 	}
 	for _, cmd := range destructive {
 		matches := RecognizeDestructiveCommands(cmd)
@@ -1334,6 +1346,11 @@ func TestASTGuardEnvSplitStringAndFlags(t *testing.T) {
 		"env -P /usr/bin -S 'echo hello'",
 		"env -a fake env -S 'echo hello'",
 		"env -S echo env -S 'rm -rf /'",
+		"env -S '-u rm' echo hello",
+		"env -S '-C /tmp' -i echo hello",
+		"env -S '-i' -S 'echo hello'",
+		"env -S '-i' env -S 'echo hello'",
+		"env -- -S 'rm -rf /'",
 	}
 	for _, cmd := range safeDestructive {
 		if matches := RecognizeDestructiveCommands(cmd); len(matches) > 0 {
@@ -1351,6 +1368,13 @@ func TestASTGuardEnvSplitStringAndFlags(t *testing.T) {
 		"env -P /usr/bin -S 'cat .env'",
 		"env -a fake env -S 'cat .env'",
 		"env --argv0=fake env -S 'cat .env'",
+		"env -S '-i' -S 'cat .env'",
+		"env -S '-i' env -S 'cat .env'",
+		"env {-i,-v} -S '-i' env -S 'cat .env'",
+		"env " + makeLargeBraceList("-i", 70, "-v") + " -S '-i' env -S 'cat .env'",
+		"env -S '-u FOO' -i sh -c 'cat .env'",
+		"env -S '-C /tmp' -i sh -c 'cat .env'",
+		"env -S '-P /usr/bin' -i sh -c 'cat .env'",
 	}
 	for _, cmd := range sensitive {
 		if _, ok := FindSensitivePathInCommand(cmd); !ok {
@@ -1363,6 +1387,8 @@ func TestASTGuardEnvSplitStringAndFlags(t *testing.T) {
 		"env - env -S 'cat src/main.go'",
 		"env -P /usr/bin env -S 'cat src/main.go'",
 		"env -a fake env -S 'cat src/main.go'",
+		"env -S '-i' -S 'cat src/main.go'",
+		"env -S '-u FOO' -i sh -c 'cat src/main.go'",
 	}
 	for _, cmd := range safeSensitive {
 		if got, ok := FindSensitivePathInCommand(cmd); ok {
