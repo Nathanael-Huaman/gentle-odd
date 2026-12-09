@@ -1206,3 +1206,87 @@ func TestASTGuardRound6SurgicalFixes_JDA002_JDB001(t *testing.T) {
 		}
 	}
 }
+
+func TestASTGuardRDD4RCorrections_RISK001_002_003_005_REL001(t *testing.T) {
+	// 1. RISK-005: chained/nested env wrappers & unquoted -S payloads
+	for _, cmd := range []string{
+		"env env -S rm -rf /",
+		"env -i env -S 'rm -rf /'",
+	} {
+		matches := RecognizeDestructiveCommands(cmd)
+		if len(matches) == 0 {
+			t.Errorf("expected destructive match for %q, got none", cmd)
+			continue
+		}
+		if matches[0].Kind != KindFilesystem {
+			t.Errorf("for %q expected kind %q, got %q", cmd, KindFilesystem, matches[0].Kind)
+		}
+	}
+
+	if _, ok := FindSensitivePathInCommand("env env -S 'cat .env'"); !ok {
+		t.Errorf("expected FindSensitivePathInCommand to detect sensitive path in %q", "env env -S 'cat .env'")
+	}
+
+	// Safe chained env remains safe
+	if matches := RecognizeDestructiveCommands("env env -S 'echo hello'"); len(matches) > 0 {
+		t.Errorf("expected NO destructive match for benign chained env, got %+v", matches)
+	}
+	if got, ok := FindSensitivePathInCommand("env env -S 'cat src/main.go'"); ok {
+		t.Errorf("expected benign chained env not to trigger sensitive path, got %q", got)
+	}
+
+	// 2. Child shell allowlist fixes: RISK-001, RISK-002, RISK-003, REL-001
+	repo := t.TempDir()
+	surfaces := []string{"src/auth/**"}
+	blockedChild := []string{
+		// RISK-001: ArithmExp and ParamExp modifier/index/slice
+		"echo ${X='a[$(touch pwn)]'} $(( X ))",
+		"echo ${X='a[$(touch pwn)]'} ${Y[X]}",
+		"echo ${X='a[$(touch pwn)]'} ${Y:X:1}",
+		"echo $(( 1 + 1 ))",
+		"echo ${Y[0]}",
+		"echo ${Y:0:1}",
+		"echo ${Y:-default}",
+		// RISK-002: test / [ removed from pureReadOnlyChildCmds
+		"test -v 'PIPESTATUS[$(touch pwn)]'",
+		"[ -v 'BASH_VERSINFO[$(touch pwn)]' ]",
+		"test 'a[$(touch pwn)]' -eq 0",
+		"[ 'a[$(touch pwn)]' -eq 0 ]",
+		// RISK-003: GNU sed option permutation after positional arg
+		"sed 's/a/b/' src/outside.go -i",
+		"sed -e 's/a/b/' src/outside.go -i",
+		"sed 'p' README.md -e 'w src/outside.go'",
+		"sed 'p' README.md -e '1e touch pwned'",
+		"sed 'p' README.md -f evil.sed",
+		"sed 'w src/outside.go' README.md -e p",
+		// REL-001: pre-subcommand git -c still denied
+		"git -c diff.external=sh diff",
+	}
+	for _, cmd := range blockedChild {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
+			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+
+	allowedChild := []string{
+		// RISK-003: legitimate sed commands remain allowed
+		"sed -n '1,10p' src/auth/a.go",
+		"sed 's/window/wall/g' src/auth/a.go",
+		// REL-001: post-subcommand standalone -c allowed
+		"git grep -c pattern",
+		"git diff -c",
+		"git show -c",
+		"git log -c",
+	}
+	for _, cmd := range allowedChild {
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); isBlocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+}

@@ -1026,3 +1026,71 @@ func TestPreToolUseRound6SurgicalFixes_JDA002_JDB001(t *testing.T) {
 		}
 	}
 }
+
+func TestPreToolUseRDD4RCorrections_RISK001_002_003_005_REL001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initHookRepo(t)
+
+	// Parent session: RISK-005 chained env destructive & sensitive commands trigger force_ask
+	t.Setenv(runner.EnvChild, "")
+	for _, cmd := range []string{
+		"env env -S rm -rf /",
+		"env -i env -S 'rm -rf /'",
+		"env env -S 'cat .env'",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "force_ask" {
+			t.Errorf("expected parent force_ask for %q, got %+v", cmd, out)
+		}
+	}
+
+	// Child session: RISK-001, RISK-002, RISK-003, REL-001
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, cmd := range []string{
+		"echo ${X='a[$(touch pwn)]'} $(( X ))",
+		"echo ${X='a[$(touch pwn)]'} ${Y[X]}",
+		"echo ${X='a[$(touch pwn)]'} ${Y:X:1}",
+		"test -v 'PIPESTATUS[$(touch pwn)]'",
+		"[ -v 'BASH_VERSINFO[$(touch pwn)]' ]",
+		"test 'a[$(touch pwn)]' -eq 0",
+		"[ 'a[$(touch pwn)]' -eq 0 ]",
+		"sed 's/a/b/' src/outside.go -i",
+		"sed -e 's/a/b/' src/outside.go -i",
+		"sed 'p' README.md -e 'w src/outside.go'",
+		"sed 'p' README.md -e '1e touch pwned'",
+		"sed 'p' README.md -f evil.sed",
+		"git -c diff.external=sh diff",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected child deny for %q, got %+v", cmd, out)
+		}
+	}
+
+	for _, cmd := range []string{
+		"sed -n '1,10p' src/auth/a.go",
+		"sed 's/window/wall/g' src/auth/a.go",
+		"git grep -c pattern",
+		"git diff -c",
+		"git show -c",
+		"git log -c",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected child allow for %q, got %+v", cmd, out)
+		}
+	}
+}

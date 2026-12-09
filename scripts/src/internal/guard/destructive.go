@@ -115,7 +115,7 @@ var (
 		"grep": true, "egrep": true, "fgrep": true,
 		"diff": true, "cmp": true, "comm": true, "cut": true, "tr": true,
 		"basename": true, "dirname": true, "realpath": true, "readlink": true,
-		"echo": true, "true": true, "false": true, "test": true, "[": true,
+		"echo": true, "true": true, "false": true,
 		"uname": true, "id": true, "whoami": true, "date": true, "printenv": true,
 		"shasum": true, "sha256sum": true, "md5": true, "md5sum": true, "cksum": true,
 	}
@@ -1028,7 +1028,65 @@ func shellQuoteValue(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func isKnownEnvFlag(v string) bool {
+	if v == "--" || !strings.HasPrefix(v, "-") || v == "-" {
+		return false
+	}
+	if strings.HasPrefix(v, "--") {
+		opt, _, _ := strings.Cut(v, "=")
+		switch opt {
+		case "--ignore-environment", "--null", "--debug", "--help", "--version",
+			"--unset", "--chdir", "--split-string":
+			return true
+		}
+		return false
+	}
+	flags := v[1:]
+	for j := 0; j < len(flags); j++ {
+		switch flags[j] {
+		case 'i', '0', 'v':
+			continue
+		case 'u', 'C', 'S', 'P':
+			return true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func appendEnvPayloadsWithRest(rawPayloads []string, rest []parsedWord, addPayload func(string)) {
+	if len(rawPayloads) == 0 {
+		return
+	}
+	if len(rest) == 0 {
+		for _, p := range rawPayloads {
+			addPayload(p)
+		}
+		return
+	}
+	quotedRest := make([]string, 0, len(rest))
+	for _, a := range rest {
+		quotedRest = append(quotedRest, shellQuoteValue(a.value))
+	}
+	restSuffix := " " + strings.Join(quotedRest, " ")
+	for _, p := range rawPayloads {
+		addPayload(p)
+		addPayload(p + restSuffix)
+	}
+}
+
 func envSplitStringPayloads(args []parsedWord) []string {
+	var allPayloads []string
+	seen := make(map[string]bool)
+	addPayload := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			allPayloads = append(allPayloads, s)
+		}
+	}
+
+	envValOpts := wrapperValueOptions["env"]
 	cursor := 0
 	for cursor < len(args) {
 		val := args[cursor].value
@@ -1037,109 +1095,94 @@ func envSplitStringPayloads(args []parsedWord) []string {
 			continue
 		}
 		name := executableName(val)
-		if name == "env" {
-			break
-		}
 		if !wrappers[name] {
-			return nil
+			break
 		}
 		cursor++
-		valOpts := wrapperValueOptions[name]
-		for cursor < len(args) && strings.HasPrefix(args[cursor].value, "-") {
-			flag := args[cursor].value
-			cursor++
-			if flag == "--" {
-				break
+		if name != "env" {
+			valOpts := wrapperValueOptions[name]
+			for cursor < len(args) && strings.HasPrefix(args[cursor].value, "-") {
+				flag := args[cursor].value
+				cursor++
+				if flag == "--" {
+					break
+				}
+				if valOpts != nil && valOpts[flag] && cursor < len(args) {
+					cursor++
+				}
 			}
-			if valOpts != nil && valOpts[flag] && cursor < len(args) {
+			if name == "timeout" && cursor < len(args) {
 				cursor++
 			}
+			continue
 		}
-		if name == "timeout" && cursor < len(args) {
-			cursor++
-		}
-	}
-	if cursor >= len(args) || executableName(args[cursor].value) != "env" {
-		return nil
-	}
 
-	var rawPayloads []string
-	envValOpts := wrapperValueOptions["env"]
-	i := cursor + 1
-	for i < len(args) {
-		v := args[i].value
-		if v == "--" {
-			i++
-			break
-		}
-		if !strings.HasPrefix(v, "-") || v == "-" {
-			break
-		}
-		if v == "--split-string" {
-			if i+1 < len(args) {
-				rawPayloads = append(rawPayloads, args[i+1].value)
-				i += 2
-				continue
+		var rawPayloads []string
+		i := cursor
+		for i < len(args) {
+			v := args[i].value
+			if v == "--" {
+				i++
+				break
 			}
-			i++
-			continue
-		}
-		if strings.HasPrefix(v, "--split-string=") {
-			rawPayloads = append(rawPayloads, strings.TrimPrefix(v, "--split-string="))
-			i++
-			continue
-		}
-		if strings.HasPrefix(v, "--") {
-			if envValOpts[v] && i+1 < len(args) {
-				i += 2
-				continue
+			if !strings.HasPrefix(v, "-") || v == "-" {
+				break
 			}
-			i++
-			continue
-		}
-		flags := v[1:]
-		consumedNext := false
-		for j := 0; j < len(flags); j++ {
-			ch := flags[j]
-			if ch == 'S' {
-				if j+1 < len(flags) {
-					rawPayloads = append(rawPayloads, flags[j+1:])
-				} else if i+1 < len(args) {
+			if len(rawPayloads) > 0 && !isKnownEnvFlag(v) {
+				break
+			}
+			if v == "--split-string" {
+				if i+1 < len(args) {
 					rawPayloads = append(rawPayloads, args[i+1].value)
-					consumedNext = true
+					i += 2
+					continue
 				}
-				break
+				i++
+				continue
 			}
-			if ch == 'u' || ch == 'C' {
-				if j+1 >= len(flags) && i+1 < len(args) {
-					consumedNext = true
+			if strings.HasPrefix(v, "--split-string=") {
+				rawPayloads = append(rawPayloads, strings.TrimPrefix(v, "--split-string="))
+				i++
+				continue
+			}
+			if strings.HasPrefix(v, "--") {
+				if envValOpts[v] && i+1 < len(args) {
+					i += 2
+					continue
 				}
-				break
+				i++
+				continue
+			}
+			flags := v[1:]
+			consumedNext := false
+			for j := 0; j < len(flags); j++ {
+				ch := flags[j]
+				if ch == 'S' {
+					if j+1 < len(flags) {
+						rawPayloads = append(rawPayloads, flags[j+1:])
+					} else if i+1 < len(args) {
+						rawPayloads = append(rawPayloads, args[i+1].value)
+						consumedNext = true
+					}
+					break
+				}
+				if ch == 'u' || ch == 'C' {
+					if j+1 >= len(flags) && i+1 < len(args) {
+						consumedNext = true
+					}
+					break
+				}
+			}
+			if consumedNext {
+				i += 2
+			} else {
+				i++
 			}
 		}
-		if consumedNext {
-			i += 2
-		} else {
-			i++
-		}
+		appendEnvPayloadsWithRest(rawPayloads, args[i:], addPayload)
+		cursor = i
 	}
-	if len(rawPayloads) == 0 {
-		return nil
-	}
-	if i >= len(args) {
-		return rawPayloads
-	}
-	quotedRest := make([]string, 0, len(args)-i)
-	for _, a := range args[i:] {
-		quotedRest = append(quotedRest, shellQuoteValue(a.value))
-	}
-	restSuffix := " " + strings.Join(quotedRest, " ")
-	out := make([]string, 0, len(rawPayloads)*2)
-	for _, p := range rawPayloads {
-		out = append(out, p)
-		out = append(out, p+restSuffix)
-	}
-	return out
+	return allPayloads
 }
 
 func envSplitStringPayloadsPerArg(restPerArg [][]parsedWord) []string {
@@ -1152,71 +1195,107 @@ func envSplitStringPayloadsPerArg(restPerArg [][]parsedWord) []string {
 		}
 	}
 	envValOpts := wrapperValueOptions["env"]
-	for i := 0; i < len(restPerArg); i++ {
-		if isUnconditionalDashDash(restPerArg[i]) {
-			break
+	pos := 0
+	for pos < len(restPerArg) {
+		var curPayloads []string
+		addCurPayload := func(s string) {
+			if s != "" {
+				curPayloads = append(curPayloads, s)
+				addPayload(s)
+			}
 		}
-		allFlags := true
-		allSkipNext := len(restPerArg[i]) > 0
-		for _, w := range restPerArg[i] {
-			v := w.value
-			if !strings.HasPrefix(v, "-") || v == "-" {
-				allFlags = false
-				allSkipNext = false
-				continue
+		i := pos
+		for i < len(restPerArg) {
+			if isUnconditionalDashDash(restPerArg[i]) {
+				i++
+				break
 			}
-			if v == "--split-string" {
-				if i+1 < len(restPerArg) {
-					for _, nw := range restPerArg[i+1] {
-						addPayload(nw.value)
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(v, "--split-string=") {
-				addPayload(strings.TrimPrefix(v, "--split-string="))
-				allSkipNext = false
-				continue
-			}
-			if strings.HasPrefix(v, "--") {
-				if envValOpts[v] {
+			allFlags := true
+			allSkipNext := len(restPerArg[i]) > 0
+			for _, w := range restPerArg[i] {
+				v := w.value
+				if !strings.HasPrefix(v, "-") || v == "-" {
+					allFlags = false
+					allSkipNext = false
 					continue
 				}
-				allSkipNext = false
-				continue
-			}
-			flags := v[1:]
-			takesNext := false
-			for j := 0; j < len(flags); j++ {
-				ch := flags[j]
-				if ch == 'S' {
-					if j+1 < len(flags) {
-						addPayload(flags[j+1:])
-					} else if i+1 < len(restPerArg) {
+				if len(curPayloads) > 0 && !isKnownEnvFlag(v) {
+					allFlags = false
+					allSkipNext = false
+					continue
+				}
+				if v == "--split-string" {
+					if i+1 < len(restPerArg) {
 						for _, nw := range restPerArg[i+1] {
-							addPayload(nw.value)
+							addCurPayload(nw.value)
 						}
-						takesNext = true
 					}
-					break
+					continue
 				}
-				if ch == 'u' || ch == 'C' {
-					if j+1 >= len(flags) {
-						takesNext = true
+				if strings.HasPrefix(v, "--split-string=") {
+					addCurPayload(strings.TrimPrefix(v, "--split-string="))
+					allSkipNext = false
+					continue
+				}
+				if strings.HasPrefix(v, "--") {
+					if envValOpts[v] {
+						continue
 					}
-					break
+					allSkipNext = false
+					continue
+				}
+				flags := v[1:]
+				takesNext := false
+				for j := 0; j < len(flags); j++ {
+					ch := flags[j]
+					if ch == 'S' {
+						if j+1 < len(flags) {
+							addCurPayload(flags[j+1:])
+						} else if i+1 < len(restPerArg) {
+							for _, nw := range restPerArg[i+1] {
+								addCurPayload(nw.value)
+							}
+							takesNext = true
+						}
+						break
+					}
+					if ch == 'u' || ch == 'C' {
+						if j+1 >= len(flags) {
+							takesNext = true
+						}
+						break
+					}
+				}
+				if !takesNext {
+					allSkipNext = false
 				}
 			}
-			if !takesNext {
-				allSkipNext = false
+			if !allFlags {
+				break
+			}
+			if allSkipNext {
+				i += 2
+			} else {
+				i++
 			}
 		}
-		if !allFlags {
+		if len(curPayloads) > 0 && i < len(restPerArg) {
+			appendEnvPayloadsWithRest(curPayloads, flattenUnionArgs(restPerArg[i:], false), addPayload)
+		}
+		if i >= len(restPerArg) {
 			break
 		}
-		if allSkipNext {
-			i++
+		canAdvance := false
+		for _, w := range restPerArg[i] {
+			if envAssignRe.MatchString(w.value) || executableName(w.value) == "env" {
+				canAdvance = true
+				break
+			}
 		}
+		if !canAdvance {
+			break
+		}
+		pos = i + 1
 	}
 	return payloads
 }
@@ -1881,6 +1960,14 @@ func CheckChildShellMutation(command, repoRoot string, readOnly bool, allowedSur
 		case *syntax.ExtGlob:
 			blockReason = "Gentle ODD child safety blocked extended globbing in child run_command."
 			return false
+		case *syntax.ArithmExp:
+			blockReason = "Gentle ODD child safety blocked arithmetic expansion $(( ... )) in child run_command."
+			return false
+		case *syntax.ParamExp:
+			if n.Exp != nil || n.Index != nil || n.Slice != nil {
+				blockReason = "Gentle ODD child safety blocked parameter expansion modifier/index/slice in child run_command."
+				return false
+			}
 		case *syntax.Word:
 			if reason, blocked := checkChildWordSafety(n); blocked {
 				blockReason = reason
@@ -2328,19 +2415,22 @@ func checkChildSedCommand(args []parsedWord) (string, bool) {
 	hasScriptFlag := false
 	var scripts []parsedWord
 	var pos []parsedWord
-	afterDash := false
+	seenDoubleDash := false
 	stopFlags := false
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		v := a.value
-		if !afterDash && v == "--" {
-			afterDash = true
+		if !seenDoubleDash && v == "--" {
+			seenDoubleDash = true
 			stopFlags = true
 			continue
 		}
-		if !afterDash && (a.hasDynamic || a.hasDollarQuote) {
+		if !seenDoubleDash && (a.hasDynamic || a.hasDollarQuote) {
 			return fmt.Sprintf("Gentle ODD child safety blocked dynamic sed argument %q.", a.raw), true
+		}
+		if stopFlags && !seenDoubleDash && strings.HasPrefix(v, "-") && len(v) > 1 {
+			return fmt.Sprintf("Gentle ODD child safety blocked sed flag %q after positional argument.", v), true
 		}
 		if !stopFlags && strings.HasPrefix(v, "-") && len(v) > 1 {
 			if strings.HasPrefix(v, "--") {
@@ -2584,7 +2674,7 @@ func checkChildGitCommand(args []parsedWord) (string, bool) {
 			v == "--git-dir" || strings.HasPrefix(v, "--git-dir=") ||
 			v == "--work-tree" || strings.HasPrefix(v, "--work-tree=") ||
 			v == "--config-env" || strings.HasPrefix(v, "--config-env=") ||
-			v == "-c" || (strings.HasPrefix(v, "-c") && len(v) > 2) {
+			(strings.HasPrefix(v, "-c") && len(v) > 2) {
 			return fmt.Sprintf("Gentle ODD child safety blocked git flag %q.", v), true
 		}
 	}
