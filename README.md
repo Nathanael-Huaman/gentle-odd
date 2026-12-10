@@ -67,6 +67,8 @@ gentle-odd agent run --role gentle-ai-explore --cwd <repo> --prompt "..."
 gentle-odd agent run-parallel --spec tasks.json
 
 # Native Receipt-Driven Development (RDD)
+gentle-odd rdd backend status [--cwd <repo>] [--json]
+gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <repo>] [--json]
 gentle-odd rdd mode status|enable|disable [--scope global|repo]
 gentle-odd rdd status [--cwd <repo>]
 gentle-odd rdd assess --cwd <repo> [--base-ref <ref>] [--committed-only] [--json]
@@ -83,6 +85,15 @@ gentle-odd design status [--cwd <repo>]
 # Version
 gentle-odd version
 ```
+
+### RDD Backend & `gentle-shell` (Pi) Interoperability
+
+By default, `gentle-odd rdd` uses `backend = auto`, allowing you to alternate work in Antigravity (`gentle-odd`) and Pi (`gentle-shell`) on the same repository without split-brain review receipts:
+
+- **`auto` (default)**: Probes `PATH` (or `$GENTLE_ODD_GENTLE_AI_BIN`, set to `none`/`disabled` to skip) for a compatible `gentle-ai` CLI (`review.start` + `compact_v2_authority`). When detected, `gentle-odd rdd` delegates mode, assess, freeze, lens capture, and acknowledgement to `gentle-ai`'s native v2 authority (`.git/gentle-ai/review-transactions/v2/`), so reviews approved in Antigravity are recognized as `consumed: true` / `already_reviewed` by `gentle-shell` (Pi) and vice versa. When `gentle-ai` is not installed, `auto` seamlessly falls back to the built-in `native` engine (`.git/gentle-odd/`).
+- **`gentle-ai`**: Forces delegation to `gentle-ai` and fails closed if the CLI is missing, incompatible, or sandbox-blocked (never silently writing split-brain native receipts).
+- **`native`**: Forces the built-in `.git/gentle-odd/` engine even when `gentle-ai` is installed.
+- **Sandbox note**: When the `gentle-ai` backend is active inside Antigravity's sandbox, `gentle-ai` requires read access to `~/.gentle-ai/state.json` and write access to `.git/gentle-ai/` (re-run with `BypassSandbox: true` if an `EPERM` block occurs).
 
 ## Recommended Antigravity `/permissions` Allowlist
 

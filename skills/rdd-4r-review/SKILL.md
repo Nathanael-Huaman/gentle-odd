@@ -13,14 +13,23 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
 ## Hard Boundaries
 
 - **User-owned switch**: RDD is ON by default and opt-out (`gentle-odd rdd mode status|enable|disable [--scope global|repo]`). When RDD is `off`, do NOT start or prompt for RDD.
-- **Never lower risk**: `--escalate-item <1-6> --escalate-reason "<one line>"` may raise a candidate to `high_risk`, never lower an assessed tier.
+- **Backend authority (`auto` default)**: Check or configure the RDD backend with:
+  ```bash
+  gentle-odd rdd backend status --cwd <repo> --json
+  gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] --cwd <repo> --json
+  ```
+  - Default `auto` probes for a compatible `gentle-ai` CLI on `PATH` (or `$GENTLE_ODD_GENTLE_AI_BIN`, set to `none`/`disabled` to disable). When detected, `gentle-odd` delegates RDD state and receipts to `gentle-ai`'s native v2 authority (`.git/gentle-ai/review-transactions/v2/`), keeping reviews bidirectionally compatible with `gentle-shell` (Pi) when alternating turns on the same repository (`ack` marks the candidate `already_reviewed` / `consumed: true` for both tools). When `gentle-ai` is absent or incompatible, `auto` seamlessly falls back to `native` (`.git/gentle-odd/`).
+  - Explicit `gentle-ai` fails closed if `gentle-ai` is unavailable or blocked (never falling back to split-brain native receipts); explicit `native` forces `.git/gentle-odd/`.
+- **Sandbox note (`gentle-ai` backend)**: Inside Antigravity's sandbox, `gentle-ai` needs read access to `~/.gentle-ai/state.json` and write access to `.git/gentle-ai/`. If a command reports a sandbox `EPERM` block, re-run that command with `BypassSandbox: true` (never bypass silently or fall back to split-brain native receipts).
+- **Never lower risk**: `--escalate-item <1-6> --escalate-reason "<one line>"` on `rdd assess` may raise a candidate to `high_risk`, never lower an assessed tier.
 - **Delivery stays human-owned**: A review outcome or acknowledged receipt NEVER authorizes `git commit`, `git push`, PR creation, or merge.
 - **Proportionate 4R selection**: Pick ONLY the lenses pertinent to what changed and how — never pay for all four by default.
 
 ## Execution Steps
 
-1. **Check mode or inspect existing receipts** (read-only):
+1. **Check mode, backend, or existing receipts** (read-only):
    ```bash
+   gentle-odd rdd backend status --cwd <repo> --json
    gentle-odd rdd mode status --cwd <repo> --json
    gentle-odd rdd status --cwd <repo> [--lineage <lineage_id>] --json
    ```

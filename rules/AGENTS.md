@@ -72,6 +72,8 @@ Each trigger holds only when its condition truly holds; when in doubt in `organi
 ## Receipt-Driven Development (RDD) & Skills
 
 RDD is **user-owned, on by default, and opt-out** (`gentle-odd rdd mode status|enable|disable`).
+- **Backend**: `gentle-odd rdd backend status|set auto|native|gentle-ai` (default `auto`: delegates to `gentle-ai` when available for bidirectional `gentle-shell`/Pi review compatibility on the same repo, otherwise falls back to `native`).
+- If the `gentle-ai` backend is active and a sandbox error (`EPERM`) blocks `~/.gentle-ai/state.json` or `.git/gentle-ai/`, re-run that `rdd` command with `BypassSandbox: true` rather than falling back to split-brain native receipts.
 - After a work-unit commit (or authorized implementation when RDD is on), run `gentle-odd rdd assess --cwd <repo> --committed-only --json` (adding `--escalate-item <1-6> --escalate-reason "<one line>"` if you judge it high risk; never lower risk).
 - Only when `review_due` is `true` (`high_risk`) or the user explicitly requests a review, load skill `rdd-4r-review` and follow its consent → `freeze` → parallel 4R lenses → `ack` lifecycle.
 - When RDD is `off`, do not start or prompt for RDD; ordinary verification and repository policy apply.
