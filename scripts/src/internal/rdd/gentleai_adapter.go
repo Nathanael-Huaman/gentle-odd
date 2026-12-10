@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -533,7 +534,11 @@ func gentleAIAssess(bin string, opts AssessOptions) (*Assessment, error) {
 		reviewDue = false
 		reviewDueReason = "already_reviewed"
 	}
-	if reviewDueReason == "" {
+	if opts.EscalateItem >= 1 && opts.EscalateItem <= 6 {
+		tier = "high_risk"
+		reviewDue = true
+		reviewDueReason = "high_risk"
+	} else if reviewDueReason == "" {
 		if reviewDue {
 			reviewDueReason = "high_risk"
 		} else {
@@ -737,7 +742,83 @@ func fallbackGentleAISessionsDir(cwd string) string {
 }
 
 func isSessionFallbackErr(err error) bool {
-	return isPermissionErr(err) || errors.Is(err, syscall.EROFS)
+	if err == nil {
+		return false
+	}
+	return isPermissionErr(err) || errors.Is(err, syscall.EROFS) || strings.Contains(strings.ToLower(err.Error()), "read-only file system")
+}
+
+var (
+	gentleAISessionLocksMu sync.Mutex
+	gentleAISessionLocks   = map[string]*sync.Mutex{}
+)
+
+func getGentleAISessionMutex(key string) *sync.Mutex {
+	gentleAISessionLocksMu.Lock()
+	defer gentleAISessionLocksMu.Unlock()
+	mu, ok := gentleAISessionLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		gentleAISessionLocks[key] = mu
+	}
+	return mu
+}
+
+func openGentleAISessionLockFile(cwd, lineageID string) (*os.File, error) {
+	sdir, err := gentleAISessionsDir(cwd)
+	if err != nil {
+		return nil, err
+	}
+	tryOpen := func(dir string) (*os.File, error) {
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return nil, mkErr
+		}
+		_ = os.Chmod(dir, 0o700)
+		lockPath := filepath.Join(dir, lineageID+".lock")
+		return os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	}
+	f, openErr := tryOpen(sdir)
+	if openErr != nil {
+		if isSessionFallbackErr(openErr) {
+			return tryOpen(fallbackGentleAISessionsDir(cwd))
+		}
+		return nil, openErr
+	}
+	return f, nil
+}
+
+// withGentleAISessionLock serializes mutations to a gentle-ai session across both
+// in-process goroutines and separate processes using an advisory flock.
+func withGentleAISessionLock(cwd, lineageID string, fn func() error) error {
+	if err := validateGentleAILineageID(lineageID); err != nil {
+		return err
+	}
+	lockKey := fallbackGentleAISessionsDir(cwd) + "|" + lineageID
+	if sdir, err := gentleAISessionsDir(cwd); err == nil {
+		lockKey = filepath.Clean(sdir) + "|" + lineageID
+	}
+	mu := getGentleAISessionMutex(lockKey)
+	mu.Lock()
+	defer mu.Unlock()
+
+	f, err := openGentleAISessionLockFile(cwd, lineageID)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}()
+	for {
+		if fErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); fErr != nil {
+			if errors.Is(fErr, syscall.EINTR) {
+				continue
+			}
+			return fErr
+		}
+		break
+	}
+	return fn()
 }
 
 func saveGentleAISession(cwd string, s *gentleAISession) (string, error) {
@@ -823,42 +904,28 @@ func loadGentleAISession(cwd, lineageID string) (*gentleAISession, string, error
 	primary := filepath.Join(sdir, lineageID+".json")
 	fallback := filepath.Join(fallbackGentleAISessionsDir(cwd), lineageID+".json")
 
-	var best *gentleAISession
-	var bestPath string
-	var bestMtime int64
-	var firstErr error
-	firstPath := primary
-
-	for _, cand := range []string{primary, fallback} {
-		sess, modTime, rErr := readGentleAISessionFile(cand)
-		if rErr != nil {
-			if firstErr == nil {
-				firstErr = rErr
-				firstPath = cand
-			}
-			continue
-		}
+	sess, _, rErr := readGentleAISessionFile(primary)
+	if rErr == nil {
 		if sess.LineageID != lineageID {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("session lineage_id %q does not match filename stem %q", sess.LineageID, lineageID)
-				firstPath = cand
-			}
-			continue
+			return nil, primary, fmt.Errorf("read gentle-ai session %s: session lineage_id %q does not match filename stem %q", lineageID, sess.LineageID, lineageID)
 		}
-		if isFresherGentleAISession(&sess, modTime, best, bestMtime) {
-			sessCopy := sess
-			best = &sessCopy
-			bestPath = cand
-			bestMtime = modTime
-		}
+		return &sess, primary, nil
 	}
-	if best == nil {
-		if firstErr == nil {
-			firstErr = os.ErrNotExist
-		}
-		return nil, firstPath, fmt.Errorf("read gentle-ai session %s: %w", lineageID, firstErr)
+	if !errors.Is(rErr, os.ErrNotExist) && !isSessionFallbackErr(rErr) {
+		return nil, primary, fmt.Errorf("read gentle-ai session %s: %w", lineageID, rErr)
 	}
-	return best, bestPath, nil
+
+	fbSess, _, fbErr := readGentleAISessionFile(fallback)
+	if fbErr != nil {
+		if !errors.Is(fbErr, os.ErrNotExist) {
+			return nil, fallback, fmt.Errorf("read gentle-ai session %s: %w", lineageID, fbErr)
+		}
+		return nil, primary, fmt.Errorf("read gentle-ai session %s: %w", lineageID, rErr)
+	}
+	if fbSess.LineageID != lineageID {
+		return nil, fallback, fmt.Errorf("read gentle-ai session %s: session lineage_id %q does not match filename stem %q", lineageID, fbSess.LineageID, lineageID)
+	}
+	return &fbSess, fallback, nil
 }
 
 func loadAllGentleAISessions(cwd string) []gentleAISession {
@@ -867,8 +934,10 @@ func loadAllGentleAISessions(cwd string) []gentleAISession {
 		mtime int64
 	}
 	seen := map[string]sessionEntry{}
+	var primaryDir string
 	var dirs []string
 	if sdir, err := gentleAISessionsDir(cwd); err == nil {
+		primaryDir = sdir
 		dirs = append(dirs, sdir)
 	}
 	dirs = append(dirs, fallbackGentleAISessionsDir(cwd))
@@ -891,6 +960,10 @@ func loadAllGentleAISessions(cwd string) []gentleAISession {
 			prev, exists := seen[sess.LineageID]
 			if !exists {
 				seen[sess.LineageID] = sessionEntry{sess: sess, mtime: modTime}
+				continue
+			}
+			if dir != primaryDir {
+				// Primary session already loaded; never let $TMPDIR fallback override it.
 				continue
 			}
 			prevCopy := prev.sess
@@ -1234,9 +1307,10 @@ func TranslateCompactV2ToGentleAI(lr LensResult, lens string, inspectedPaths []s
 		addPath(p)
 	}
 
+	collectFromFindings := len(paths) == 0
 	findings := make([]gentleAIReviewerFinding, 0, len(lr.Findings))
 	for _, f := range lr.Findings {
-		if len(paths) == 0 {
+		if collectFromFindings {
 			loc := strings.TrimSpace(f.Location)
 			if idx := strings.Index(loc, ":"); idx > 0 {
 				addPath(loc[:idx])
@@ -1408,22 +1482,50 @@ func gentleAIRecordLens(bin, cwd, lineageID, lens string, rawJSON []byte) (*Rece
 		return nil, fmt.Errorf("parse gentle-ai capture-result JSON: %w\nraw: %s", err, strings.TrimSpace(string(captureOut)))
 	}
 
-	sess.RecordedLenses[lens] = lr
-	if resp.Schema == "gentle-ai.review-last-event-closure/v1" || resp.State != "" {
-		if resp.State != "" {
-			sess.Status = resp.State
+	var updated *Receipt
+	err = withGentleAISessionLock(cwd, lineageID, func() error {
+		latest, _, lErr := loadGentleAISession(cwd, lineageID)
+		if lErr != nil {
+			return lErr
 		}
-		if resp.Acknowledgement != nil && resp.Acknowledgement.Arguments != nil {
-			sess.AckTarget = resp.Acknowledgement.Arguments["target"]
-			sess.AckExpectedRevision = resp.Acknowledgement.Arguments["expected-revision"]
-			sess.AckToken = resp.Acknowledgement.Arguments["token"]
+		if latest.Status == "acknowledged" {
+			return fmt.Errorf("lineage %s is already acknowledged and burned", lineageID)
 		}
-	}
+		if latest.RecordedLenses == nil {
+			latest.RecordedLenses = map[string]LensResult{}
+		}
+		if _, exists := latest.RecordedLenses[lens]; exists {
+			return fmt.Errorf("lens %q was already recorded for lineage %s and cannot be overwritten", lens, lineageID)
+		}
+		latest.RecordedLenses[lens] = lr
 
-	if _, err := saveGentleAISession(cwd, sess); err != nil {
+		if resp.Schema == "gentle-ai.review-last-event-closure/v1" || resp.State != "" {
+			if resp.State != "" && receiptStatusRank(resp.State) > receiptStatusRank(latest.Status) {
+				latest.Status = resp.State
+			}
+			if latest.Status != "acknowledged" && resp.Acknowledgement != nil && resp.Acknowledgement.Arguments != nil {
+				if v := resp.Acknowledgement.Arguments["target"]; strings.TrimSpace(v) != "" && strings.TrimSpace(latest.AckTarget) == "" {
+					latest.AckTarget = v
+				}
+				if v := resp.Acknowledgement.Arguments["expected-revision"]; strings.TrimSpace(v) != "" && strings.TrimSpace(latest.AckExpectedRevision) == "" {
+					latest.AckExpectedRevision = v
+				}
+				if v := resp.Acknowledgement.Arguments["token"]; strings.TrimSpace(v) != "" && strings.TrimSpace(latest.AckToken) == "" {
+					latest.AckToken = v
+				}
+			}
+		}
+
+		if _, sErr := saveGentleAISession(cwd, latest); sErr != nil {
+			return sErr
+		}
+		updated = latest.toReceipt()
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return sess.toReceipt(), nil
+	return updated, nil
 }
 
 func gentleAIAcknowledge(bin, cwd, lineageID string) (*Receipt, error) {
@@ -1431,47 +1533,55 @@ func gentleAIAcknowledge(bin, cwd, lineageID string) (*Receipt, error) {
 	if err := validateGentleAILineageID(lineageID); err != nil {
 		return nil, err
 	}
-	sess, _, err := loadGentleAISession(cwd, lineageID)
+	var updated *Receipt
+	err := withGentleAISessionLock(cwd, lineageID, func() error {
+		sess, _, err := loadGentleAISession(cwd, lineageID)
+		if err != nil {
+			return err
+		}
+		if sess.Status == "acknowledged" {
+			return fmt.Errorf("lineage %s was already acknowledged (burned authority cannot be reused)", lineageID)
+		}
+		if sess.Status != "approved" {
+			return fmt.Errorf("lineage %s cannot be acknowledged in status %q (must be approved)", lineageID, sess.Status)
+		}
+		if strings.TrimSpace(sess.AckTarget) == "" || strings.TrimSpace(sess.AckExpectedRevision) == "" || strings.TrimSpace(sess.AckToken) == "" {
+			return fmt.Errorf("lineage %s is missing acknowledgement arguments from gentle-ai closure", lineageID)
+		}
+
+		ackOut, err := runGentleAI(bin, cwd, nil,
+			"review", "acknowledge-approved",
+			"--cwd", cwd,
+			"--lineage", sess.LineageID,
+			"--target", sess.AckTarget,
+			"--expected-revision", sess.AckExpectedRevision,
+			"--token", sess.AckToken,
+		)
+		if err != nil {
+			return err
+		}
+
+		var resp gentleAIAckResponse
+		if err := json.Unmarshal(ackOut, &resp); err != nil {
+			return fmt.Errorf("parse gentle-ai acknowledge-approved JSON: %w\nraw: %s", err, strings.TrimSpace(string(ackOut)))
+		}
+		if resp.Action != "acknowledged" || (resp.Authority != "" && resp.Authority != "burned") {
+			return fmt.Errorf("unexpected gentle-ai acknowledge response: action=%q authority=%q", resp.Action, resp.Authority)
+		}
+
+		sess.Status = "acknowledged"
+		sess.AcknowledgedAt = time.Now().UTC().Format(time.RFC3339)
+		sess.AckToken = ""
+		if _, err := saveGentleAISession(cwd, sess); err != nil {
+			return err
+		}
+		updated = sess.toReceipt()
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if sess.Status == "acknowledged" {
-		return nil, fmt.Errorf("lineage %s was already acknowledged (burned authority cannot be reused)", lineageID)
-	}
-	if sess.Status != "approved" {
-		return nil, fmt.Errorf("lineage %s cannot be acknowledged in status %q (must be approved)", lineageID, sess.Status)
-	}
-	if strings.TrimSpace(sess.AckTarget) == "" || strings.TrimSpace(sess.AckExpectedRevision) == "" || strings.TrimSpace(sess.AckToken) == "" {
-		return nil, fmt.Errorf("lineage %s is missing acknowledgement arguments from gentle-ai closure", lineageID)
-	}
-
-	ackOut, err := runGentleAI(bin, cwd, nil,
-		"review", "acknowledge-approved",
-		"--cwd", cwd,
-		"--lineage", sess.LineageID,
-		"--target", sess.AckTarget,
-		"--expected-revision", sess.AckExpectedRevision,
-		"--token", sess.AckToken,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	var resp gentleAIAckResponse
-	if err := json.Unmarshal(ackOut, &resp); err != nil {
-		return nil, fmt.Errorf("parse gentle-ai acknowledge-approved JSON: %w\nraw: %s", err, strings.TrimSpace(string(ackOut)))
-	}
-	if resp.Action != "acknowledged" || (resp.Authority != "" && resp.Authority != "burned") {
-		return nil, fmt.Errorf("unexpected gentle-ai acknowledge response: action=%q authority=%q", resp.Action, resp.Authority)
-	}
-
-	sess.Status = "acknowledged"
-	sess.AcknowledgedAt = time.Now().UTC().Format(time.RFC3339)
-	sess.AckToken = ""
-	if _, err := saveGentleAISession(cwd, sess); err != nil {
-		return nil, err
-	}
-	return sess.toReceipt(), nil
+	return updated, nil
 }
 
 func gentleAIStatus(bin, cwd, lineageID string) (*StatusReport, error) {

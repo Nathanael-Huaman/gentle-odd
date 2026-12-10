@@ -184,16 +184,20 @@ func SetMode(cwd, scope, mode string) (RDDModeState, error) {
 	return resolveNativeMode(cwd), nil
 }
 
-func fallbackRepoDir(cwd string) string {
-	abs, err := filepath.Abs(cwd)
+func fallbackDirForKey(key string) string {
+	abs, err := filepath.Abs(key)
 	if err != nil {
-		abs = cwd
+		abs = key
 	}
 	if eval, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = eval
 	}
 	h := sha256.Sum256([]byte(abs))
 	return filepath.Join(os.TempDir(), "gentle-odd-rdd", hex.EncodeToString(h[:12]))
+}
+
+func fallbackRepoDir(cwd string) string {
+	return fallbackDirForKey(cwd)
 }
 
 func receiptsDir(cwd string) (string, error) {
@@ -321,13 +325,31 @@ func writePrivateJSON(target string, v any) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := fmt.Sprintf("%s.tmp.%d", target, os.Getpid())
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, filepath.Base(target)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
 		return err
 	}
-	return os.Rename(tmp, target)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

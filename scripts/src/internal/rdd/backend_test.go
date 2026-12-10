@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeMockGentleAIScript(t *testing.T, dir, name, jsonOut string, exitCode int, counterFile string) string {
@@ -543,5 +544,141 @@ func TestBackendSandboxBlockedFailsClosedInAutoAndExplicit(t *testing.T) {
 	stOther, err := RequireGentleAIBackend(repo)
 	if err != nil || stOther.Effective != BackendNative {
 		t.Fatalf("expected non-sandbox failure in auto mode to fall back to native, got %+v err=%v", stOther, err)
+	}
+}
+
+func TestBackendPrimaryWinsOverNewerFallback(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	clearProbeCacheForTest()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(fallbackBackendPath(repo))) })
+
+	if _, err := SetBackend(repo, "repo", BackendNative); err != nil {
+		t.Fatal(err)
+	}
+
+	fbPath := fallbackBackendPath(repo)
+	if err := writePrivateJSON(fbPath, backendFile{Backend: BackendGentleAI}); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(fbPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	st := ResolveBackend(repo)
+	if st.Configured != BackendNative || st.Source != "repo" {
+		t.Fatalf("expected primary repo rdd-backend.json to win over newer fallback, got %+v", st)
+	}
+}
+
+func TestBackendLinkedWorktreeFallbackPathMatchesMainRepo(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	clearProbeCacheForTest()
+
+	mainRepo := t.TempDir()
+	gitExec(t, mainRepo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("# test\n"), 0o644)
+	gitExec(t, mainRepo, "add", ".")
+	gitExec(t, mainRepo, "commit", "-m", "chore: init")
+
+	subDir := filepath.Join(mainRepo, "nested", "pkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	wtParent := t.TempDir()
+	wtDir := filepath.Join(wtParent, "wt-fallback")
+	gitExec(t, mainRepo, "worktree", "add", wtDir, "-b", "feat/wt-fb")
+
+	fbMain := fallbackBackendPath(mainRepo)
+	fbSub := fallbackBackendPath(subDir)
+	fbWT := fallbackBackendPath(wtDir)
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(fbMain)) })
+
+	if fbMain != fbSub || fbMain != fbWT {
+		t.Fatalf("expected identical fallbackBackendPath across main (%q), subdir (%q), and worktree (%q)", fbMain, fbSub, fbWT)
+	}
+
+	// Simulate unwritable common .git dir: worktree and main share the fallback file
+	gitDir := filepath.Join(mainRepo, ".git")
+	if err := os.Chmod(gitDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(gitDir, 0o700) })
+
+	if _, err := SetBackend(mainRepo, "repo", BackendNative); err != nil {
+		t.Fatalf("SetBackend fallback failed: %v", err)
+	}
+	stWT := ResolveBackend(wtDir)
+	if stWT.Configured != BackendNative || stWT.Source != "repo" {
+		t.Fatalf("expected linked worktree to read main repo fallback backend, got %+v", stWT)
+	}
+}
+
+func TestProbeGentleAIEROFSAndTransientNotCached(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearProbeCacheForTest()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+
+	binDir := t.TempDir()
+
+	// 1. EROFS error in probe must set SandboxBlocked=true and fail closed
+	erofsBin := filepath.Join(binDir, "gentle-ai-erofs")
+	if err := os.WriteFile(erofsBin, []byte("#!/bin/sh\necho 'open /repo/.git/gentle-ai: read-only file system' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", erofsBin)
+	probeEROFS := ProbeGentleAI()
+	if probeEROFS.Available || !probeEROFS.SandboxBlocked {
+		t.Fatalf("expected EROFS probe to set SandboxBlocked=true, got %+v", probeEROFS)
+	}
+	if _, err := RequireGentleAIBackend(repo); !errors.Is(err, ErrGentleAISandboxBlocked) {
+		t.Fatalf("expected EROFS to fail closed with ErrGentleAISandboxBlocked, got %v", err)
+	}
+
+	// 2. Transient probe failure must NOT be permanently cached and must recover on next ProbeGentleAI()
+	clearProbeCacheForTest()
+	marker := filepath.Join(binDir, "first-fail.flag")
+	counter := filepath.Join(binDir, "transient-calls.txt")
+	flakyBin := filepath.Join(binDir, "gentle-ai-flaky")
+	flakyScript := "#!/bin/sh\n" +
+		"printf 'x\\n' >> " + shellSingleQuote(counter) + "\n" +
+		"if [ ! -f " + shellSingleQuote(marker) + " ]; then\n" +
+		"  touch " + shellSingleQuote(marker) + "\n" +
+		"  echo 'temporary failure' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"printf '%s\\n' " + shellSingleQuote(compatibleCapsJSON) + "\n"
+	if err := os.WriteFile(flakyBin, []byte(flakyScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", flakyBin)
+
+	p1 := ProbeGentleAI()
+	if p1.Available {
+		t.Fatalf("expected first transient failure probe to be unavailable, got %+v", p1)
+	}
+	p2 := ProbeGentleAI()
+	if !p2.Available || p2.Version != "5.2.0" {
+		t.Fatalf("expected second ProbeGentleAI call to recover after transient failure, got %+v", p2)
+	}
+	// Third call should hit cache now that Available==true
+	p3 := ProbeGentleAI()
+	if !p3.Available {
+		t.Fatalf("expected third call to return cached available result, got %+v", p3)
+	}
+	rawCalls, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Count(string(rawCalls), "\n"); lines != 2 {
+		t.Fatalf("expected 2 total binary invocations (transient failure not cached, success cached), got %d", lines)
 	}
 }

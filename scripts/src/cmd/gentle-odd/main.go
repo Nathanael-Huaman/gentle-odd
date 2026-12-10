@@ -62,7 +62,7 @@ Usage:
   gentle-odd hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>
   gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role> [flags]
   gentle-odd agent <run|run-parallel|roles> [flags]
-  gentle-odd rdd <mode|status|assess|freeze|record-lens|ack> [flags]
+  gentle-odd rdd <mode|backend|status|assess|freeze|record-lens|ack> [flags]
   gentle-odd design <mcp|serve|list|status> [flags]
   gentle-odd version`)
 }

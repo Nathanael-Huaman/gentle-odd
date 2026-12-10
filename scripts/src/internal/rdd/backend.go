@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"gentle-odd/internal/profiles"
@@ -100,22 +102,30 @@ func repoBackendPath(cwd string) (string, error) {
 }
 
 func fallbackBackendPath(cwd string) string {
+	if gdir, err := RepoGitCommonDir(cwd); err == nil && gdir != "" {
+		return filepath.Join(fallbackDirForKey(gdir), "rdd-backend.json")
+	}
 	return filepath.Join(fallbackRepoDir(cwd), "rdd-backend.json")
 }
 
-func readBackendFile(p string) (string, bool) {
+func readBackendFileWithErr(p string) (string, bool, error) {
 	data, err := os.ReadFile(p)
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
 	var bf backendFile
 	if err := json.Unmarshal(data, &bf); err != nil {
-		return "", false
+		return "", false, nil
 	}
 	if isValidBackend(bf.Backend) {
-		return bf.Backend, true
+		return bf.Backend, true, nil
 	}
-	return "", false
+	return "", false, nil
+}
+
+func readBackendFile(p string) (string, bool) {
+	val, ok, _ := readBackendFileWithErr(p)
+	return val, ok
 }
 
 func readRepoBackend(cwd string) (string, bool) {
@@ -123,25 +133,12 @@ func readRepoBackend(cwd string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	candidates := []string{p, fallbackBackendPath(cwd)}
-	var newestVal string
-	var newestMod int64
-	hasVal := false
-	for _, cand := range candidates {
-		info, sErr := os.Stat(cand)
-		if sErr != nil {
-			continue
-		}
-		if val, ok := readBackendFile(cand); ok {
-			mod := info.ModTime().UnixNano()
-			if !hasVal || mod >= newestMod {
-				newestVal = val
-				newestMod = mod
-				hasVal = true
-			}
-		}
+	if val, ok, rErr := readBackendFileWithErr(p); ok {
+		return val, true
+	} else if rErr == nil || (!errors.Is(rErr, os.ErrNotExist) && !isSessionFallbackErr(rErr)) {
+		return "", false
 	}
-	return newestVal, hasVal
+	return readBackendFile(fallbackBackendPath(cwd))
 }
 
 // ProbeGentleAI detects the external gentle-ai binary and verifies v2 review capabilities.
@@ -182,24 +179,30 @@ func ProbeGentleAI() ProbeResult {
 	}
 	probeCacheMu.Unlock()
 
-	res := probeBinaryCapabilities(bin)
-
-	probeCacheMu.Lock()
-	probeCache[bin] = res
-	probeCacheMu.Unlock()
+	res, cacheable := probeBinaryCapabilities(bin)
+	if cacheable {
+		probeCacheMu.Lock()
+		probeCache[bin] = res
+		probeCacheMu.Unlock()
+	}
 
 	return res
 }
 
 func isProbeSandboxPermErr(err error, stdout, stderr string) bool {
+	if errors.Is(err, syscall.EROFS) {
+		return true
+	}
 	combined := strings.ToLower(stderr + "\n" + stdout)
 	if err != nil {
 		combined += "\n" + strings.ToLower(err.Error())
 	}
-	return strings.Contains(combined, "operation not permitted") || strings.Contains(combined, "permission denied")
+	return strings.Contains(combined, "operation not permitted") ||
+		strings.Contains(combined, "permission denied") ||
+		strings.Contains(combined, "read-only file system")
 }
 
-func probeBinaryCapabilities(bin string) ProbeResult {
+func probeBinaryCapabilities(bin string) (ProbeResult, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), gentleAIProbeTimout)
 	defer cancel()
 
@@ -214,7 +217,7 @@ func probeBinaryCapabilities(bin string) ProbeResult {
 				Binary:    bin,
 				Available: false,
 				Reason:    "gentle-ai capabilities check timed out",
-			}
+			}, false
 		}
 		stdDetail := firstNonEmpty(strings.TrimSpace(stderr.String()), strings.TrimSpace(stdout.String()))
 		if isProbeSandboxPermErr(err, stdout.String(), stderr.String()) {
@@ -224,7 +227,7 @@ func probeBinaryCapabilities(bin string) ProbeResult {
 				Available:      false,
 				SandboxBlocked: true,
 				Reason:         fmt.Sprintf("gentle-ai capabilities check blocked by sandbox: %s", detail),
-			}
+			}, false
 		}
 		reason := fmt.Sprintf("gentle-ai capabilities check failed: %v", err)
 		if stdDetail != "" {
@@ -234,7 +237,7 @@ func probeBinaryCapabilities(bin string) ProbeResult {
 			Binary:    bin,
 			Available: false,
 			Reason:    reason,
-		}
+		}, false
 	}
 
 	var caps gentleAICapabilities
@@ -243,7 +246,7 @@ func probeBinaryCapabilities(bin string) ProbeResult {
 			Binary:    bin,
 			Available: false,
 			Reason:    "gentle-ai capabilities returned invalid JSON",
-		}
+		}, false
 	}
 
 	version := strings.TrimSpace(caps.Package.Version)
@@ -268,7 +271,7 @@ func probeBinaryCapabilities(bin string) ProbeResult {
 			Version:   version,
 			Available: false,
 			Reason:    "gentle-ai binary lacks required review.start or compact_v2_authority capability",
-		}
+		}, true
 	}
 
 	return ProbeResult{
@@ -276,7 +279,7 @@ func probeBinaryCapabilities(bin string) ProbeResult {
 		Version:   version,
 		Available: true,
 		Reason:    "detected compatible gentle-ai",
-	}
+	}, true
 }
 
 // ResolveBackend computes the configured and effective RDD backend read-only (never writes files).
@@ -359,7 +362,7 @@ func SetBackend(cwd, scope, backend string) (RDDBackendState, error) {
 			return RDDBackendState{}, err
 		}
 		if wErr := writePrivateJSON(p, backendFile{Backend: backend}); wErr != nil {
-			if isPermissionErr(wErr) {
+			if isSessionFallbackErr(wErr) {
 				if fbErr := writePrivateJSON(fallbackBackendPath(cwd), backendFile{Backend: backend}); fbErr != nil {
 					return RDDBackendState{}, fbErr
 				}
