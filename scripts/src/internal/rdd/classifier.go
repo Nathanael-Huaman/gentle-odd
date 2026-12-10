@@ -195,7 +195,16 @@ func Assess(opts AssessOptions) (*Assessment, error) {
 		return nil, fmt.Errorf("escalate-item must be between 1 and 6")
 	}
 
-	mode := ResolveMode(cwd)
+	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return nil, err
+	}
+	if useGentleAI {
+		opts.Cwd = cwd
+		return gentleAIAssess(be.Binary, opts)
+	}
+
+	mode := resolveNativeMode(cwd)
 	headSHA, resolvedBase, files, authoredLines, diffHash, err := computeCandidateSnapshot(cwd, opts.BaseRef, opts.CommittedOnly)
 	if err != nil {
 		return nil, err

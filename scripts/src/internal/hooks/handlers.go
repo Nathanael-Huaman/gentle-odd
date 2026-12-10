@@ -241,13 +241,19 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 	}
 	cwd := resolveWorkingDir(in)
 	mode := profiles.ResolveEffectiveMode(cwd)
+	rddBackend := rdd.ResolveBackend(cwd)
 	rddState := rdd.ResolveMode(cwd)
 	engramStatus := checkEngramHealth()
 	activeTasks := findActiveODDTasks(cwd)
 
+	rddSummary := fmt.Sprintf("%s (%s)", rddState.Mode, rddState.Source)
+	if rddBackend.Effective == rdd.BackendGentleAI {
+		rddSummary = fmt.Sprintf("%s (%s, backend: gentle-ai)", rddState.Mode, rddState.Source)
+	}
+
 	var lines []string
-	lines = append(lines, fmt.Sprintf("Gentle ODD active | Orchestrator mode: %s (%s, profile=%s) | Receipt-driven development: %s (%s) | Engram: %s",
-		mode.Mode, mode.Source, mode.Profile, rddState.Mode, rddState.Source, engramStatus))
+	lines = append(lines, fmt.Sprintf("Gentle ODD active | Orchestrator mode: %s (%s, profile=%s) | Receipt-driven development: %s | Engram: %s",
+		mode.Mode, mode.Source, mode.Profile, rddSummary, engramStatus))
 	if len(activeTasks) > 0 {
 		lines = append(lines, "Active ODD feature documents: "+strings.Join(activeTasks, ", "))
 	}

@@ -86,8 +86,7 @@ func readModeFile(p string) (string, bool) {
 	return "", false
 }
 
-// ResolveMode computes the effective RDD mode read-only (never writes files).
-func ResolveMode(cwd string) RDDModeState {
+func resolveNativeMode(cwd string) RDDModeState {
 	if gMode, ok := readModeFile(globalModePath()); ok && gMode == "off" {
 		return RDDModeState{Mode: "off", Source: "global"}
 	}
@@ -102,10 +101,62 @@ func ResolveMode(cwd string) RDDModeState {
 	return RDDModeState{Mode: "on", Source: "default"}
 }
 
+func resolveEffectiveBackend(cwd string) (RDDBackendState, bool, error) {
+	cwd = resolveCWD(cwd)
+	be, err := RequireGentleAIBackend(cwd)
+	if err != nil {
+		return be, false, err
+	}
+	return be, be.Effective == BackendGentleAI, nil
+}
+
+// ResolveModeWithBackend resolves the active RDD mode and backend, failing closed when the
+// gentle-ai backend is explicitly missing/incompatible or returns a runtime/sandbox error.
+func ResolveModeWithBackend(cwd string) (RDDModeState, RDDBackendState, error) {
+	cwd = resolveCWD(cwd)
+	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return RDDModeState{}, be, err
+	}
+	if useGentleAI {
+		mode, mErr := gentleAIResolveMode(be.Binary, cwd)
+		if mErr != nil {
+			return RDDModeState{}, be, mErr
+		}
+		return mode, be, nil
+	}
+	return resolveNativeMode(cwd), be, nil
+}
+
+// ResolveModeChecked resolves the active RDD mode fail-closed (returning errors when gentle-ai is unavailable or sandbox-blocked).
+func ResolveModeChecked(cwd string) (RDDModeState, error) {
+	mode, _, err := ResolveModeWithBackend(cwd)
+	return mode, err
+}
+
+// ResolveMode computes the effective RDD mode read-only (never writes files or returns errors).
+// When the gentle-ai backend cannot be queried (e.g. sandbox EPERM), it returns Mode: "on"
+// with Source: "gentle-ai-unavailable" so SessionStart never crashes.
+func ResolveMode(cwd string) RDDModeState {
+	mode, _, err := ResolveModeWithBackend(cwd)
+	if err != nil {
+		return RDDModeState{Mode: "on", Source: "gentle-ai-unavailable"}
+	}
+	return mode
+}
+
 // SetMode updates global or repo-local RDD mode with 0600 permissions.
 func SetMode(cwd, scope, mode string) (RDDModeState, error) {
 	if mode != "on" && mode != "off" {
 		return RDDModeState{}, fmt.Errorf("invalid RDD mode %q", mode)
+	}
+	cwd = resolveCWD(cwd)
+	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return RDDModeState{}, err
+	}
+	if useGentleAI {
+		return gentleAISetMode(be.Binary, cwd, scope, mode)
 	}
 	switch scope {
 	case "global":
@@ -130,7 +181,7 @@ func SetMode(cwd, scope, mode string) (RDDModeState, error) {
 	default:
 		return RDDModeState{}, fmt.Errorf("invalid scope %q (use global or repo)", scope)
 	}
-	return ResolveMode(cwd), nil
+	return resolveNativeMode(cwd), nil
 }
 
 func fallbackRepoDir(cwd string) string {

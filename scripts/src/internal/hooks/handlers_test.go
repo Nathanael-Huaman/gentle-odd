@@ -29,6 +29,7 @@ func initHookRepo(t *testing.T) string {
 func TestSessionStartAndFullDelegationEnforcement(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
 	t.Setenv(runner.EnvChild, "")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +50,9 @@ func TestSessionStartAndFullDelegationEnforcement(t *testing.T) {
 	ss := HandleSessionStart(CommonInput{Cwd: repo})
 	if len(ss.InjectSteps) != 1 || !strings.Contains(ss.InjectSteps[0].SystemMessage.SystemMessage, "FULL DELEGATION MODE ACTIVE") || !strings.Contains(ss.InjectSteps[0].SystemMessage.SystemMessage, "Engram: ok v3.7.2") {
 		t.Fatalf("unexpected SessionStart output: %+v", ss)
+	}
+	if strings.Contains(ss.InjectSteps[0].SystemMessage.SystemMessage, "backend: gentle-ai") {
+		t.Fatalf("native SessionStart should not report backend: gentle-ai, got: %s", ss.InjectSteps[0].SystemMessage.SystemMessage)
 	}
 
 	// Parent editing src/app.go in full-delegation must be denied
@@ -1291,5 +1295,66 @@ func TestPreToolUseEnvSplitStringHashComment_RISK003_RISK004(t *testing.T) {
 		if out.Decision != "allow" {
 			t.Errorf("expected parent allow for %q, got %+v", cmd, out)
 		}
+	}
+}
+
+func TestSessionStartReportsGentleAIBackendAndSurvivesSandboxEPERM(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+
+	repo := initHookRepo(t)
+	binDir := t.TempDir()
+
+	// 1. Compatible gentle-ai reporting mode=on -> SessionStart includes backend: gentle-ai
+	compatBin := filepath.Join(binDir, "gentle-ai-ok")
+	compatScript := `#!/bin/sh
+if [ "${1:-}" = "review" ] && [ "${2:-}" = "capabilities" ]; then
+  printf '%s\n' '{"package":{"name":"gentle-ai","version":"5.2.0"},"operations":["review.assess","review.start","review.ack"],"features":{"mandatory":[{"name":"compact_v2_authority","supported":true}]}}'
+  exit 0
+fi
+if [ "${1:-}" = "review" ] && [ "${2:-}" = "mode" ] && [ "${3:-}" = "status" ]; then
+  printf '%s\n' '{"status":{"effective":"on","source":"default"}}'
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(compatBin, []byte(compatScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", compatBin)
+
+	out := HandleSessionStart(CommonInput{Cwd: repo})
+	if len(out.InjectSteps) != 1 || out.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SystemMessage, got %+v", out)
+	}
+	msg := out.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msg, "Receipt-driven development: on (default, backend: gentle-ai)") {
+		t.Fatalf("expected gentle-ai backend header in SessionStart, got: %s", msg)
+	}
+
+	// 2. Sandbox EPERM from gentle-ai review mode status -> SessionStart does not crash and reports gentle-ai-unavailable
+	epermBin := filepath.Join(binDir, "gentle-ai-eperm")
+	epermScript := `#!/bin/sh
+if [ "${1:-}" = "review" ] && [ "${2:-}" = "capabilities" ]; then
+  printf '%s\n' '{"package":{"name":"gentle-ai","version":"5.2.0"},"operations":["review.assess","review.start","review.ack"],"features":{"mandatory":[{"name":"compact_v2_authority","supported":true}]}}'
+  exit 0
+fi
+echo "open /Users/test/.gentle-ai/state.json: operation not permitted" >&2
+exit 1
+`
+	if err := os.WriteFile(epermBin, []byte(epermScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", epermBin)
+
+	outEperm := HandleSessionStart(CommonInput{Cwd: repo})
+	if len(outEperm.InjectSteps) != 1 || outEperm.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected non-fatal SessionStart on sandbox EPERM, got %+v", outEperm)
+	}
+	msgEperm := outEperm.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msgEperm, "Receipt-driven development: on (gentle-ai-unavailable, backend: gentle-ai)") {
+		t.Fatalf("expected gentle-ai-unavailable header on EPERM, got: %s", msgEperm)
 	}
 }

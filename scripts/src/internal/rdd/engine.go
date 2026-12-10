@@ -78,6 +78,23 @@ type Receipt struct {
 
 // Freeze snapshots the exact candidate diff and persists a 0600 receipt.
 func Freeze(cwd, baseRef string, committedOnly bool, lenses []string, reason string) (*Receipt, error) {
+	return FreezeWithEscalation(cwd, baseRef, committedOnly, lenses, reason, 0, "")
+}
+
+// FreezeWithEscalation snapshots the exact candidate diff (with optional parent risk escalation)
+// and persists a 0600 receipt via the active RDD backend.
+func FreezeWithEscalation(cwd, baseRef string, committedOnly bool, lenses []string, reason string, escalateItem int, escalateReason string) (*Receipt, error) {
+	cwd = resolveCWD(cwd)
+	if escalateItem < 0 || escalateItem > 6 {
+		return nil, fmt.Errorf("escalate-item must be between 1 and 6")
+	}
+	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return nil, err
+	}
+	if useGentleAI {
+		return gentleAIFreeze(be.Binary, cwd, baseRef, committedOnly, lenses, reason, escalateItem, escalateReason)
+	}
 	if len(lenses) == 0 {
 		return nil, fmt.Errorf("at least one 4R lens is required")
 	}
@@ -268,6 +285,14 @@ func ValidateCompactV2(expectedLens string, raw []byte) (LensResult, error) {
 
 // RecordLens validates and attaches a lens output to a frozen receipt and recomputes lineage status.
 func RecordLens(cwd, lineageID, lens string, raw []byte) (*Receipt, error) {
+	cwd = resolveCWD(cwd)
+	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return nil, err
+	}
+	if useGentleAI {
+		return gentleAIRecordLens(be.Binary, cwd, lineageID, lens, raw)
+	}
 	if err := validateLineageID(lineageID); err != nil {
 		return nil, err
 	}
@@ -343,6 +368,14 @@ func RecordLens(cwd, lineageID, lens string, raw []byte) (*Receipt, error) {
 // Acknowledge burns an approved receipt after verifying the candidate diff has not drifted,
 // and advances the reviewed boundary for the current branch when reviewing committed changes.
 func Acknowledge(cwd, lineageID string) (*Receipt, error) {
+	cwd = resolveCWD(cwd)
+	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return nil, err
+	}
+	if useGentleAI {
+		return gentleAIAcknowledge(be.Binary, cwd, lineageID)
+	}
 	if err := validateLineageID(lineageID); err != nil {
 		return nil, err
 	}
@@ -468,11 +501,18 @@ func loadAllReceipts(cwd string) []Receipt {
 
 // Status returns read-only RDD state for a repository (optionally scoped to one lineage).
 func Status(cwd, lineageID string) (*StatusReport, error) {
-	bs := ResolveBackend(cwd)
+	cwd = resolveCWD(cwd)
+	bs, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return nil, err
+	}
+	if useGentleAI {
+		return gentleAIStatus(bs.Binary, cwd, lineageID)
+	}
 	rep := &StatusReport{
 		Backend:      BackendNative,
 		BackendState: &bs,
-		Mode:         ResolveMode(cwd),
+		Mode:         resolveNativeMode(cwd),
 		Receipts:     []Receipt{},
 	}
 	if branch, err := gitutil.RunGit(cwd, "symbolic-ref", "-q", "--short", "HEAD"); err == nil && branch != "" {
@@ -525,7 +565,11 @@ func RunCLI(args []string) error {
 					return err
 				}
 			}
-			return encodeJSON(ResolveMode(resolveCWD(*cwd)))
+			state, err := ResolveModeChecked(resolveCWD(*cwd))
+			if err != nil {
+				return err
+			}
+			return encodeJSON(state)
 		}
 		if rest[0] == "enable" || rest[0] == "disable" {
 			fs := flag.NewFlagSet("rdd mode "+rest[0], flag.ContinueOnError)
@@ -591,6 +635,8 @@ func RunCLI(args []string) error {
 		committedOnly := fs.Bool("committed-only", false, "freeze committed range only")
 		lensesCSV := fs.String("lenses", "", "comma-separated 4R lenses")
 		reason := fs.String("lenses-reason", "", "reason for selected lenses")
+		escItem := fs.Int("escalate-item", 0, "high-risk item 1-6 to escalate")
+		escReason := fs.String("escalate-reason", "", "one-line escalation reason")
 		_ = fs.Bool("json", true, "json output")
 		if err := fs.Parse(rest); err != nil {
 			return err
@@ -601,7 +647,7 @@ func RunCLI(args []string) error {
 				lenses = append(lenses, t)
 			}
 		}
-		rec, err := Freeze(resolveCWD(*cwd), *baseRef, *committedOnly, lenses, *reason)
+		rec, err := FreezeWithEscalation(resolveCWD(*cwd), *baseRef, *committedOnly, lenses, *reason, *escItem, *escReason)
 		if err != nil {
 			return err
 		}

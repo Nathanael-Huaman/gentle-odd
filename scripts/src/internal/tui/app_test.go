@@ -44,6 +44,7 @@ func TestParseAgyModelsOutput(t *testing.T) {
 func TestRedesignedTUIPillsModalsAndSearchablePicker(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/unreachable")
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
 	repo := initTUIRepo(t)
 
 	catalog := []string{"gemini-4-carbon-low", "gemini-4-neon-high", "claude-opus-5-5-high", "claude-sonnet-5-5-high"}
