@@ -1,0 +1,723 @@
+package rdd
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestTranslateCompactV2ToGentleAI(t *testing.T) {
+	t.Run("normal findings and inspected paths", func(t *testing.T) {
+		lr := LensResult{
+			Lens:     "review-risk",
+			Evidence: []string{"Reviewed internal/auth/guard.go:10-25 against token validation invariants."},
+			Findings: []LensFinding{
+				{
+					ID:                "R1-001",
+					Lens:              "review-risk",
+					Location:          "internal/auth/guard.go:15",
+					Severity:          "CRITICAL",
+					Claim:             "Unchecked bearer token allows bypass when header is empty.",
+					EvidenceClass:     "deterministic",
+					CausalDisposition: "introduced",
+					ProofRefs:         []string{"changed-hunk:internal/auth/guard.go:15"},
+				},
+			},
+		}
+		out, err := TranslateCompactV2ToGentleAI(lr, "review-risk", []string{"internal/auth/guard.go"})
+		if err != nil {
+			t.Fatalf("unexpected translation error: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(out, &doc); err != nil {
+			t.Fatalf("invalid translated JSON: %v\n%s", err, string(out))
+		}
+		findings, ok := doc["findings"].([]any)
+		if !ok || len(findings) != 1 {
+			t.Fatalf("expected 1 finding, got %#v", doc["findings"])
+		}
+		f0 := findings[0].(map[string]any)
+		if f0["id"] != "R1-001" {
+			t.Errorf("expected R1-001 preserved, got %v", f0["id"])
+		}
+		if f0["severity"] != "CRITICAL" || f0["location"] != "internal/auth/guard.go:15" {
+			t.Errorf("unexpected finding fields: %#v", f0)
+		}
+		insp, ok := doc["inspection"].(map[string]any)
+		if !ok || insp["status"] != "completed" {
+			t.Fatalf("expected completed inspection block, got %#v", doc["inspection"])
+		}
+		paths, ok := insp["paths"].([]any)
+		if !ok || len(paths) != 1 || paths[0] != "internal/auth/guard.go" {
+			t.Fatalf("expected inspection.paths=[internal/auth/guard.go], got %#v", insp["paths"])
+		}
+	})
+
+	t.Run("bad or foreign ID prefix omitted", func(t *testing.T) {
+		lr := LensResult{
+			Lens:     "review-reliability",
+			Evidence: []string{"Verified retry backoff unit tests in internal/worker/pool_test.go:12."},
+			Findings: []LensFinding{
+				{
+					ID:                "R1-002", // foreign prefix for review-reliability (expects R3-)
+					Lens:              "review-reliability",
+					Location:          "internal/worker/pool.go:40",
+					Severity:          "WARNING",
+					Claim:             "Missing jitter on retry loop.",
+					EvidenceClass:     "inferential",
+					CausalDisposition: "introduced",
+					ProofRefs:         []string{"changed-hunk:internal/worker/pool.go:40"},
+				},
+				{
+					ID:                "bad id!",
+					Lens:              "review-reliability",
+					Location:          "internal/worker/pool.go:55",
+					Severity:          "SUGGESTION",
+					Claim:             "Consider extracting backoff helper.",
+					EvidenceClass:     "inferential",
+					CausalDisposition: "introduced",
+					ProofRefs:         []string{"changed-hunk:internal/worker/pool.go:55"},
+				},
+				{
+					ID:                "R3-007", // matching prefix for review-reliability
+					Lens:              "review-reliability",
+					Location:          "internal/worker/pool.go:60",
+					Severity:          "CRITICAL",
+					Claim:             "Nil dereference when channel closes.",
+					EvidenceClass:     "deterministic",
+					CausalDisposition: "introduced",
+					ProofRefs:         []string{"changed-hunk:internal/worker/pool.go:60"},
+				},
+			},
+		}
+		out, err := TranslateCompactV2ToGentleAI(lr, "review-reliability", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(out, &doc); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		findings := doc["findings"].([]any)
+		if len(findings) != 3 {
+			t.Fatalf("expected 3 findings, got %d", len(findings))
+		}
+		if _, hasID := findings[0].(map[string]any)["id"]; hasID {
+			t.Errorf("expected foreign prefix R1-002 to be omitted for review-reliability, got %v", findings[0])
+		}
+		if _, hasID := findings[1].(map[string]any)["id"]; hasID {
+			t.Errorf("expected malformed id to be omitted, got %v", findings[1])
+		}
+		if findings[2].(map[string]any)["id"] != "R3-007" {
+			t.Errorf("expected matching prefix R3-007 preserved, got %v", findings[2])
+		}
+		// Fallback inspection paths extracted from findings when inspectedPaths is empty
+		insp := doc["inspection"].(map[string]any)
+		paths := insp["paths"].([]any)
+		if len(paths) != 1 || paths[0] != "internal/worker/pool.go" {
+			t.Errorf("expected fallback inspection path internal/worker/pool.go, got %#v", paths)
+		}
+	})
+
+	t.Run("placeholder evidence rejected", func(t *testing.T) {
+		for _, ev := range [][]string{
+			{},
+			{""},
+			{"   "},
+			{"ok"},
+			{"none"},
+			{"N/A"},
+			{"clean"},
+			{"TBD"},
+			{"placeholder"},
+			{"no issues"},
+		} {
+			lr := LensResult{
+				Lens:     "review-risk",
+				Evidence: ev,
+				Findings: nil,
+			}
+			if _, err := TranslateCompactV2ToGentleAI(lr, "review-risk", []string{"auth.go"}); err == nil {
+				t.Errorf("expected placeholder evidence %v to be rejected", ev)
+			}
+		}
+	})
+}
+
+func TestGentleAISandboxEPERMGuard(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	binDir := t.TempDir()
+	epermBin := filepath.Join(binDir, "gentle-ai-eperm")
+	script := `#!/bin/sh
+echo "open /Users/test/.gentle-ai/state.json: operation not permitted" >&2
+exit 1
+`
+	if err := os.WriteFile(epermBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := gentleAIResolveMode(epermBin, repo); !errors.Is(err, ErrGentleAISandboxBlocked) {
+		t.Fatalf("expected ErrGentleAISandboxBlocked from gentleAIResolveMode, got %v", err)
+	}
+	if _, err := gentleAIAssess(epermBin, AssessOptions{Cwd: repo}); !errors.Is(err, ErrGentleAISandboxBlocked) {
+		t.Fatalf("expected ErrGentleAISandboxBlocked from gentleAIAssess, got %v", err)
+	}
+	if _, err := gentleAIFreeze(epermBin, repo, "", false, []string{"review-risk"}, "test", 0, ""); !errors.Is(err, ErrGentleAISandboxBlocked) {
+		t.Fatalf("expected ErrGentleAISandboxBlocked from gentleAIFreeze, got %v", err)
+	}
+	if _, err := gentleAIStatus(epermBin, repo, ""); !errors.Is(err, ErrGentleAISandboxBlocked) {
+		t.Fatalf("expected ErrGentleAISandboxBlocked from gentleAIStatus, got %v", err)
+	}
+
+	// Ensure no native fallback receipt was created
+	if _, err := os.Stat(filepath.Join(repo, ".git", "gentle-odd", "receipts")); !os.IsNotExist(err) {
+		t.Fatalf("fail-closed guard must not create native receipts dir, got err=%v", err)
+	}
+}
+
+func TestGentleAISessionPersistenceAndValidation(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	badIDs := []string{
+		"",
+		"../outside",
+		"../../etc/passwd",
+		"lin-1234",
+		"review-0123456789ABCDEF",
+		"lin-0123456789abcdef/../other",
+		"review-0123456789abcdef\n",
+		"other-0123456789abcdef",
+	}
+	for _, id := range badIDs {
+		if err := validateGentleAILineageID(id); err == nil {
+			t.Errorf("expected invalid lineage ID %q to be rejected", id)
+		}
+		if _, _, err := loadGentleAISession(repo, id); err == nil {
+			t.Errorf("expected loadGentleAISession(%q) to fail", id)
+		}
+		if _, err := saveGentleAISession(repo, &gentleAISession{LineageID: id}); err == nil {
+			t.Errorf("expected saveGentleAISession(%q) to fail", id)
+		}
+	}
+
+	// Valid review- and lin- IDs persist with 0600 perms
+	for _, validID := range []string{"review-0123456789abcdef", "lin-fedcba9876543210"} {
+		sess := &gentleAISession{
+			LineageID:      validID,
+			TargetIdentity: "sha256:abc",
+			Status:         "frozen",
+			CreatedAt:      "2026-12-10T15:00:00Z",
+			Lenses:         []string{"review-risk"},
+			RecordedLenses: map[string]LensResult{},
+		}
+		p, err := saveGentleAISession(repo, sess)
+		if err != nil {
+			t.Fatalf("saveGentleAISession(%s): %v", validID, err)
+		}
+		info, err := os.Stat(p)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 perms on %s, got mode=%v err=%v", p, info.Mode().Perm(), err)
+		}
+		loaded, _, err := loadGentleAISession(repo, validID)
+		if err != nil || loaded.LineageID != validID {
+			t.Fatalf("loadGentleAISession(%s): %+v err=%v", validID, loaded, err)
+		}
+	}
+}
+
+func TestGentleAIMockLifecycleAndNativePassthrough(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearProbeCacheForTest()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("# init\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+	gitExec(t, repo, "checkout", "-b", "feat/mock")
+	_ = os.WriteFile(filepath.Join(repo, "auth.go"), []byte("package main\nfunc Auth() {}\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "feat: auth")
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "invocations.log")
+	mockBin := writeFullMockGentleAI(t, binDir, logFile)
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", mockBin)
+
+	// 1. Mode status & set
+	m, err := gentleAIResolveMode(mockBin, repo)
+	if err != nil || m.Mode != "on" || m.Source != "default" {
+		t.Fatalf("unexpected mode status: %+v err=%v", m, err)
+	}
+	m, err = gentleAISetMode(mockBin, repo, "repo", "off")
+	if err != nil || m.Mode != "off" || m.Source != "repo" {
+		t.Fatalf("unexpected setMode repo off: %+v err=%v", m, err)
+	}
+	// Assess when mode is off returns passive without calling review assess
+	aOff, err := gentleAIAssess(mockBin, AssessOptions{Cwd: repo, CommittedOnly: true})
+	if err != nil || aOff.RDDMode != "off" || aOff.Tier != "passive" || aOff.ReviewDue || aOff.Backend != BackendGentleAI {
+		t.Fatalf("expected passive off assessment, got %+v err=%v", aOff, err)
+	}
+
+	// Re-enable mode
+	if _, err := gentleAISetMode(mockBin, repo, "repo", "on"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Assess high risk
+	a, err := gentleAIAssess(mockBin, AssessOptions{Cwd: repo, CommittedOnly: true})
+	if err != nil {
+		t.Fatalf("gentleAIAssess failed: %v", err)
+	}
+	if a.Backend != BackendGentleAI || a.Tier != "high_risk" || !a.ReviewDue || a.ReviewDueReason != "high_risk" || a.AuthoredLines != 2 {
+		t.Fatalf("unexpected high-risk assessment: %+v", a)
+	}
+	if len(a.RecommendedLenses) == 0 || len(a.MatchedRiskItems) == 0 {
+		t.Fatalf("expected recommended lenses and matched risk items, got %+v", a)
+	}
+
+	// 3. Freeze
+	rec, err := gentleAIFreeze(mockBin, repo, a.BaseRef, true, []string{"review-risk", "review-reliability"}, "auth change", 0, "")
+	if err != nil {
+		t.Fatalf("gentleAIFreeze failed: %v", err)
+	}
+	if rec.Backend != BackendGentleAI || rec.Status != "frozen" || rec.LineageID != "review-1122334455667788" {
+		t.Fatalf("unexpected freeze receipt: %+v", rec)
+	}
+
+	// 4. RecordLens: intermediate compact-v2 + final native gentle-ai JSON -> approved
+	riskCompact := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Checked auth.go:1-2; no hardcoded secrets."]}]}}`)
+	rec, err = gentleAIRecordLens(mockBin, repo, rec.LineageID, "review-risk", riskCompact)
+	if err != nil || rec.Status != "frozen" {
+		t.Fatalf("expected frozen after first lens, got %+v err=%v", rec, err)
+	}
+
+	// Native gentle-ai reviewer JSON passthrough on second lens
+	nativeRel := []byte(`{"evidence":["Verified auth.go:2 behavior and tests."],"findings":[],"inspection":{"paths":["auth.go"],"status":"completed"}}`)
+	rec, err = gentleAIRecordLens(mockBin, repo, rec.LineageID, "review-reliability", nativeRel)
+	if err != nil || rec.Status != "approved" {
+		t.Fatalf("expected approved after final lens, got %+v err=%v", rec, err)
+	}
+
+	// 5. Status before ack
+	st, err := gentleAIStatus(mockBin, repo, rec.LineageID)
+	if err != nil || st.Backend != BackendGentleAI || st.LatestReceipt == nil || st.LatestReceipt.Status != "approved" {
+		t.Fatalf("unexpected status before ack: %+v err=%v", st, err)
+	}
+
+	// 6. Acknowledge
+	acked, err := gentleAIAcknowledge(mockBin, repo, rec.LineageID)
+	if err != nil || acked.Status != "acknowledged" {
+		t.Fatalf("expected acknowledged, got %+v err=%v", acked, err)
+	}
+
+	// Re-ack must fail
+	if _, err := gentleAIAcknowledge(mockBin, repo, rec.LineageID); err == nil {
+		t.Fatal("expected re-ack to fail")
+	}
+
+	// Verify revision & repository-context from start were passed consistently across capture-result calls
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(logBytes)
+	if !strings.Contains(logStr, "capture-result") || !strings.Contains(logStr, "--expected-revision rev-init-001") {
+		t.Fatalf("expected capture-result to reuse start revision rev-init-001, log:\n%s", logStr)
+	}
+
+	// 7. Correction required flow on a second mock lineage
+	t.Setenv("MOCK_CLOSURE_STATE", "correction_required")
+	rec2, err := gentleAIFreeze(mockBin, repo, a.BaseRef, true, []string{"review-risk"}, "re-check", 0, "")
+	if err != nil {
+		t.Fatalf("second freeze failed: %v", err)
+	}
+	critCompact := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[{"id":"R1-001","lens":"review-risk","location":"auth.go:2","severity":"CRITICAL","claim":"Auth check is empty","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["changed-hunk:auth.go:2"]}],"evidence":["Inspected auth.go:2"]}]}}`)
+	rec2, err = gentleAIRecordLens(mockBin, repo, rec2.LineageID, "review-risk", critCompact)
+	if err != nil || rec2.Status != "correction_required" {
+		t.Fatalf("expected correction_required, got %+v err=%v", rec2, err)
+	}
+	if _, err := gentleAIAcknowledge(mockBin, repo, rec2.LineageID); err == nil {
+		t.Fatal("expected acknowledge on correction_required to fail")
+	}
+}
+
+func writeFullMockGentleAI(t *testing.T, dir, logFile string) string {
+	t.Helper()
+	stateFile := filepath.Join(dir, "mock-mode")
+	_ = os.WriteFile(stateFile, []byte("on:default"), 0o600)
+
+	p := filepath.Join(dir, "gentle-ai")
+	script := `#!/bin/sh
+set -eu
+LOG=` + shellSingleQuote(logFile) + `
+MODE_FILE=` + shellSingleQuote(stateFile) + `
+printf '%s\n' "$*" >> "$LOG"
+
+sub="${1:-}"
+shift || true
+if [ "$sub" != "review" ]; then
+  exit 1
+fi
+action="${1:-}"
+shift || true
+
+case "$action" in
+  capabilities)
+    printf '%s\n' '{"package":{"name":"gentle-ai","version":"5.2.0"},"operations":["review.assess","review.start","review.ack"],"features":{"mandatory":[{"name":"compact_v2_authority","supported":true}]}}'
+    ;;
+  mode)
+    op="${1:-status}"
+    shift || true
+    case "$op" in
+      status)
+        cur=$(cat "$MODE_FILE")
+        eff="${cur%%:*}"
+        src="${cur#*:}"
+        printf '{"status":{"effective":"%s","source":"%s"}}\n' "$eff" "$src"
+        ;;
+      enable|disable)
+        scope="clone"
+        while [ $# -gt 0 ]; do
+          if [ "$1" = "--scope" ]; then
+            scope="$2"
+            shift 2
+          else
+            shift
+          fi
+        done
+        eff="on"
+        if [ "$op" = "disable" ]; then eff="off"; fi
+        printf '%s:%s' "$eff" "$scope" > "$MODE_FILE"
+        printf '{"status":{"effective":"%s","source":"%s"}}\n' "$eff" "$scope"
+        ;;
+    esac
+    ;;
+  assess)
+    printf '%s\n' '{"schema":"gentle-ai.review-assessment/v1","risk":"high","review_due":true,"review_due_reason":"high_risk","changed_paths":["auth.go"],"changed_lines":2,"reasons":[{"code":"security_path","path":"auth.go","detail":"security sensitive file auth.go"}],"candidate":{"kind":"committed","base_ref":"HEAD~1","consumed":false,"target_identity":"target-auth-001"}}'
+    ;;
+  status)
+    printf '%s\n' '{"action":"proceed","next_transition":{"action":"review.start","reason_code":"ready","execute":{"arguments":{"target":"target-auth-001","target-evidence":"ev-001","projection":"committed_range","base-ref":"HEAD~1","lineage":"review-1122334455667788"}}}}'
+    ;;
+  start)
+    lenses=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --lenses) lenses="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [ "$lenses" = "risk" ]; then
+      printf '%s\n' '{"schema":"gentle-ai.review-start/v4","lineage_id":"review-aabbccddeeff0011","selected_lenses":["risk"],"artifact_subjects":[{"lens":"risk","selected_order":1,"subject_hash":"sub-risk-1"}],"changed_path_manifest":["auth.go"],"repository_context":{"handle":"rctx2:repo","revision":"rev-init-002","target_identity":"target-auth-001"}}'
+    else
+      printf '%s\n' '{"schema":"gentle-ai.review-start/v4","lineage_id":"review-1122334455667788","selected_lenses":["risk","reliability"],"artifact_subjects":[{"lens":"risk","selected_order":1,"subject_hash":"sub-risk-1"},{"lens":"reliability","selected_order":2,"subject_hash":"sub-rel-2"}],"changed_path_manifest":["auth.go"],"repository_context":{"handle":"rctx2:repo","revision":"rev-init-001","target_identity":"target-auth-001"}}'
+    fi
+    ;;
+  capture-result)
+    stdin_payload=$(cat)
+    if [ -z "$stdin_payload" ]; then
+      echo "empty stdin" >&2
+      exit 1
+    fi
+    lens=""
+    lineage=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --lens) lens="$2"; shift 2 ;;
+        --lineage) lineage="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    closure="${MOCK_CLOSURE_STATE:-approved}"
+    if [ "$lineage" = "review-1122334455667788" ] && [ "$lens" = "risk" ]; then
+      printf '%s\n' '{"schema":"gentle-ai.review-result-artifact/v2","lens":"risk","recorded":true}'
+    elif [ "$closure" = "approved" ]; then
+      printf '%s\n' '{"schema":"gentle-ai.review-last-event-closure/v1","state":"approved","acknowledgement":{"arguments":{"target":"target-auth-001","expected-revision":"rev-final-001","token":"tok-ack-999"}}}'
+    else
+      printf '%s\n' '{"schema":"gentle-ai.review-last-event-closure/v1","state":"correction_required"}'
+    fi
+    ;;
+  acknowledge-approved)
+    printf '%s\n' '{"action":"acknowledged","authority":"burned"}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(p, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func findRealGentleAIBinary(t *testing.T) string {
+	t.Helper()
+	if p, err := exec.LookPath("gentle-ai"); err == nil {
+		return p
+	}
+	fallback := "/Users/xrigelv2/go/bin/gentle-ai"
+	if info, err := os.Stat(fallback); err == nil && !info.IsDir() {
+		return fallback
+	}
+	t.Skip("gentle-ai binary not installed; skipping real E2E test")
+	return ""
+}
+
+func TestGentleAIBidirectionalE2E(t *testing.T) {
+	bin := findRealGentleAIBinary(t)
+	clearProbeCacheForTest()
+
+	// Isolate HOME and GENTLE_ODD_STATE_DIR outside the git repo t.TempDir()
+	isoHome := t.TempDir()
+	isoState := t.TempDir()
+	t.Setenv("HOME", isoHome)
+	t.Setenv("GENTLE_ODD_STATE_DIR", isoState)
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", bin)
+
+	// --- Direction 1: gentle-odd -> gentle-ai ---
+	repo1 := t.TempDir()
+	gitExec(t, repo1, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo1, "README.md"), []byte("# demo\n"), 0o644)
+	gitExec(t, repo1, "add", ".")
+	gitExec(t, repo1, "commit", "-m", "chore: init")
+
+	gitExec(t, repo1, "checkout", "-b", "feat/e2e-dir1")
+	_ = os.WriteFile(filepath.Join(repo1, "auth.go"), []byte("package main\n\nfunc VerifyToken(tok string) bool {\n\treturn tok != \"\"\n}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo1, "auth_test.go"), []byte("package main\n\nimport \"testing\"\n\nfunc TestVerifyToken(t *testing.T) {\n\tif !VerifyToken(\"x\") {\n\t\tt.Fatal(\"fail\")\n\t}\n}\n"), 0o644)
+	gitExec(t, repo1, "add", ".")
+	gitExec(t, repo1, "commit", "-m", "feat(auth): add token check")
+
+	// Untracked file alongside committed range tests intended_untracked_selection_required path!
+	_ = os.MkdirAll(filepath.Join(repo1, "odd"), 0o755)
+	_ = os.WriteFile(filepath.Join(repo1, "odd", "notes.md"), []byte("scratch note\n"), 0o644)
+
+	// Test real gentle-ai mode status / setMode / off-assess / status
+	mode0, err := gentleAIResolveMode(bin, repo1)
+	if err != nil || mode0.Mode != "on" {
+		t.Fatalf("Dir1 gentleAIResolveMode failed: %+v err=%v", mode0, err)
+	}
+	modeOff, err := gentleAISetMode(bin, repo1, "repo", "off")
+	if err != nil || modeOff.Mode != "off" || modeOff.Source != "repo" {
+		t.Fatalf("Dir1 gentleAISetMode(repo, off) failed: %+v err=%v", modeOff, err)
+	}
+	assessOff, err := gentleAIAssess(bin, AssessOptions{Cwd: repo1, CommittedOnly: true})
+	if err != nil || assessOff.RDDMode != "off" || assessOff.Tier != "passive" || assessOff.ReviewDue {
+		t.Fatalf("Dir1 expected off assessment, got %+v err=%v", assessOff, err)
+	}
+	modeOn, err := gentleAISetMode(bin, repo1, "repo", "on")
+	if err != nil || modeOn.Mode != "on" {
+		t.Fatalf("Dir1 gentleAISetMode(repo, on) failed: %+v err=%v", modeOn, err)
+	}
+
+	assess1, err := gentleAIAssess(bin, AssessOptions{Cwd: repo1, CommittedOnly: true})
+	if err != nil {
+		t.Fatalf("Dir1 gentleAIAssess failed: %v", err)
+	}
+	if !assess1.ReviewDue || assess1.Backend != BackendGentleAI {
+		t.Fatalf("Dir1 expected ReviewDue=true and Backend=gentle-ai, got %+v", assess1)
+	}
+
+	rec1, err := gentleAIFreeze(bin, repo1, assess1.BaseRef, true, []string{"review-risk", "review-reliability"}, "E2E high-risk auth change", 0, "")
+	if err != nil {
+		t.Fatalf("Dir1 gentleAIFreeze failed: %v", err)
+	}
+	if rec1.Status != "frozen" || rec1.Backend != BackendGentleAI {
+		t.Fatalf("Dir1 expected frozen receipt, got %+v", rec1)
+	}
+
+	riskPayload := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Inspected auth.go:1-5; token validation checks non-empty token without hardcoded secrets."]}]}}`)
+	rec1, err = gentleAIRecordLens(bin, repo1, rec1.LineageID, "review-risk", riskPayload)
+	if err != nil {
+		t.Fatalf("Dir1 gentleAIRecordLens(review-risk) failed: %v", err)
+	}
+	if rec1.Status != "frozen" {
+		t.Fatalf("Dir1 expected frozen after 1/2 lenses, got %+v", rec1)
+	}
+
+	relPayload := []byte(`{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected auth_test.go:1-9; unit test covers VerifyToken positive case."]}]}}`)
+	rec1, err = gentleAIRecordLens(bin, repo1, rec1.LineageID, "review-reliability", relPayload)
+	if err != nil {
+		t.Fatalf("Dir1 gentleAIRecordLens(review-reliability) failed: %v", err)
+	}
+	if rec1.Status != "approved" {
+		t.Fatalf("Dir1 expected approved after 2/2 lenses, got %+v", rec1)
+	}
+
+	acked1, err := gentleAIAcknowledge(bin, repo1, rec1.LineageID)
+	if err != nil {
+		t.Fatalf("Dir1 gentleAIAcknowledge failed: %v", err)
+	}
+	if acked1.Status != "acknowledged" {
+		t.Fatalf("Dir1 expected acknowledged, got %+v", acked1)
+	}
+
+	st1, err := gentleAIStatus(bin, repo1, rec1.LineageID)
+	if err != nil || st1.Backend != BackendGentleAI || st1.LatestReceipt == nil || st1.LatestReceipt.Status != "acknowledged" {
+		t.Fatalf("Dir1 gentleAIStatus failed: %+v err=%v", st1, err)
+	}
+
+	// Adapter assess with untracked odd/notes.md still present must see already_reviewed
+	assess1After, err := gentleAIAssess(bin, AssessOptions{Cwd: repo1, CommittedOnly: true})
+	if err != nil {
+		t.Fatalf("Dir1 post-ack gentleAIAssess failed: %v", err)
+	}
+	if assess1After.ReviewDue || assess1After.ReviewDueReason != "already_reviewed" {
+		t.Fatalf("Dir1 expected post-ack ReviewDue=false & already_reviewed, got %+v", assess1After)
+	}
+
+	// Remove untracked scratch file so raw gentle-ai review assess runs cleanly without untracked declaration flags
+	if err := os.Remove(filepath.Join(repo1, "odd", "notes.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Raw gentle-ai review assess must now report candidate.consumed == true && review_due == false && review_due_reason == "already_reviewed"
+	rawCmd := exec.Command(bin, "review", "assess", "--cwd", repo1, "--base-ref", "HEAD~1", "--committed-only", "--json")
+	var rawOut, rawErr bytes.Buffer
+	rawCmd.Stdout = &rawOut
+	rawCmd.Stderr = &rawErr
+	if err := rawCmd.Run(); err != nil {
+		t.Fatalf("Dir1 raw gentle-ai review assess failed: %v\nstdout:%s\nstderr:%s", err, rawOut.String(), rawErr.String())
+	}
+	var rawAssess struct {
+		ReviewDue       bool   `json:"review_due"`
+		ReviewDueReason string `json:"review_due_reason"`
+		Candidate       struct {
+			Consumed bool `json:"consumed"`
+		} `json:"candidate"`
+	}
+	if err := json.Unmarshal(rawOut.Bytes(), &rawAssess); err != nil {
+		t.Fatalf("Dir1 parse raw assess: %v\n%s", err, rawOut.String())
+	}
+	if !rawAssess.Candidate.Consumed || rawAssess.ReviewDue || rawAssess.ReviewDueReason != "already_reviewed" {
+		t.Fatalf("Dir1 expected raw gentle-ai assess consumed=true, review_due=false, already_reviewed, got: %s", rawOut.String())
+	}
+
+	// Test real gentle-ai correction_required flow with translated foreign finding ID prefix (R2-001 on review-risk)
+	_ = os.WriteFile(filepath.Join(repo1, "auth_v2.go"), []byte("package main\nfunc AdminBypass() bool { return true }\n"), 0o644)
+	gitExec(t, repo1, "add", "auth_v2.go")
+	gitExec(t, repo1, "commit", "-m", "feat(auth): add admin bypass")
+	recCorr, err := gentleAIFreeze(bin, repo1, "HEAD~1", true, []string{"review-risk"}, "E2E finding translation check", 0, "")
+	if err != nil {
+		t.Fatalf("Dir1 correction freeze failed: %v", err)
+	}
+	critForeignID := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[{"id":"R2-001","lens":"review-risk","location":"auth_v2.go:2","severity":"CRITICAL","claim":"AdminBypass returns true unconditionally","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["changed-hunk:auth_v2.go"]}],"evidence":["Inspected auth_v2.go:1-2 directly."]}]}}`)
+	recCorr, err = gentleAIRecordLens(bin, repo1, recCorr.LineageID, "review-risk", critForeignID)
+	if err != nil {
+		t.Fatalf("Dir1 gentleAIRecordLens(correction_required) failed: %v", err)
+	}
+	if recCorr.Status != "correction_required" {
+		t.Fatalf("Dir1 expected correction_required, got %+v", recCorr)
+	}
+
+	// --- Direction 2: gentle-ai (Pi / gentle-shell) -> gentle-odd ---
+	repo2 := t.TempDir()
+	gitExec(t, repo2, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo2, "README.md"), []byte("# demo2\n"), 0o644)
+	gitExec(t, repo2, "add", ".")
+	gitExec(t, repo2, "commit", "-m", "chore: init")
+
+	gitExec(t, repo2, "checkout", "-b", "feat/e2e-dir2")
+	_ = os.WriteFile(filepath.Join(repo2, "security.go"), []byte("package main\n\nfunc Guard() bool { return true }\n"), 0o644)
+	gitExec(t, repo2, "add", ".")
+	gitExec(t, repo2, "commit", "-m", "feat(security): add guard")
+
+	// Drive raw gentle-ai CLI end-to-end (simulating Pi / gentle-shell)
+	statusRaw := runRawGentleAI(t, bin, nil, "review", "status", "--cwd", repo2, "--base-ref", "HEAD~1", "--committed-only", "--contract", "gentle-ai.review-integration/v2", "--next-transition")
+	var statusResp gentleAIStatusResponse
+	if err := json.Unmarshal(statusRaw, &statusResp); err != nil {
+		t.Fatalf("Dir2 parse status: %v\n%s", err, string(statusRaw))
+	}
+	argsMap := statusResp.NextTransition.Execute.Arguments
+	startRaw := runRawGentleAI(t, bin, nil,
+		"review", "start",
+		"--cwd", repo2,
+		"--contract", "gentle-ai.review-integration/v2",
+		"--target", argsMap["target"],
+		"--target-evidence", argsMap["target-evidence"],
+		"--projection", argsMap["projection"],
+		"--base-ref", argsMap["base-ref"],
+		"--committed-only",
+		"--lineage", argsMap["lineage"],
+		"--lenses", "risk",
+		"--lenses-reason", "Pi security review",
+		"--consent", "granted",
+	)
+	var startResp gentleAIStartResponse
+	if err := json.Unmarshal(startRaw, &startResp); err != nil {
+		t.Fatalf("Dir2 parse start: %v\n%s", err, string(startRaw))
+	}
+	if len(startResp.ArtifactSubjects) == 0 {
+		t.Fatalf("Dir2 expected artifact_subjects in start response: %s", string(startRaw))
+	}
+	subj := startResp.ArtifactSubjects[0]
+	nativePayload := []byte(`{"evidence":["Inspected security.go:1-3 directly; Guard returns true without credential exposure."],"findings":[],"inspection":{"paths":["security.go"],"status":"completed"}}`)
+	captureRaw := runRawGentleAI(t, bin, nativePayload,
+		"review", "capture-result",
+		"--cwd", repo2,
+		"--lineage", startResp.LineageID,
+		"--target", startResp.RepositoryContext.TargetIdentity,
+		"--expected-revision", startResp.RepositoryContext.Revision,
+		"--repository-context", startResp.RepositoryContext.Handle,
+		"--lens", subj.Lens,
+		"--order", itoa(subj.SelectedOrder),
+		"--subject-hash", subj.SubjectHash,
+		"--input", "-",
+	)
+	var closureResp gentleAICaptureResponse
+	if err := json.Unmarshal(captureRaw, &closureResp); err != nil {
+		t.Fatalf("Dir2 parse capture-result: %v\n%s", err, string(captureRaw))
+	}
+	if closureResp.State != "approved" || closureResp.Acknowledgement == nil {
+		t.Fatalf("Dir2 expected approved with acknowledgement args, got: %s", string(captureRaw))
+	}
+	ackArgs := closureResp.Acknowledgement.Arguments
+	_ = runRawGentleAI(t, bin, nil,
+		"review", "acknowledge-approved",
+		"--cwd", repo2,
+		"--lineage", startResp.LineageID,
+		"--target", ackArgs["target"],
+		"--expected-revision", ackArgs["expected-revision"],
+		"--token", ackArgs["token"],
+	)
+
+	// Now gentle-odd gentleAIAssess must immediately recognize the candidate as already_reviewed!
+	assess2, err := gentleAIAssess(bin, AssessOptions{Cwd: repo2, CommittedOnly: true})
+	if err != nil {
+		t.Fatalf("Dir2 gentleAIAssess failed: %v", err)
+	}
+	if assess2.ReviewDue || assess2.ReviewDueReason != "already_reviewed" {
+		t.Fatalf("Dir2 expected ReviewDue=false and ReviewDueReason=already_reviewed, got %+v", assess2)
+	}
+}
+
+func runRawGentleAI(t *testing.T, bin string, stdin []byte, args ...string) []byte {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("raw gentle-ai %v failed: %v\nstdout:%s\nstderr:%s", args, err, stdout.String(), stderr.String())
+	}
+	return stdout.Bytes()
+}
