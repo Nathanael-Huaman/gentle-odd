@@ -288,6 +288,22 @@ func runGentleAI(bin, cwd string, stdin []byte, args ...string) ([]byte, error) 
 	return runGentleAIWithTimeout(bin, cwd, gentleAICommandTimeout, stdin, args...)
 }
 
+func configureProcessGroupTimeout(cmd *exec.Cmd) {
+	// Put the child in its own process group so timeout kills forked descendants
+	// (e.g. /bin/sh children holding stdout/stderr pipes open on Linux).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = 250 * time.Millisecond
+}
+
 func runGentleAIWithTimeout(bin, cwd string, timeout time.Duration, stdin []byte, args ...string) ([]byte, error) {
 	if strings.TrimSpace(bin) == "" {
 		return nil, fmt.Errorf("gentle-ai binary path is empty")
@@ -299,6 +315,7 @@ func runGentleAIWithTimeout(bin, cwd string, timeout time.Duration, stdin []byte
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	configureProcessGroupTimeout(cmd)
 	if strings.TrimSpace(cwd) != "" {
 		cmd.Dir = cwd
 	}
@@ -310,7 +327,7 @@ func runGentleAIWithTimeout(bin, cwd string, timeout time.Duration, stdin []byte
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, fmt.Errorf("gentle-ai %s timed out after %s", strings.Join(args, " "), timeout)
 		}
 		if isGentleAISandboxErr(err, stdout.String(), stderr.String()) {

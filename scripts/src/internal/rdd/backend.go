@@ -22,9 +22,10 @@ const (
 	BackendNative   = "native"
 	BackendGentleAI = "gentle-ai"
 
-	envGentleAIBin      = "GENTLE_ODD_GENTLE_AI_BIN"
-	gentleAIProbeTimout = 5 * time.Second
+	envGentleAIBin = "GENTLE_ODD_GENTLE_AI_BIN"
 )
+
+var gentleAIProbeTimout = 5 * time.Second
 
 // RDDBackendState describes the configured and effective RDD review backend for a repository.
 type RDDBackendState struct {
@@ -207,12 +208,13 @@ func probeBinaryCapabilities(bin string) (ProbeResult, bool) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin, "review", "capabilities")
+	configureProcessGroupTimeout(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return ProbeResult{
 				Binary:    bin,
 				Available: false,

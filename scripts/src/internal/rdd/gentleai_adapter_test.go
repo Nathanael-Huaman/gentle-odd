@@ -1015,7 +1015,8 @@ func TestGentleAIResolveModeBoundedTimeout(t *testing.T) {
 
 	binDir := t.TempDir()
 	hangBin := filepath.Join(binDir, "gentle-ai-hang")
-	if err := os.WriteFile(hangBin, []byte("#!/bin/sh\nsleep 2\n"), 0o700); err != nil {
+	// Trailing command prevents /bin/sh from exec-optimizing away the forked sleep child.
+	if err := os.WriteFile(hangBin, []byte("#!/bin/sh\nsleep 2; echo done\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1031,6 +1032,33 @@ func TestGentleAIResolveModeBoundedTimeout(t *testing.T) {
 	}
 	if elapsed >= 1500*time.Millisecond {
 		t.Fatalf("expected bounded timeout under 1.5s, took %s", elapsed)
+	}
+}
+
+func TestProbeBinaryCapabilitiesBoundedTimeout(t *testing.T) {
+	if gentleAIProbeTimout != 5*time.Second {
+		t.Fatalf("expected gentleAIProbeTimout to default to 5s, got %s", gentleAIProbeTimout)
+	}
+
+	binDir := t.TempDir()
+	hangBin := filepath.Join(binDir, "gentle-ai-probe-hang")
+	// Trailing command prevents /bin/sh from exec-optimizing away the forked sleep child.
+	if err := os.WriteFile(hangBin, []byte("#!/bin/sh\nsleep 2; echo done\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	prev := gentleAIProbeTimout
+	gentleAIProbeTimout = 80 * time.Millisecond
+	t.Cleanup(func() { gentleAIProbeTimout = prev })
+
+	start := time.Now()
+	res, cacheable := probeBinaryCapabilities(hangBin)
+	elapsed := time.Since(start)
+	if res.Available || cacheable || !strings.Contains(res.Reason, "timed out") {
+		t.Fatalf("expected probeBinaryCapabilities timeout result, got %+v cacheable=%v", res, cacheable)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected bounded probe timeout under 1.5s, took %s", elapsed)
 	}
 }
 
