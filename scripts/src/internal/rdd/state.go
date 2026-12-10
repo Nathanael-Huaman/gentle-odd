@@ -35,8 +35,7 @@ func globalModePath() string {
 	return filepath.Join(profiles.GlobalStateDir(), "rdd-mode.json")
 }
 
-// RepoGitDir returns the clone-local git directory (e.g. .git) for cwd.
-func RepoGitDir(cwd string) (string, error) {
+func resolveGitDir(cwd, revParseFlag string) (string, error) {
 	if strings.TrimSpace(cwd) == "" {
 		var err error
 		cwd, err = os.Getwd()
@@ -44,14 +43,24 @@ func RepoGitDir(cwd string) (string, error) {
 			return "", err
 		}
 	}
-	dir, err := gitutil.RunGit(cwd, "rev-parse", "--git-dir")
+	dir, err := gitutil.RunGit(cwd, "rev-parse", revParseFlag)
 	if err != nil || dir == "" {
 		return "", fmt.Errorf("not inside a git repository: %w", err)
 	}
 	if filepath.IsAbs(dir) {
 		return filepath.Clean(dir), nil
 	}
-	return filepath.Join(cwd, dir), nil
+	return filepath.Clean(filepath.Join(cwd, dir)), nil
+}
+
+// RepoGitDir returns the clone-local git directory (e.g. .git) for cwd.
+func RepoGitDir(cwd string) (string, error) {
+	return resolveGitDir(cwd, "--git-dir")
+}
+
+// RepoGitCommonDir returns the shared git common directory (e.g. .git or the main repo .git for linked worktrees).
+func RepoGitCommonDir(cwd string) (string, error) {
+	return resolveGitDir(cwd, "--git-common-dir")
 }
 
 func repoModePath(cwd string) (string, error) {

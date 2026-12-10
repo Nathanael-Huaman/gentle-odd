@@ -62,6 +62,7 @@ type CompactV2Envelope struct {
 
 // Receipt represents a frozen RDD candidate lineage stored under .git/gentle-odd/receipts/.
 type Receipt struct {
+	Backend         string                `json:"backend,omitempty"`
 	LineageID       string                `json:"lineage_id"`
 	CreatedAt       string                `json:"created_at"`
 	Status          string                `json:"status"` // frozen | approved | correction_required | escalated | acknowledged
@@ -104,6 +105,7 @@ func Freeze(cwd, baseRef string, committedOnly bool, lenses []string, reason str
 		return nil, err
 	}
 	rec := &Receipt{
+		Backend:         BackendNative,
 		LineageID:       lid,
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 		Status:          "frozen",
@@ -393,7 +395,9 @@ func Acknowledge(cwd, lineageID string) (*Receipt, error) {
 
 // StatusReport summarizes current RDD mode, branch reviewed boundary, and receipts.
 type StatusReport struct {
-	Mode             RDDModeState `json:"mode"`
+	Backend          string           `json:"backend,omitempty"`
+	BackendState     *RDDBackendState `json:"backend_state,omitempty"`
+	Mode             RDDModeState     `json:"mode"`
 	Branch           string       `json:"branch,omitempty"`
 	ReviewedBoundary string       `json:"reviewed_boundary,omitempty"`
 	LatestReceipt    *Receipt     `json:"latest_receipt,omitempty"`
@@ -464,9 +468,12 @@ func loadAllReceipts(cwd string) []Receipt {
 
 // Status returns read-only RDD state for a repository (optionally scoped to one lineage).
 func Status(cwd, lineageID string) (*StatusReport, error) {
+	bs := ResolveBackend(cwd)
 	rep := &StatusReport{
-		Mode:     ResolveMode(cwd),
-		Receipts: []Receipt{},
+		Backend:      BackendNative,
+		BackendState: &bs,
+		Mode:         ResolveMode(cwd),
+		Receipts:     []Receipt{},
 	}
 	if branch, err := gitutil.RunGit(cwd, "symbolic-ref", "-q", "--short", "HEAD"); err == nil && branch != "" {
 		rep.Branch = branch
@@ -495,15 +502,18 @@ func Status(cwd, lineageID string) (*StatusReport, error) {
 // RunCLI handles `gentle-odd rdd ...` subcommands.
 func RunCLI(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: gentle-odd rdd <mode|status|assess|freeze|record-lens|ack>")
+		return fmt.Errorf("usage: gentle-odd rdd <mode|backend|status|assess|freeze|record-lens|ack>")
 	}
 	sub := args[0]
 	rest := args[1:]
 
 	switch sub {
 	case "-h", "--help", "help":
-		fmt.Println("usage: gentle-odd rdd <mode|status|assess|freeze|record-lens|ack> [flags]")
+		fmt.Println("usage: gentle-odd rdd <mode|backend|status|assess|freeze|record-lens|ack> [flags]")
 		return nil
+
+	case "backend":
+		return runBackendCLI(rest)
 
 	case "mode":
 		if len(rest) == 0 || rest[0] == "status" {
@@ -640,6 +650,60 @@ func RunCLI(args []string) error {
 	default:
 		return fmt.Errorf("unknown rdd subcommand %q", sub)
 	}
+}
+
+func runBackendCLI(rest []string) error {
+	if len(rest) == 0 || rest[0] == "status" || strings.HasPrefix(rest[0], "-") {
+		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
+			fmt.Println("usage: gentle-odd rdd backend [status] [--cwd <dir>] [--json]")
+			fmt.Println("       gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--json]")
+			return nil
+		}
+		fs := flag.NewFlagSet("rdd backend status", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "repository directory")
+		_ = fs.Bool("json", true, "json output")
+		parseArgs := rest
+		if len(rest) > 0 && rest[0] == "status" {
+			parseArgs = rest[1:]
+		}
+		if err := fs.Parse(parseArgs); err != nil {
+			return err
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("usage: gentle-odd rdd backend [status] [--cwd <dir>] [--json]")
+		}
+		return encodeJSON(ResolveBackend(resolveCWD(*cwd)))
+	}
+	if rest[0] == "set" {
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--json]")
+		}
+		fs := flag.NewFlagSet("rdd backend set", flag.ContinueOnError)
+		scope := fs.String("scope", "repo", "scope: repo or global")
+		cwd := fs.String("cwd", "", "repository directory")
+		_ = fs.Bool("json", true, "json output")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--json]")
+		}
+		backendVal := fs.Arg(0)
+		if restTail := fs.Args()[1:]; len(restTail) > 0 {
+			if err := fs.Parse(restTail); err != nil {
+				return err
+			}
+			if fs.NArg() > 0 {
+				return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--json]")
+			}
+		}
+		st, err := SetBackend(resolveCWD(*cwd), *scope, backendVal)
+		if err != nil {
+			return err
+		}
+		return encodeJSON(st)
+	}
+	return fmt.Errorf("usage: gentle-odd rdd backend <status|set> [--scope repo|global] [--cwd <dir>] [--json]")
 }
 
 func resolveCWD(cwd string) string {

@@ -26,6 +26,7 @@ type AssessOptions struct {
 
 // Assessment is the deterministic JSON result returned by `gentle-odd rdd assess`.
 type Assessment struct {
+	Backend           string   `json:"backend,omitempty"`
 	RDDMode           string   `json:"rdd_mode"`
 	RDDSource         string   `json:"rdd_source"`
 	HeadSHA           string   `json:"head_sha"`
@@ -201,6 +202,7 @@ func Assess(opts AssessOptions) (*Assessment, error) {
 	}
 
 	res := &Assessment{
+		Backend:         BackendNative,
 		RDDMode:         mode.Mode,
 		RDDSource:       mode.Source,
 		HeadSHA:         headSHA,
