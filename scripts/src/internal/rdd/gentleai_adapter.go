@@ -25,6 +25,8 @@ const (
 	gentleAIContractV2     = "gentle-ai.review-integration/v2"
 )
 
+var gentleAIModeTimeout = 5 * time.Second
+
 // ErrGentleAISandboxBlocked indicates that gentle-ai failed with an EPERM / permission denied
 // error touching ~/.gentle-ai or .git/gentle-ai inside a restricted sandbox.
 var ErrGentleAISandboxBlocked = errors.New("gentle-ai blocked by sandbox")
@@ -282,10 +284,17 @@ func isGentleAISandboxErr(err error, stdout, stderr string) bool {
 }
 
 func runGentleAI(bin, cwd string, stdin []byte, args ...string) ([]byte, error) {
+	return runGentleAIWithTimeout(bin, cwd, gentleAICommandTimeout, stdin, args...)
+}
+
+func runGentleAIWithTimeout(bin, cwd string, timeout time.Duration, stdin []byte, args ...string) ([]byte, error) {
 	if strings.TrimSpace(bin) == "" {
 		return nil, fmt.Errorf("gentle-ai binary path is empty")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), gentleAICommandTimeout)
+	if timeout <= 0 {
+		timeout = gentleAICommandTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -301,7 +310,7 @@ func runGentleAI(bin, cwd string, stdin []byte, args ...string) ([]byte, error) 
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("gentle-ai %s timed out after %s", strings.Join(args, " "), gentleAICommandTimeout)
+			return nil, fmt.Errorf("gentle-ai %s timed out after %s", strings.Join(args, " "), timeout)
 		}
 		if isGentleAISandboxErr(err, stdout.String(), stderr.String()) {
 			detail := strings.TrimSpace(stderr.String())
@@ -379,7 +388,7 @@ func parseGentleAIModeOutput(raw []byte) (RDDModeState, error) {
 
 func gentleAIResolveMode(bin, cwd string) (RDDModeState, error) {
 	cwd = resolveCWD(cwd)
-	out, err := runGentleAI(bin, cwd, nil, "review", "mode", "status", "--cwd", cwd, "--json")
+	out, err := runGentleAIWithTimeout(bin, cwd, gentleAIModeTimeout, nil, "review", "mode", "status", "--cwd", cwd, "--json")
 	if err != nil {
 		return RDDModeState{}, err
 	}
@@ -415,6 +424,9 @@ func gentleAISetMode(bin, cwd, scope, mode string) (RDDModeState, error) {
 }
 
 func resolveGentleAIRepoRefs(cwd, baseRef string, committedOnly bool) (headSHA, resolvedBase string, err error) {
+	if err := validateBaseRef(baseRef); err != nil {
+		return "", "", err
+	}
 	headSHA, err = gitutil.RunGit(cwd, "rev-parse", "HEAD")
 	if err != nil {
 		return "", "", fmt.Errorf("resolve HEAD: %w", err)
@@ -432,6 +444,9 @@ func resolveGentleAIRepoRefs(cwd, baseRef string, committedOnly bool) (headSHA, 
 			}
 		}
 	}
+	if err := validateBaseRef(resolvedBase); err != nil {
+		return "", "", err
+	}
 	return headSHA, resolvedBase, nil
 }
 
@@ -439,6 +454,9 @@ func gentleAIAssess(bin string, opts AssessOptions) (*Assessment, error) {
 	cwd := resolveCWD(opts.Cwd)
 	if opts.EscalateItem < 0 || opts.EscalateItem > 6 {
 		return nil, fmt.Errorf("escalate-item must be between 1 and 6")
+	}
+	if err := validateBaseRef(opts.BaseRef); err != nil {
+		return nil, err
 	}
 
 	mode, err := gentleAIResolveMode(bin, cwd)
@@ -480,6 +498,9 @@ func gentleAIAssess(bin string, opts AssessOptions) (*Assessment, error) {
 
 	out, err := runGentleAI(bin, cwd, nil, args...)
 	if err != nil && isUntrackedDeclarationErr(err) {
+		if !opts.CommittedOnly {
+			return nil, fmt.Errorf("untracked files exist in the working tree; refusing to silently exclude them without --committed-only (re-run with --committed-only or commit/stage untracked files first): %w", err)
+		}
 		inv, invRaw, invErr := resolveUntrackedInventory(bin, cwd, baseRef, opts.CommittedOnly)
 		if invErr != nil {
 			return nil, fmt.Errorf("%w (status fallback: %v)", err, invErr)
@@ -817,6 +838,13 @@ func loadGentleAISession(cwd, lineageID string) (*gentleAISession, string, error
 			}
 			continue
 		}
+		if sess.LineageID != lineageID {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("session lineage_id %q does not match filename stem %q", sess.LineageID, lineageID)
+				firstPath = cand
+			}
+			continue
+		}
 		if isFresherGentleAISession(&sess, modTime, best, bestMtime) {
 			sessCopy := sess
 			best = &sessCopy
@@ -854,9 +882,10 @@ func loadAllGentleAISessions(cwd string) []gentleAISession {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 				continue
 			}
+			stem := strings.TrimSuffix(e.Name(), ".json")
 			fullPath := filepath.Join(dir, e.Name())
 			sess, modTime, rErr := readGentleAISessionFile(fullPath)
-			if rErr != nil || validateGentleAILineageID(sess.LineageID) != nil {
+			if rErr != nil || validateGentleAILineageID(sess.LineageID) != nil || sess.LineageID != stem {
 				continue
 			}
 			prev, exists := seen[sess.LineageID]
@@ -1019,6 +1048,9 @@ func gentleAIFreeze(bin, cwd, baseRef string, committedOnly bool, lenses []strin
 	if escalateItem < 0 || escalateItem > 6 {
 		return nil, fmt.Errorf("escalate-item must be between 1 and 6")
 	}
+	if err := validateBaseRef(baseRef); err != nil {
+		return nil, err
+	}
 
 	cleanLenses := make([]string, 0, len(lenses))
 	mappedLenses := make([]string, 0, len(lenses))
@@ -1046,11 +1078,17 @@ func gentleAIFreeze(bin, cwd, baseRef string, committedOnly bool, lenses []strin
 
 	statusResp, err := queryGentleAIStatusTransition(bin, cwd, resolvedBase, committedOnly, "")
 	if err != nil {
+		if !committedOnly && isUntrackedDeclarationErr(err) {
+			return nil, fmt.Errorf("untracked files exist in the working tree; refusing to silently exclude them without --committed-only (re-run with --committed-only or commit/stage untracked files first): %w", err)
+		}
 		return nil, err
 	}
 
 	var untrackedInv string
-	if statusResp.NextTransition.ReasonCode == "intended_untracked_selection_required" {
+	if statusResp.NextTransition.ReasonCode == "intended_untracked_selection_required" || statusResp.Forecast.ReasonCode == "intended_untracked_selection_required" {
+		if !committedOnly {
+			return nil, fmt.Errorf("untracked files exist in the working tree; refusing to silently exclude them without --committed-only (re-run with --committed-only or commit/stage untracked files first)")
+		}
 		untrackedInv = extractUntrackedInventory(statusResp)
 		if untrackedInv == "" {
 			return nil, fmt.Errorf("gentle-ai requested untracked selection without eligible_untracked_inventory")
@@ -1074,9 +1112,16 @@ func gentleAIFreeze(bin, cwd, baseRef string, committedOnly bool, lenses []strin
 	targetEvidence := firstNonEmpty(execArgs["target-evidence"], binding["target-evidence"], binding["target_evidence"])
 	projection := firstNonEmpty(execArgs["projection"], binding["projection"])
 	argBaseRef := firstNonEmpty(execArgs["base-ref"], binding["base-ref"], binding["base_ref"], resolvedBase)
+	if err := validateBaseRef(argBaseRef); err != nil {
+		return nil, err
+	}
 	lineageArg := firstNonEmpty(execArgs["lineage"], binding["lineage"], binding["lineage_id"])
-	if inv := firstNonEmpty(execArgs["expected-untracked-inventory"], untrackedInv); inv != "" {
-		untrackedInv = inv
+	if committedOnly {
+		if inv := firstNonEmpty(execArgs["expected-untracked-inventory"], untrackedInv); inv != "" {
+			untrackedInv = inv
+		}
+	} else {
+		untrackedInv = ""
 	}
 
 	if target == "" || targetEvidence == "" || projection == "" || lineageArg == "" {
@@ -1097,7 +1142,7 @@ func gentleAIFreeze(bin, cwd, baseRef string, committedOnly bool, lenses []strin
 	if committedOnly {
 		startArgs = append(startArgs, "--committed-only")
 	}
-	if untrackedInv != "" {
+	if committedOnly && untrackedInv != "" {
 		startArgs = append(startArgs, "--untracked-scope", "exclude", "--expected-untracked-inventory", untrackedInv)
 	}
 	startArgs = append(startArgs,
@@ -1416,7 +1461,7 @@ func gentleAIAcknowledge(bin, cwd, lineageID string) (*Receipt, error) {
 	if err := json.Unmarshal(ackOut, &resp); err != nil {
 		return nil, fmt.Errorf("parse gentle-ai acknowledge-approved JSON: %w\nraw: %s", err, strings.TrimSpace(string(ackOut)))
 	}
-	if resp.Action != "acknowledged" && resp.Authority != "burned" {
+	if resp.Action != "acknowledged" || (resp.Authority != "" && resp.Authority != "burned") {
 		return nil, fmt.Errorf("unexpected gentle-ai acknowledge response: action=%q authority=%q", resp.Action, resp.Authority)
 	}
 

@@ -3,6 +3,7 @@ package rdd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -166,13 +167,13 @@ func TestBackendPrecedenceRepoGlobalDefault(t *testing.T) {
 	repo := t.TempDir()
 	gitExec(t, repo, "init", "-b", "main")
 
-	// Global native overrides default auto even when compatible gentle-ai is present
+	// Global native overrides default auto without probing gentle-ai
 	st, err := SetBackend(repo, "global", BackendNative)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Configured != BackendNative || st.Effective != BackendNative || st.Source != "global" || !st.Available {
-		t.Fatalf("expected global native override with available=true, got %+v", st)
+	if st.Configured != BackendNative || st.Effective != BackendNative || st.Source != "global" || st.Available || st.Binary != "" {
+		t.Fatalf("expected global native override to skip probe (available=false, binary=\"\"), got %+v", st)
 	}
 	if info, sErr := os.Stat(filepath.Join(stateDir, "rdd-backend.json")); sErr != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 global rdd-backend.json, err=%v", sErr)
@@ -441,5 +442,106 @@ func TestProbeGentleAIHookAndNonRepoBehavior(t *testing.T) {
 	st = ResolveBackend(nonRepo)
 	if st.Effective != BackendGentleAI || !st.Available || st.Binary != "/mock/gentle-ai" || st.GentleAIVersion != "5.2.0" {
 		t.Fatalf("expected injected probe hook to drive ResolveBackend, got %+v", st)
+	}
+}
+
+func TestBackendNativeSkipsProbeHook(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearProbeCacheForTest()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+
+	if _, err := SetBackend(repo, "repo", BackendNative); err != nil {
+		t.Fatal(err)
+	}
+
+	probeCalls := 0
+	SetProbeHookForTest(func() ProbeResult {
+		probeCalls++
+		return ProbeResult{
+			Binary:    "/mock/gentle-ai",
+			Version:   "5.2.0",
+			Available: true,
+		}
+	})
+	t.Cleanup(func() { SetProbeHookForTest(nil) })
+
+	st := ResolveBackend(repo)
+	if probeCalls != 0 {
+		t.Fatalf("expected ProbeGentleAI not to be called when native is forced, got %d calls", probeCalls)
+	}
+	if st.Configured != BackendNative || st.Effective != BackendNative || st.Available {
+		t.Fatalf("expected forced native state, got %+v", st)
+	}
+}
+
+func TestBackendSandboxBlockedFailsClosedInAutoAndExplicit(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearProbeCacheForTest()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+
+	binDir := t.TempDir()
+	blockedBin := filepath.Join(binDir, "gentle-ai-blocked")
+	script := "#!/bin/sh\n" +
+		"echo 'open /Users/test/.gentle-ai/state.json: operation not permitted' >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(blockedBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", blockedBin)
+
+	probe := ProbeGentleAI()
+	if probe.Available || !probe.SandboxBlocked || !strings.Contains(probe.Reason, "operation not permitted") {
+		t.Fatalf("expected ProbeGentleAI to mark SandboxBlocked=true and capture stderr reason, got %+v", probe)
+	}
+
+	// Default auto mode must fail closed with ErrGentleAISandboxBlocked (never fall back to native)
+	st := ResolveBackend(repo)
+	if st.Effective != BackendGentleAI || st.Available || !st.SandboxBlocked {
+		t.Fatalf("expected auto resolution when sandbox-blocked to stay fail-closed (effective=gentle-ai, available=false, sandbox_blocked=true), got %+v", st)
+	}
+	if _, err := RequireGentleAIBackend(repo); !errors.Is(err, ErrGentleAISandboxBlocked) {
+		t.Fatalf("expected RequireGentleAIBackend in auto mode to return ErrGentleAISandboxBlocked, got %v", err)
+	}
+
+	// Explicit gentle-ai mode must also fail closed with ErrGentleAISandboxBlocked
+	if _, err := SetBackend(repo, "repo", BackendGentleAI); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RequireGentleAIBackend(repo); !errors.Is(err, ErrGentleAISandboxBlocked) {
+		t.Fatalf("expected RequireGentleAIBackend in explicit gentle-ai mode to return ErrGentleAISandboxBlocked, got %v", err)
+	}
+
+	// Permission denied variant and non-sandbox stderr propagation
+	clearProbeCacheForTest()
+	permDeniedBin := filepath.Join(binDir, "gentle-ai-eperm2")
+	if err := os.WriteFile(permDeniedBin, []byte("#!/bin/sh\necho 'permission denied accessing .git/gentle-ai' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", permDeniedBin)
+	if _, err := SetBackend(repo, "repo", BackendAuto); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RequireGentleAIBackend(repo); !errors.Is(err, ErrGentleAISandboxBlocked) {
+		t.Fatalf("expected permission denied to return ErrGentleAISandboxBlocked in auto mode, got %v", err)
+	}
+
+	// Non-sandbox failure still falls back to native in auto mode, while preserving stderr in Reason
+	clearProbeCacheForTest()
+	otherFailBin := filepath.Join(binDir, "gentle-ai-fail")
+	if err := os.WriteFile(otherFailBin, []byte("#!/bin/sh\necho 'boom-stderr-detail' >&2\nexit 2\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", otherFailBin)
+	probeOther := ProbeGentleAI()
+	if probeOther.SandboxBlocked || !strings.Contains(probeOther.Reason, "boom-stderr-detail") {
+		t.Fatalf("expected non-sandbox probe failure to keep SandboxBlocked=false and include stderr in Reason, got %+v", probeOther)
+	}
+	stOther, err := RequireGentleAIBackend(repo)
+	if err != nil || stOther.Effective != BackendNative {
+		t.Fatalf("expected non-sandbox failure in auto mode to fall back to native, got %+v err=%v", stOther, err)
 	}
 }

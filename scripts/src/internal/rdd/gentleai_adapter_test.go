@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTranslateCompactV2ToGentleAI(t *testing.T) {
@@ -704,6 +705,263 @@ func TestGentleAIBidirectionalE2E(t *testing.T) {
 	}
 	if assess2.ReviewDue || assess2.ReviewDueReason != "already_reviewed" {
 		t.Fatalf("Dir2 expected ReviewDue=false and ReviewDueReason=already_reviewed, got %+v", assess2)
+	}
+}
+
+func TestGentleAIStrictAckValidation(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	binDir := t.TempDir()
+	mockAckBin := filepath.Join(binDir, "gentle-ai-ack")
+	script := `#!/bin/sh
+if [ -z "${MOCK_ACK_JSON:-}" ]; then
+  printf '{}\n'
+else
+  printf '%s\n' "$MOCK_ACK_JSON"
+fi
+`
+	if err := os.WriteFile(mockAckBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	writeApprovedSession := func(lineageID string) {
+		sess := &gentleAISession{
+			LineageID:           lineageID,
+			TargetIdentity:      "target-1",
+			Status:              "approved",
+			CreatedAt:           "2026-12-10T15:00:00Z",
+			Lenses:              []string{"review-risk"},
+			RecordedLenses:      map[string]LensResult{},
+			AckTarget:           "target-1",
+			AckExpectedRevision: "rev-1",
+			AckToken:            "tok-1",
+		}
+		if _, err := saveGentleAISession(repo, sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Wrong action even with authority=burned must fail
+	writeApprovedSession("review-1111111111111111")
+	t.Setenv("MOCK_ACK_JSON", `{"action":"rejected","authority":"burned"}`)
+	if _, err := gentleAIAcknowledge(mockAckBin, repo, "review-1111111111111111"); err == nil {
+		t.Fatal("expected ack with action=rejected and authority=burned to fail")
+	}
+
+	// Wrong authority (non-empty and not burned) even with action=acknowledged must fail
+	writeApprovedSession("review-2222222222222222")
+	t.Setenv("MOCK_ACK_JSON", `{"action":"acknowledged","authority":"active"}`)
+	if _, err := gentleAIAcknowledge(mockAckBin, repo, "review-2222222222222222"); err == nil {
+		t.Fatal("expected ack with action=acknowledged and authority=active to fail")
+	}
+
+	// action=acknowledged with empty authority is accepted
+	writeApprovedSession("review-3333333333333333")
+	t.Setenv("MOCK_ACK_JSON", `{"action":"acknowledged","authority":""}`)
+	if rec, err := gentleAIAcknowledge(mockAckBin, repo, "review-3333333333333333"); err != nil || rec.Status != "acknowledged" {
+		t.Fatalf("expected ack with action=acknowledged and empty authority to succeed, got %+v err=%v", rec, err)
+	}
+
+	// action=acknowledged with authority=burned is accepted
+	writeApprovedSession("review-4444444444444444")
+	t.Setenv("MOCK_ACK_JSON", `{"action":"acknowledged","authority":"burned"}`)
+	if rec, err := gentleAIAcknowledge(mockAckBin, repo, "review-4444444444444444"); err != nil || rec.Status != "acknowledged" {
+		t.Fatalf("expected ack with action=acknowledged and authority=burned to succeed, got %+v err=%v", rec, err)
+	}
+}
+
+func TestGentleAIUntrackedRequiresCommittedOnly(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "untracked.log")
+	mockBin := filepath.Join(binDir, "gentle-ai-untracked")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> ` + shellSingleQuote(logFile) + `
+sub="${1:-}"
+action="${2:-}"
+case "$sub:$action" in
+  review:mode)
+    printf '{"status":{"effective":"on","source":"default"}}\n'
+    ;;
+  review:assess)
+    for a in "$@"; do
+      if [ "$a" = "--untracked-scope" ]; then
+        printf '{"schema":"gentle-ai.review-assessment/v1","risk":"low","review_due":false,"review_due_reason":"low","changed_paths":[],"changed_lines":0,"reasons":[],"candidate":{"kind":"committed","consumed":false,"target_identity":"t1"}}\n'
+        exit 0
+      fi
+    done
+    echo "error: intended_untracked_selection_required: untracked files require an explicit declaration" >&2
+    exit 1
+    ;;
+  review:status)
+    for a in "$@"; do
+      if [ "$a" = "--untracked-scope" ]; then
+        printf '{"action":"proceed","next_transition":{"action":"review.start","reason_code":"ready","execute":{"arguments":{"target":"t1","target-evidence":"ev1","projection":"committed_range","base-ref":"HEAD","lineage":"review-1122334455667788"}}}}\n'
+        exit 0
+      fi
+    done
+    printf '{"action":"stop","eligible_untracked_inventory":"inv-abc123","next_transition":{"action":"stop","reason_code":"intended_untracked_selection_required","eligible_untracked_inventory":"inv-abc123"}}\n'
+    ;;
+  review:start)
+    printf '{"schema":"gentle-ai.review-start/v4","lineage_id":"review-1122334455667788","selected_lenses":["risk"],"artifact_subjects":[{"lens":"risk","selected_order":1,"subject_hash":"sub-1"}],"changed_path_manifest":[],"repository_context":{"handle":"rctx","revision":"rev1","target_identity":"t1"}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// committedOnly=false must NOT silently exclude untracked files
+	_, err := gentleAIAssess(mockBin, AssessOptions{Cwd: repo, CommittedOnly: false})
+	if err == nil || !strings.Contains(err.Error(), "--committed-only") {
+		t.Fatalf("expected gentleAIAssess(CommittedOnly=false) to reject untracked auto-exclusion with --committed-only hint, got %v", err)
+	}
+	_, err = gentleAIFreeze(mockBin, repo, "", false, []string{"review-risk"}, "test untracked", 0, "")
+	if err == nil || !strings.Contains(err.Error(), "--committed-only") {
+		t.Fatalf("expected gentleAIFreeze(committedOnly=false) to reject untracked auto-exclusion with --committed-only hint, got %v", err)
+	}
+	logRaw, _ := os.ReadFile(logFile)
+	if strings.Contains(string(logRaw), "--untracked-scope") {
+		t.Fatalf("expected no --untracked-scope exclude call when committedOnly=false, log:\n%s", string(logRaw))
+	}
+
+	// committedOnly=true still auto-excludes untracked files as expected
+	if _, err := gentleAIAssess(mockBin, AssessOptions{Cwd: repo, CommittedOnly: true}); err != nil {
+		t.Fatalf("expected gentleAIAssess(CommittedOnly=true) to auto-exclude untracked files, got %v", err)
+	}
+	if _, err := gentleAIFreeze(mockBin, repo, "", true, []string{"review-risk"}, "test untracked committed", 0, ""); err != nil {
+		t.Fatalf("expected gentleAIFreeze(committedOnly=true) to auto-exclude untracked files, got %v", err)
+	}
+}
+
+func TestGentleAISessionFilenameMismatchIgnored(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	sdir, err := gentleAISessionsDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid matching session
+	matching := &gentleAISession{
+		LineageID:      "review-1111111111111111",
+		Status:         "frozen",
+		CreatedAt:      "2026-12-10T15:00:00Z",
+		Lenses:         []string{"review-risk"},
+		RecordedLenses: map[string]LensResult{},
+	}
+	if _, err := saveGentleAISession(repo, matching); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mismatched file: filename stem != JSON lineage_id
+	mismatched := &gentleAISession{
+		LineageID:      "review-2222222222222222",
+		Status:         "acknowledged",
+		CreatedAt:      "2026-12-10T16:00:00Z",
+		Lenses:         []string{"review-risk"},
+		RecordedLenses: map[string]LensResult{},
+	}
+	raw, _ := json.Marshal(mismatched)
+	if err := os.WriteFile(filepath.Join(sdir, "review-9999999999999999.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions := loadAllGentleAISessions(repo)
+	if len(sessions) != 1 || sessions[0].LineageID != "review-1111111111111111" {
+		t.Fatalf("expected only matching session to be admitted, got %+v", sessions)
+	}
+}
+
+func TestBaseRefOptionInjectionRejected(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearProbeCacheForTest()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	if _, err := SetBackend(repo, "repo", BackendNative); err != nil {
+		t.Fatal(err)
+	}
+
+	badRefs := []string{"-n", "--output=/tmp/pwn", " --exec=sh"}
+	for _, ref := range badRefs {
+		if _, err := Assess(AssessOptions{Cwd: repo, BaseRef: ref}); err == nil {
+			t.Errorf("expected native Assess to reject baseRef %q", ref)
+		}
+		if _, _, _, _, _, err := computeCandidateSnapshot(repo, ref, false); err == nil {
+			t.Errorf("expected computeCandidateSnapshot to reject baseRef %q", ref)
+		}
+		if _, err := Freeze(repo, ref, false, []string{"review-risk"}, "test"); err == nil {
+			t.Errorf("expected Freeze to reject baseRef %q", ref)
+		}
+	}
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "baseref.log")
+	mockBin := writeFullMockGentleAI(t, binDir, logFile)
+	for _, ref := range badRefs {
+		if _, err := gentleAIAssess(mockBin, AssessOptions{Cwd: repo, BaseRef: ref}); err == nil {
+			t.Errorf("expected gentleAIAssess to reject baseRef %q", ref)
+		}
+		if _, err := gentleAIFreeze(mockBin, repo, ref, false, []string{"review-risk"}, "test", 0, ""); err == nil {
+			t.Errorf("expected gentleAIFreeze to reject baseRef %q", ref)
+		}
+	}
+}
+
+func TestGentleAIResolveModeBoundedTimeout(t *testing.T) {
+	if gentleAIModeTimeout != 5*time.Second {
+		t.Fatalf("expected gentleAIModeTimeout to default to 5s, got %s", gentleAIModeTimeout)
+	}
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+
+	binDir := t.TempDir()
+	hangBin := filepath.Join(binDir, "gentle-ai-hang")
+	if err := os.WriteFile(hangBin, []byte("#!/bin/sh\nsleep 2\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	prev := gentleAIModeTimeout
+	gentleAIModeTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { gentleAIModeTimeout = prev })
+
+	start := time.Now()
+	_, err := gentleAIResolveMode(hangBin, repo)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected gentleAIResolveMode to time out, got %v", err)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected bounded timeout under 1.5s, took %s", elapsed)
 	}
 }
 

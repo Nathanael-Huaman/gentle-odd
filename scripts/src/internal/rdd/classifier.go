@@ -53,7 +53,18 @@ var (
 	deliveryRiskRe  = regexp.MustCompile(`(?i)(^\.github/workflows/|dockerfile|docker-compose|makefile|release|deploy|install|package\.json|go\.mod|cargo\.toml|pyproject\.toml)`)
 )
 
+func validateBaseRef(baseRef string) error {
+	trimmed := strings.TrimSpace(baseRef)
+	if strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("invalid base-ref %q: must not start with '-'", trimmed)
+	}
+	return nil
+}
+
 func computeCandidateSnapshot(cwd, baseRef string, committedOnly bool) (headSHA, resolvedBase string, files []string, authoredLines int, diffHash string, err error) {
+	if err := validateBaseRef(baseRef); err != nil {
+		return "", "", nil, 0, "", err
+	}
 	headSHA, err = gitutil.RunGit(cwd, "rev-parse", "HEAD")
 	if err != nil {
 		return "", "", nil, 0, "", fmt.Errorf("resolve HEAD: %w", err)
@@ -78,6 +89,9 @@ func computeCandidateSnapshot(cwd, baseRef string, committedOnly bool) (headSHA,
 				resolvedBase = parent
 			}
 		}
+	}
+	if err := validateBaseRef(resolvedBase); err != nil {
+		return "", "", nil, 0, "", err
 	}
 
 	var diffArgs []string
@@ -193,6 +207,9 @@ func Assess(opts AssessOptions) (*Assessment, error) {
 	}
 	if opts.EscalateItem < 0 || opts.EscalateItem > 6 {
 		return nil, fmt.Errorf("escalate-item must be between 1 and 6")
+	}
+	if err := validateBaseRef(opts.BaseRef); err != nil {
+		return nil, err
 	}
 
 	be, useGentleAI, err := resolveEffectiveBackend(cwd)

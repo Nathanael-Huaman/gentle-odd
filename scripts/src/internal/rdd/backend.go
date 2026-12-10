@@ -32,15 +32,17 @@ type RDDBackendState struct {
 	Binary          string `json:"binary,omitempty"`            // resolved path to gentle-ai if detected
 	GentleAIVersion string `json:"gentle_ai_version,omitempty"` // version from gentle-ai review capabilities if probed
 	Available       bool   `json:"available"`                   // whether compatible gentle-ai CLI was found
+	SandboxBlocked  bool   `json:"sandbox_blocked,omitempty"`   // true if gentle-ai was found but blocked by sandbox EPERM
 	Reason          string `json:"reason,omitempty"`            // short explanation
 }
 
 // ProbeResult captures the outcome of detecting and verifying the external gentle-ai CLI.
 type ProbeResult struct {
-	Binary    string
-	Version   string
-	Available bool
-	Reason    string
+	Binary         string
+	Version        string
+	Available      bool
+	SandboxBlocked bool
+	Reason         string
 }
 
 type backendFile struct {
@@ -189,6 +191,14 @@ func ProbeGentleAI() ProbeResult {
 	return res
 }
 
+func isProbeSandboxPermErr(err error, stdout, stderr string) bool {
+	combined := strings.ToLower(stderr + "\n" + stdout)
+	if err != nil {
+		combined += "\n" + strings.ToLower(err.Error())
+	}
+	return strings.Contains(combined, "operation not permitted") || strings.Contains(combined, "permission denied")
+}
+
 func probeBinaryCapabilities(bin string) ProbeResult {
 	ctx, cancel := context.WithTimeout(context.Background(), gentleAIProbeTimout)
 	defer cancel()
@@ -206,10 +216,24 @@ func probeBinaryCapabilities(bin string) ProbeResult {
 				Reason:    "gentle-ai capabilities check timed out",
 			}
 		}
+		stdDetail := firstNonEmpty(strings.TrimSpace(stderr.String()), strings.TrimSpace(stdout.String()))
+		if isProbeSandboxPermErr(err, stdout.String(), stderr.String()) {
+			detail := firstNonEmpty(stdDetail, err.Error())
+			return ProbeResult{
+				Binary:         bin,
+				Available:      false,
+				SandboxBlocked: true,
+				Reason:         fmt.Sprintf("gentle-ai capabilities check blocked by sandbox: %s", detail),
+			}
+		}
+		reason := fmt.Sprintf("gentle-ai capabilities check failed: %v", err)
+		if stdDetail != "" {
+			reason = fmt.Sprintf("gentle-ai capabilities check failed: %v (%s)", err, stdDetail)
+		}
 		return ProbeResult{
 			Binary:    bin,
 			Available: false,
-			Reason:    fmt.Sprintf("gentle-ai capabilities check failed: %v", err),
+			Reason:    reason,
 		}
 	}
 
@@ -269,6 +293,15 @@ func ResolveBackend(cwd string) RDDBackendState {
 		source = "global"
 	}
 
+	if configured == BackendNative {
+		return RDDBackendState{
+			Configured: BackendNative,
+			Effective:  BackendNative,
+			Source:     source,
+			Reason:     "forced native",
+		}
+	}
+
 	probe := ProbeGentleAI()
 	st := RDDBackendState{
 		Configured:      configured,
@@ -276,12 +309,10 @@ func ResolveBackend(cwd string) RDDBackendState {
 		Binary:          probe.Binary,
 		GentleAIVersion: probe.Version,
 		Available:       probe.Available,
+		SandboxBlocked:  probe.SandboxBlocked,
 	}
 
 	switch configured {
-	case BackendNative:
-		st.Effective = BackendNative
-		st.Reason = "forced native"
 	case BackendGentleAI:
 		st.Effective = BackendGentleAI
 		if probe.Available {
@@ -297,6 +328,9 @@ func ResolveBackend(cwd string) RDDBackendState {
 			} else {
 				st.Reason = "detected compatible gentle-ai on PATH"
 			}
+		} else if probe.SandboxBlocked {
+			st.Effective = BackendGentleAI
+			st.Reason = probe.Reason
 		} else {
 			st.Effective = BackendNative
 			if probe.Binary == "" {
@@ -340,9 +374,15 @@ func SetBackend(cwd, scope, backend string) (RDDBackendState, error) {
 }
 
 // RequireGentleAIBackend resolves the RDD backend and fails closed when configured explicitly
-// to gentle-ai without a compatible gentle-ai binary.
+// to gentle-ai without a compatible gentle-ai binary, or when a detected gentle-ai binary is blocked by sandbox.
 func RequireGentleAIBackend(cwd string) (RDDBackendState, error) {
 	st := ResolveBackend(cwd)
+	if st.SandboxBlocked {
+		return st, fmt.Errorf(
+			"%w: gentle-ai binary %q blocked by sandbox (%s); re-run with BypassSandbox: true or switch with 'gentle-odd rdd backend set native'",
+			ErrGentleAISandboxBlocked, st.Binary, st.Reason,
+		)
+	}
 	if st.Configured == BackendGentleAI && !st.Available {
 		scopeHint := st.Source
 		if scopeHint != "repo" && scopeHint != "global" {
