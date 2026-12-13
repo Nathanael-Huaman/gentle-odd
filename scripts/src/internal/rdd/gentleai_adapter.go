@@ -1887,24 +1887,56 @@ func gentleAIReclaim(bin, cwd string, opts MaintenanceOptions) (json.RawMessage,
 	return json.RawMessage(bytes.TrimSpace(out)), nil
 }
 
+// trimmedMaintenanceOpts returns a copy of opts with the user-supplied
+// string fields trimmed. Callers validate the RAW values first (rejecting
+// CR/LF/NUL anywhere, including edges TrimSpace would strip); the trimmed
+// copy is then used for BOTH the CLI flags and the authorization envelope
+// so the two can never diverge on leading/trailing spaces.
+func trimmedMaintenanceOpts(opts MaintenanceOptions) MaintenanceOptions {
+	opts.Lineage = strings.TrimSpace(opts.Lineage)
+	opts.Actor = strings.TrimSpace(opts.Actor)
+	opts.Reason = strings.TrimSpace(opts.Reason)
+	opts.SuccessorLineage = strings.TrimSpace(opts.SuccessorLineage)
+	opts.ExpectedPredecessorRevision = strings.TrimSpace(opts.ExpectedPredecessorRevision)
+	opts.ExpectedRevision = strings.TrimSpace(opts.ExpectedRevision)
+	opts.SnapshotIdentity = strings.TrimSpace(opts.SnapshotIdentity)
+	opts.BaseRef = strings.TrimSpace(opts.BaseRef)
+	trimmed := make([]string, len(opts.CapturedLensResults))
+	for i, v := range opts.CapturedLensResults {
+		trimmed[i] = strings.TrimSpace(v)
+	}
+	opts.CapturedLensResults = trimmed
+	return opts
+}
+
 func gentleAIRecover(bin, cwd string, opts MaintenanceOptions) (json.RawMessage, error) {
 	if err := validateMaintenanceCommon("recover", opts); err != nil {
 		return nil, err
 	}
-	if err := validateGentleAILineageID(opts.Lineage); err != nil {
+	// Validate the RAW predecessor revision BEFORE TrimSpace (and before any
+	// gentle-ai invocation): a leading/trailing CR/LF would otherwise be
+	// stripped and slip into the newline-delimited recovery envelope.
+	if err := validateNoOptionInjection("expected-predecessor-revision", opts.ExpectedPredecessorRevision); err != nil {
 		return nil, err
 	}
 	if err := validateNoOptionInjection("successor-lineage", opts.SuccessorLineage); err != nil {
 		return nil, err
 	}
-	if err := validateGentleAILineageID(opts.SuccessorLineage); err != nil {
+	// Validate the trimmed lineage/successor: raw CR/LF/NUL were already
+	// rejected above (validateMaintenanceCommon / successor check), so a
+	// padded-but-clean " review-... " is valid and must not fail the regex.
+	trimmed := trimmedMaintenanceOpts(opts)
+	if err := validateGentleAILineageID(trimmed.Lineage); err != nil {
+		return nil, err
+	}
+	if err := validateGentleAILineageID(trimmed.SuccessorLineage); err != nil {
 		return nil, err
 	}
 	// Read fresh status first (fail-closed): recover requires the provider's
 	// own disposition + target identity + predecessor revision. Never invent.
-	statusResp, err := queryGentleAIStatusSurface(bin, cwd, opts.Lineage)
+	statusResp, err := queryGentleAIStatusSurface(bin, cwd, trimmed.Lineage)
 	if err != nil {
-		return nil, fmt.Errorf("rdd recover requires fresh gentle-ai status for lineage %s: %w", opts.Lineage, err)
+		return nil, fmt.Errorf("rdd recover requires fresh gentle-ai status for lineage %s: %w", trimmed.Lineage, err)
 	}
 	disposition := strings.TrimSpace(opts.Disposition)
 	if statusResp.ActionDisposition != "" {
@@ -1921,20 +1953,14 @@ func gentleAIRecover(bin, cwd string, opts MaintenanceOptions) (json.RawMessage,
 	default:
 		return nil, fmt.Errorf("rdd recover disposition %q is invalid (scope_changed|invalidated|escalated)", disposition)
 	}
-	predecessorRevision := strings.TrimSpace(opts.ExpectedPredecessorRevision)
-	if predecessorRevision == "" {
-		return nil, fmt.Errorf("rdd recover requires --expected-predecessor-revision (read it from gentle-ai review status --lineage %s); never invented", opts.Lineage)
-	}
-	if err := validateNoOptionInjection("expected-predecessor-revision", predecessorRevision); err != nil {
-		return nil, err
-	}
+	predecessorRevision := trimmed.ExpectedPredecessorRevision
 	args := []string{"review", "recover", "--cwd", cwd,
-		"--predecessor-lineage", opts.Lineage,
+		"--predecessor-lineage", trimmed.Lineage,
 		"--expected-predecessor-revision", predecessorRevision,
-		"--successor-lineage", opts.SuccessorLineage,
+		"--successor-lineage", trimmed.SuccessorLineage,
 		"--disposition", disposition,
-		"--actor", opts.Actor,
-		"--reason", opts.Reason,
+		"--actor", trimmed.Actor,
+		"--reason", trimmed.Reason,
 	}
 	// --base-ref and --committed-only are a strict pair: either without the
 	// other fails closed (never auto-added, never silently dropped).
@@ -1952,7 +1978,7 @@ func gentleAIRecover(bin, cwd string, opts MaintenanceOptions) (json.RawMessage,
 		args = append(args, "--base-ref", opts.BaseRef, "--committed-only")
 	}
 	if statusResp.TargetIdentityForRecover() != "" {
-		auth := nativeReviewRecoverAuthorization(opts, predecessorRevision, statusResp.TargetIdentityForRecover())
+		auth := nativeReviewRecoverAuthorization(trimmedMaintenanceOpts(opts), predecessorRevision, statusResp.TargetIdentityForRecover())
 		args = append(args, "--maintainer-authorization", auth)
 	}
 	out, err := runGentleAI(bin, cwd, nil, args...)
@@ -1980,7 +2006,7 @@ func (r *gentleAIStatusResponse) TargetIdentityForRecover() string {
 func nativeReviewRecoverAuthorization(opts MaintenanceOptions, predecessorRevision, targetIdentity string) string {
 	return strings.Join([]string{
 		"gentle-ai.review-recovery-authorization/v1",
-		"predecessor_lineage=" + opts.Lineage,
+		"predecessor_lineage=" + strings.TrimSpace(opts.Lineage),
 		"predecessor_revision=" + predecessorRevision,
 		"target_identity=" + targetIdentity,
 		"actor=" + strings.TrimSpace(opts.Actor),
@@ -1992,10 +2018,11 @@ func gentleAIAbandon(bin, cwd string, opts MaintenanceOptions) (json.RawMessage,
 	if err := validateMaintenanceCommon("abandon", opts); err != nil {
 		return nil, err
 	}
-	if opts.Reason != "operator_disposition" && opts.Reason != "retired_schema" {
-		return nil, fmt.Errorf("rdd abandon --reason must be operator_disposition or retired_schema (got %q)", opts.Reason)
+	trimmed := trimmedMaintenanceOpts(opts)
+	if trimmed.Reason != "operator_disposition" && trimmed.Reason != "retired_schema" {
+		return nil, fmt.Errorf("rdd abandon --reason must be operator_disposition or retired_schema (got %q)", trimmed.Reason)
 	}
-	if err := validateGentleAILineageID(opts.Lineage); err != nil {
+	if err := validateGentleAILineageID(trimmed.Lineage); err != nil {
 		return nil, err
 	}
 	// Abandon needs the exact maintainer binding derived from fresh plain
@@ -2019,11 +2046,11 @@ func gentleAIAbandon(bin, cwd string, opts MaintenanceOptions) (json.RawMessage,
 	}
 	// Validate-then-trim the envelope fields so no stray whitespace survives
 	// into the authorization payload or the verb arguments.
-	expectedRevision := strings.TrimSpace(opts.ExpectedRevision)
-	snapshotIdentity := strings.TrimSpace(opts.SnapshotIdentity)
-	captured := append([]string(nil), opts.CapturedLensResults...)
-	auth := nativeReviewAbandonAuthorization(opts.Lineage, expectedRevision, snapshotIdentity, opts.Reason, captured, opts.FindingsPresent, opts.Actor)
-	out, err := runGentleAI(bin, cwd, nil, "review", "abandon", "--cwd", cwd, "--lineage", opts.Lineage, "--expected-revision", expectedRevision, "--actor", opts.Actor, "--reason", opts.Reason, "--maintainer-authorization", auth)
+	expectedRevision := trimmed.ExpectedRevision
+	snapshotIdentity := trimmed.SnapshotIdentity
+	captured := trimmed.CapturedLensResults
+	auth := nativeReviewAbandonAuthorization(trimmed.Lineage, expectedRevision, snapshotIdentity, trimmed.Reason, captured, opts.FindingsPresent, trimmed.Actor)
+	out, err := runGentleAI(bin, cwd, nil, "review", "abandon", "--cwd", cwd, "--lineage", trimmed.Lineage, "--expected-revision", expectedRevision, "--actor", trimmed.Actor, "--reason", trimmed.Reason, "--maintainer-authorization", auth)
 	if err != nil {
 		return nil, err
 	}

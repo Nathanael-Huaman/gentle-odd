@@ -296,7 +296,11 @@ func rddDeliveryAdvisory(cwd, cmdLine string) string {
 	seen := map[string]bool{}
 	var dirs []string
 	for _, m := range matches {
-		dir := resolveDeliveryTargetDir(cwd, m.TargetDirs)
+		// guard flattens its internal target into the exported fields; the
+		// resolver re-applies git precedence (-C chain, then --git-dir over
+		// --work-tree) from those fields.
+		target := &deliveryTarget{changeDirs: m.ChangeDirs, gitDir: m.GitDir, workTree: m.WorkTree}
+		dir := resolveDeliveryTargetDir(cwd, target)
 		if dir == "" {
 			dir = cwd
 		}
@@ -313,29 +317,76 @@ func rddDeliveryAdvisory(cwd, cmdLine string) string {
 	return ""
 }
 
-// resolveDeliveryTargetDir resolves raw -C / --work-tree / --git-dir values
-// (already order-preserving; --git-dir values pre-normalized to the repo dir)
-// against cwd. Relative entries chain in order: each resolves against the
-// previous target. Returns "" when no target is declared.
-func resolveDeliveryTargetDir(cwd string, targets []string) string {
-	base := cwd
+// deliveryTarget mirrors guard's separated git directory flags for one
+// delivery invocation: -C dirs apply sequentially from cwd; --git-dir
+// (raw here; normalized to the repo dir by the resolver) takes precedence
+// over --work-tree.
+type deliveryTarget struct {
+	changeDirs []string
+	gitDir     string
+	workTree   string
+}
+
+// gitDirRepoDir normalizes a raw --git-dir value to its repo (parent) dir:
+// ALL trailing slashes are trimmed, then a trailing ".git" segment is
+// stripped, so "sub/.git" -> "sub", "repo/.git///" -> "repo", and
+// "/.git" -> "/". Mirrors guard.gitDirTarget (unexported there).
+func gitDirRepoDir(dir string) string {
+	clean := strings.TrimRight(dir, "/")
+	if clean == "" {
+		return dir
+	}
+	if clean == ".git" {
+		return "."
+	}
+	if strings.HasSuffix(clean, "/.git") {
+		parent := strings.TrimSuffix(clean, "/.git")
+		if parent == "" {
+			return "/"
+		}
+		return parent
+	}
+	return clean
+}
+
+// resolveDeliveryTargetDir applies a delivery target against cwd with git
+// semantics: -C dirs resolve sequentially from cwd to the effective working
+// dir; then --git-dir (relative to the effective working dir) wins over
+// --work-tree, which itself resolves relative to the effective working
+// dir; with neither, the effective working dir is the target. Returns ""
+// when no target is declared at all.
+func resolveDeliveryTargetDir(cwd string, target *deliveryTarget) string {
+	if target == nil {
+		return ""
+	}
+	resolve := func(base, p string) string {
+		p = strings.TrimSpace(p)
+		if filepath.IsAbs(p) {
+			return filepath.Clean(p)
+		}
+		return filepath.Join(base, p)
+	}
+	effective := cwd
 	hasTarget := false
-	for _, t := range targets {
-		t = strings.TrimSpace(t)
-		if t == "" {
+	for _, d := range target.changeDirs {
+		if strings.TrimSpace(d) == "" {
 			continue
 		}
 		hasTarget = true
-		if filepath.IsAbs(t) {
-			base = filepath.Clean(t)
-		} else {
-			base = filepath.Join(base, t)
-		}
+		effective = resolve(effective, d)
+	}
+	switch {
+	case strings.TrimSpace(target.gitDir) != "":
+		hasTarget = true
+		effective = resolve(effective, gitDirRepoDir(strings.TrimSpace(target.gitDir)))
+	case strings.TrimSpace(target.workTree) != "":
+		hasTarget = true
+		effective = resolve(effective, target.workTree)
 	}
 	if !hasTarget {
 		return ""
 	}
-	return filepath.Clean(base)
+	return filepath.Clean(effective)
 }
 
 func rddDeliveryAdvisoryForDir(dir string) string {

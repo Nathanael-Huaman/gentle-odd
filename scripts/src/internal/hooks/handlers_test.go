@@ -1724,10 +1724,46 @@ func TestPreDeliveryRDDAdvisoryGitCTargetRepo_S7(t *testing.T) {
 		t.Errorf("expected advisory for relative git -C target repo, got %+v", relOut)
 	}
 
+	// (b) --git-dir takes precedence over --work-tree: the dirty repo
+	// (via --git-dir) still advises even though --work-tree names the clean
+	// cwd. The flattened TargetDirs path resolved to the clean work-tree
+	// last and silently missed the advisory.
+	prioOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: clean},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git --git-dir=" + target + "/.git --work-tree=" + clean + " push origin main"}},
+	})
+	if prioOut.Decision != "allow" || (prioOut.SystemMessage == "" && prioOut.AdditionalContext == "") {
+		t.Errorf("expected advisory evaluating --git-dir target (precedence over --work-tree), got %+v", prioOut)
+	}
+
 	// extractAllowedSurfacesFromPrompt handles CRLF prompts identically.
 	crlfPrompt := "## Allowed edit surfaces\r\n- src/auth/**\r\n## Task\r\n- evil/outside.go\r\n"
 	surfaces := extractAllowedSurfacesFromPrompt(crlfPrompt)
 	if len(surfaces) != 1 || surfaces[0] != "src/auth/**" {
 		t.Errorf("extractAllowedSurfacesFromPrompt(CRLF) = %v, want [src/auth/**]", surfaces)
+	}
+}
+
+// (c) paired relative --git-dir/--work-tree names resolve to <cwd>/sub once,
+// never <cwd>/sub/sub.
+func TestResolveDeliveryTargetDirGitDirPrecedence_S7(t *testing.T) {
+	cwd := filepath.Join(string(filepath.Separator), "cwd")
+	if got, want := resolveDeliveryTargetDir(cwd, &deliveryTarget{gitDir: "sub/.git", workTree: "sub"}), filepath.Join(cwd, "sub"); got != want {
+		t.Errorf("resolveDeliveryTargetDir(git-dir=sub/.git, work-tree=sub) = %q, want %q", got, want)
+	}
+	if got, want := resolveDeliveryTargetDir(cwd, &deliveryTarget{gitDir: "dirty/.git", workTree: "clean"}), filepath.Join(cwd, "dirty"); got != want {
+		t.Errorf("resolveDeliveryTargetDir(git-dir precedence) = %q, want %q", got, want)
+	}
+	if got, want := resolveDeliveryTargetDir(cwd, &deliveryTarget{changeDirs: []string{"a", "b"}, gitDir: "repo/.git"}), filepath.Join(cwd, "a", "b", "repo"); got != want {
+		t.Errorf("resolveDeliveryTargetDir(-C chain + git-dir) = %q, want %q", got, want)
+	}
+	if got, want := resolveDeliveryTargetDir(cwd, &deliveryTarget{changeDirs: []string{"a"}, workTree: "wt"}), filepath.Join(cwd, "a", "wt"); got != want {
+		t.Errorf("resolveDeliveryTargetDir(-C + work-tree) = %q, want %q", got, want)
+	}
+	if got, want := resolveDeliveryTargetDir(cwd, &deliveryTarget{changeDirs: []string{"a"}}), filepath.Join(cwd, "a"); got != want {
+		t.Errorf("resolveDeliveryTargetDir(-C only) = %q, want %q", got, want)
+	}
+	if got := resolveDeliveryTargetDir(cwd, nil); got != "" {
+		t.Errorf("resolveDeliveryTargetDir(nil) = %q, want empty", got)
 	}
 }

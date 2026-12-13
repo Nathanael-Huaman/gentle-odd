@@ -1054,3 +1054,72 @@ exit 1
 		t.Fatalf("sandbox-blocked gentle-ai must not fall back to native receipts dir, got err=%v", err)
 	}
 }
+
+// Verify Blocker #1/#2 (S7): CR/LF/NUL at the edges of abandon
+// --captured-lens-results items and recover's expected predecessor revision
+// must fail closed BEFORE TrimSpace can silently strip them, and gentle-ai
+// must never be invoked for rejected input.
+func TestRDDS7CLIMaintenanceRejectsLeadingTrailingCRLF(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "s7crlf.log")
+	mockBin := filepath.Join(binDir, "gentle-ai")
+	script := "#!/bin/sh\nset -eu\n" +
+		"printf '%s\\n' \"$*\" >> " + shellSingleQuote(logFile) + "\n" +
+		"verb=\"${2:-}\"\n" +
+		"case \"$verb\" in\n" +
+		"  capabilities) printf '%s\\n' '{\"package\":{\"name\":\"gentle-ai\",\"version\":\"5.2.0\"},\"operations\":[\"review.start\"],\"features\":{\"mandatory\":[{\"name\":\"compact_v2_authority\",\"supported\":true}]}}' ;;\n" +
+		"  abandon) printf '%s\\n' '{\"schema\":\"abandoned\"}' ;;\n" +
+		"  recover) printf '%s\\n' '{\"schema\":\"recovered\"}' ;;\n" +
+		"  status) printf '%s\\n' '{\"schema\":\"gentle-ai.review-integration.status/v9\",\"action\":\"recover\",\"action_disposition\":\"scope_changed\",\"target_identity\":\"sha256:3d78d68db05c6c03e22358db64d44ff4a00471cc12b782d31e90812dea40c300\"}' ;;\n" +
+		"  *) printf '{\"status\":{\"effective\":\"on\",\"source\":\"default\"}}\\n' ;;\nesac\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", mockBin)
+	clearProbeCacheForTest()
+	if pr := ProbeGentleAI(); !pr.Available {
+		t.Fatalf("mock gentle-ai not probed available: %+v", pr)
+	}
+	// Blocker #1: abandon --captured-lens-results raw items.
+	for _, csv := range []string{"\nrisk", "risk\n", "risk\r", "risk,\nresilience", "\n"} {
+		err := RunCLI([]string{"abandon", "--cwd", repo, "--lineage", "review-1122334455667788", "--actor", "op", "--reason", "operator_disposition", "--confirm", "--expected-revision", "rev-1", "--snapshot-identity", "snap-1", "--captured-lens-results", csv})
+		if err == nil {
+			t.Errorf("abandon --captured-lens-results %q: expected fail-closed, got nil error", csv)
+		}
+	}
+	// Blocker #2: recover --expected-predecessor-revision raw value.
+	for _, rev := range []string{"\nrev-1", "rev-1\n", "rev-1\r"} {
+		err := RunCLI([]string{"recover", "--cwd", repo, "--lineage", "review-1122334455667788", "--actor", "op", "--reason", "r", "--confirm", "--successor-lineage", "review-aabbccddeeff0011", "--expected-predecessor-revision", rev})
+		if err == nil {
+			t.Errorf("recover --expected-predecessor-revision %q: expected fail-closed, got nil error", rev)
+		}
+	}
+	// The probe/cache priming above logs a `capabilities` call; only the
+	// maintenance mutations (abandon/recover/status) must be absent here.
+	if logRaw, _ := os.ReadFile(logFile); strings.Contains(string(logRaw), "abandon") || strings.Contains(string(logRaw), "recover") || strings.Contains(string(logRaw), "status") {
+		t.Fatalf("gentle-ai must not be invoked for rejected CRLF maintenance inputs:\n%s", logRaw)
+	}
+	// PRESERVE: internal whitespace/trimmed-space values still work, and the
+	// trimmed values agree between CLI flags and the authorization envelope
+	// (R3-ABANDON-FLAG-TRIM-CONSISTENCY).
+	if err := RunCLI([]string{"abandon", "--cwd", repo, "--lineage", "review-1122334455667788", "--actor", " op ", "--reason", "operator_disposition", "--confirm", "--expected-revision", "rev-1", "--snapshot-identity", "snap-1", "--captured-lens-results", " risk "}); err != nil {
+		t.Fatalf("clean abandon with padded spaces should succeed: %v", err)
+	}
+	if err := RunCLI([]string{"recover", "--cwd", repo, "--lineage", " review-1122334455667788 ", "--actor", " op ", "--reason", " r ", "--confirm", "--successor-lineage", "review-aabbccddeeff0011", "--expected-predecessor-revision", " rev-1 "}); err != nil {
+		t.Fatalf("clean recover with padded spaces should succeed: %v", err)
+	}
+	logRaw, _ := os.ReadFile(logFile)
+	logStr := string(logRaw)
+	if !strings.Contains(logStr, "--actor op") || strings.Contains(logStr, "--actor  op") {
+		t.Fatalf("recover/abandon --actor must be the trimmed value:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "actor=op") {
+		t.Fatalf("authorization envelope must carry trimmed actor:\n%s", logStr)
+	}
+}

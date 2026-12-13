@@ -3611,11 +3611,15 @@ func checkChildAgyCommand(args []parsedWord) (string, bool) {
 type DeliveryMatch struct {
 	Command string `json:"command"`
 	Index   int    `json:"index"`
-	// TargetDirs holds raw -C / --work-tree / --git-dir values in order.
-	// --git-dir values are normalized so the trailing ".git" segment is
-	// stripped (i.e. the repo/parent dir). Empty for gh deliveries and for
-	// git invocations without directory flags.
-	TargetDirs []string `json:"targetDirs,omitempty"`
+	// ChangeDirs holds raw -C values in order (each applies sequentially).
+	// GitDir holds the --git-dir value normalized to the repo (parent) dir
+	// (trailing ".git" segment stripped). WorkTree holds the --work-tree
+	// value. The three are kept separate: flattening them into one ordered
+	// slice lets a later --work-tree overwrite an earlier --git-dir (and
+	// double-apply paired relative paths), missing the true target repo.
+	ChangeDirs []string `json:"changeDirs,omitempty"`
+	GitDir     string   `json:"gitDir,omitempty"`
+	WorkTree   string   `json:"workTree,omitempty"`
 }
 
 // RecognizeDeliveryCommands parses shell syntax and detects delivery commands:
@@ -3672,8 +3676,9 @@ func inspectDeliveryCall(call *syntax.CallExpr, args []parsedWord) []DeliveryMat
 	headIdx := int(call.Args[argPosIdx].Pos().Offset())
 	rest := args[c+1:]
 	if head == "git" {
-		if cmd, targets, ok := gitDeliverySubcommand(rest); ok {
-			matches = append(matches, DeliveryMatch{Command: cmd, Index: headIdx, TargetDirs: targets})
+		if cmd, target, ok := gitDeliverySubcommand(rest); ok {
+			m := DeliveryMatch{Command: cmd, Index: headIdx, ChangeDirs: target.changeDirs, GitDir: target.gitDir, WorkTree: target.workTree}
+			matches = append(matches, m)
 			return matches
 		}
 	}
@@ -3698,22 +3703,40 @@ func inspectDeliveryCall(call *syntax.CallExpr, args []parsedWord) []DeliveryMat
 	return matches
 }
 
-// gitDirTarget normalizes a --git-dir value to its repo (parent) dir: a
-// trailing ".git" segment (bare-repo layout) is stripped, so
-// "/repo/.git" and "/repo" both resolve to "/repo".
+// gitDirTarget normalizes a --git-dir value to its repo (parent) dir: ALL
+// trailing slashes are trimmed first, then a trailing ".git" segment
+// (bare-repo layout) is stripped, so "/repo/.git", "/repo/.git///" and
+// "/repo" all resolve to "/repo", and "/.git" resolves to "/".
 func gitDirTarget(dir string) string {
-	clean := strings.TrimSuffix(dir, "/")
+	clean := strings.TrimRight(dir, "/")
+	if clean == "" {
+		return dir
+	}
 	if clean == ".git" {
 		return "."
 	}
 	if strings.HasSuffix(clean, "/.git") {
-		return strings.TrimSuffix(clean, "/.git")
+		parent := strings.TrimSuffix(clean, "/.git")
+		if parent == "" {
+			return "/"
+		}
+		return parent
 	}
 	return clean
 }
 
-func gitDeliverySubcommand(rest []parsedWord) (string, []string, bool) {
-	var targets []string
+// deliveryTarget carries the separated git directory flags of one
+// invocation: -C dirs (applied sequentially), --git-dir (normalized to the
+// repo dir), and --work-tree. Keeping them separate preserves git's own
+// precedence (--git-dir wins over --work-tree) in the resolver.
+type deliveryTarget struct {
+	changeDirs []string
+	gitDir     string
+	workTree   string
+}
+
+func gitDeliverySubcommand(rest []parsedWord) (string, deliveryTarget, bool) {
+	var target deliveryTarget
 	i := 0
 subcommand:
 	for i < len(rest) {
@@ -3727,27 +3750,31 @@ subcommand:
 			i++
 		case v == "-C":
 			if i+1 < len(rest) {
-				targets = append(targets, rest[i+1].value)
+				target.changeDirs = append(target.changeDirs, rest[i+1].value)
 			}
 			i += 2
 		case v == "--work-tree":
 			if i+1 < len(rest) {
-				targets = append(targets, rest[i+1].value)
+				target.workTree = rest[i+1].value
 			}
 			i += 2
 		case v == "--git-dir":
 			if i+1 < len(rest) {
-				targets = append(targets, gitDirTarget(rest[i+1].value))
+				target.gitDir = gitDirTarget(rest[i+1].value)
 			}
 			i += 2
-		case v == "-c" || v == "--namespace" || v == "--super-prefix" || v == "--exec-path" ||
-			v == "--html-path" || v == "--man-path" || v == "--info-path" || v == "--config-env":
+		case v == "--exec-path" || v == "--html-path" || v == "--man-path" || v == "--info-path":
+			// Bare path flags take NO separate following argument (`=` form
+			// is handled as a single token below); consuming the next token
+			// would eat the subcommand (`git --exec-path push`).
+			i++
+		case v == "-c" || v == "--namespace" || v == "--super-prefix" || v == "--config-env":
 			i += 2
 		case strings.HasPrefix(v, "--work-tree="):
-			targets = append(targets, strings.TrimPrefix(v, "--work-tree="))
+			target.workTree = strings.TrimPrefix(v, "--work-tree=")
 			i++
 		case strings.HasPrefix(v, "--git-dir="):
-			targets = append(targets, gitDirTarget(strings.TrimPrefix(v, "--git-dir=")))
+			target.gitDir = gitDirTarget(strings.TrimPrefix(v, "--git-dir="))
 			i++
 		case strings.HasPrefix(v, "--exec-path=") || strings.HasPrefix(v, "--namespace=") ||
 			strings.HasPrefix(v, "--super-prefix=") || strings.HasPrefix(v, "--html-path=") ||
@@ -3755,7 +3782,7 @@ subcommand:
 			strings.HasPrefix(v, "--config-env="):
 			i++
 		case strings.HasPrefix(v, "-C") && len(v) > 2:
-			targets = append(targets, v[2:])
+			target.changeDirs = append(target.changeDirs, v[2:])
 			i++
 		case strings.HasPrefix(v, "-c") && len(v) > 2:
 			i++
@@ -3764,15 +3791,15 @@ subcommand:
 		}
 	}
 	if i >= len(rest) {
-		return "", targets, false
+		return "", target, false
 	}
 	switch rest[i].value {
 	case "push":
-		return "git push", targets, true
+		return "git push", target, true
 	case "merge":
-		return "git merge", targets, true
+		return "git merge", target, true
 	}
-	return "", targets, false
+	return "", target, false
 }
 
 func ghDeliverySubcommand(rest []parsedWord) (string, bool) {
@@ -3842,8 +3869,8 @@ func fallbackRecognizeDeliveryCommands(command string) []DeliveryMatch {
 		head := executableName(words[c].value)
 		rest := words[c+1:]
 		if head == "git" {
-			if cmd, targets, ok := gitDeliverySubcommand(rest); ok {
-				matches = append(matches, DeliveryMatch{Command: cmd, TargetDirs: targets})
+			if cmd, target, ok := gitDeliverySubcommand(rest); ok {
+				matches = append(matches, DeliveryMatch{Command: cmd, ChangeDirs: target.changeDirs, GitDir: target.gitDir, WorkTree: target.workTree})
 			}
 		} else if head == "gh" {
 			if cmd, ok := ghDeliverySubcommand(rest); ok {

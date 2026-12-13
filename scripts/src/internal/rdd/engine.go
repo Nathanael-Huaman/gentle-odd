@@ -943,8 +943,14 @@ func runMaintenanceCLI(op string, rest []string) error {
 		return p != nil && *p
 	}
 	var captured []string
-	for _, item := range strings.Split(strVal(capturedCSV), ",") {
-		if t := strings.TrimSpace(item); t != "" {
+	// Reject raw CR/LF/NUL in every CSV item BEFORE TrimSpace: a trailing
+	// newline would otherwise be stripped and slip into the abandon
+	// authorization envelope as a forged extra line.
+	for _, raw := range strings.Split(strVal(capturedCSV), ",") {
+		if strings.ContainsAny(raw, "\r\n\x00") {
+			return fmt.Errorf("invalid captured-lens-result %q: must not contain CR, LF, or NUL", raw)
+		}
+		if t := strings.TrimSpace(raw); t != "" {
 			captured = append(captured, t)
 		}
 	}

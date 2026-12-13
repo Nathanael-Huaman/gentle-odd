@@ -1738,20 +1738,51 @@ func TestValidateSurfacesUnifiesSurfaceEntry_S1(t *testing.T) {
 	}
 }
 
+// (d) bare path flags do NOT consume the following subcommand token, and
+// (a) gitDirTarget trims ALL trailing slashes and maps "/.git" to "/".
+func TestGitDeliveryTargetEdges_S7(t *testing.T) {
+	if got := gitDirTarget("/.git"); got != "/" {
+		t.Errorf("gitDirTarget(%q) = %q, want %q", "/.git", got, "/")
+	}
+	if got := gitDirTarget("repo/.git///"); got != "repo" {
+		t.Errorf("gitDirTarget(%q) = %q, want %q", "repo/.git///", got, "repo")
+	}
+	if got := gitDirTarget(".git"); got != "." {
+		t.Errorf("gitDirTarget(%q) = %q, want %q", ".git", got, ".")
+	}
+	for _, cmd := range []string{
+		"git --exec-path push origin main",
+		"git --html-path push origin main",
+		"git --man-path push origin main",
+		"git --info-path push origin main",
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			matches := RecognizeDeliveryCommands(cmd)
+			if len(matches) != 1 || matches[0].Command != "git push" {
+				t.Fatalf("RecognizeDeliveryCommands(%q) = %+v, want one git push match", cmd, matches)
+			}
+		})
+	}
+}
+
 func TestRecognizeDeliveryCommandsTargetDir_S7(t *testing.T) {
 	cases := []struct {
-		name string
-		cmd  string
-		want []string
+		name       string
+		cmd        string
+		wantChange []string
+		wantGitDir string
+		wantWT     string
 	}{
-		{"plain push has no target", "git push origin main", nil},
-		{"relative -C", "git -C repoA push origin main", []string{"repoA"}},
-		{"chained -C raw order", "git -C repoA -C /abs push origin main", []string{"repoA", "/abs"}},
-		{"attached -C", "git -CrepoA push origin main", []string{"repoA"}},
-		{"--work-tree", "git --work-tree=/wt push origin main", []string{"/wt"}},
-		{"--git-dir parent repo", "git --git-dir=/repo/.git push origin main", []string{"/repo"}},
-		{"--git-dir separate arg", "git --git-dir /repo/.git push origin main", []string{"/repo"}},
-		{"gh has no target", "gh pr -R owner/repo create --title x", nil},
+		{"plain push has no target", "git push origin main", nil, "", ""},
+		{"relative -C", "git -C repoA push origin main", []string{"repoA"}, "", ""},
+		{"chained -C raw order", "git -C repoA -C /abs push origin main", []string{"repoA", "/abs"}, "", ""},
+		{"attached -C", "git -CrepoA push origin main", []string{"repoA"}, "", ""},
+		{"--work-tree", "git --work-tree=/wt push origin main", nil, "", "/wt"},
+		{"--git-dir parent repo", "git --git-dir=/repo/.git push origin main", nil, "/repo", ""},
+		{"--git-dir separate arg", "git --git-dir /repo/.git push origin main", nil, "/repo", ""},
+		{"--git-dir wins over --work-tree (kept separate)", "git --git-dir=/d/.git --work-tree=/c push origin main", nil, "/d", "/c"},
+		{"paired relative git-dir/work-tree", "git --git-dir=sub/.git --work-tree=sub push origin main", nil, "sub", "sub"},
+		{"gh has no target", "gh pr -R owner/repo create --title x", nil, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1759,13 +1790,20 @@ func TestRecognizeDeliveryCommandsTargetDir_S7(t *testing.T) {
 			if len(matches) != 1 {
 				t.Fatalf("RecognizeDeliveryCommands(%q) = %+v, want exactly one match", tc.cmd, matches)
 			}
-			if len(matches[0].TargetDirs) != len(tc.want) {
-				t.Fatalf("TargetDirs = %v, want %v", matches[0].TargetDirs, tc.want)
+			m := matches[0]
+			if len(m.ChangeDirs) != len(tc.wantChange) {
+				t.Fatalf("ChangeDirs = %v, want %v (all=%+v)", m.ChangeDirs, tc.wantChange, m)
 			}
-			for i := range tc.want {
-				if matches[0].TargetDirs[i] != tc.want[i] {
-					t.Errorf("TargetDirs[%d] = %q, want %q (all=%v)", i, matches[0].TargetDirs[i], tc.want[i], matches[0].TargetDirs)
+			for i := range tc.wantChange {
+				if m.ChangeDirs[i] != tc.wantChange[i] {
+					t.Errorf("ChangeDirs[%d] = %q, want %q (all=%v)", i, m.ChangeDirs[i], tc.wantChange[i], m.ChangeDirs)
 				}
+			}
+			if m.GitDir != tc.wantGitDir {
+				t.Errorf("GitDir = %q, want %q", m.GitDir, tc.wantGitDir)
+			}
+			if m.WorkTree != tc.wantWT {
+				t.Errorf("WorkTree = %q, want %q", m.WorkTree, tc.wantWT)
 			}
 		})
 	}
