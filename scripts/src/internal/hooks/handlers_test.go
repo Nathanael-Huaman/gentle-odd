@@ -1463,8 +1463,7 @@ func TestPreDeliveryRDDAdvisory_S1(t *testing.T) {
 
 	// Re-enable; non-delivery command stays silent.
 	if _, err := rdd.SetMode(repo, "repo", "on"); err != nil {
-		// Native repo enable clears the local off override; tolerate either path.
-		t.Logf("rdd mode on: %v", err)
+		t.Fatalf("rdd.SetMode(repo, repo, on): %v", err)
 	}
 	statusOut := HandlePreToolUse(PreToolUseInput{
 		CommonInput: CommonInput{Cwd: repo},
@@ -1507,10 +1506,6 @@ func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
 	outsideDir := filepath.Join(os.TempDir(), "..", "..", "gentle-odd-outside-dir")
 	outsideFile := filepath.Join(outsideDir, "scratch.go")
 	outsideFile = filepath.Clean(outsideFile)
-	if eval, err := filepath.EvalSymlinks(filepath.Dir(outsideFile)); err == nil {
-		// Keep lexical path; handler resolves ancestors for the reason string.
-		_ = eval
-	}
 
 	out := HandlePreToolUse(PreToolUseInput{
 		CommonInput: CommonInput{Cwd: repo},
@@ -1651,5 +1646,88 @@ func TestOrganicOutsideWorkspaceGuardDanglingSymlinkInTemp(t *testing.T) {
 	}
 	if !strings.Contains(out.Reason, outsideTarget) {
 		t.Errorf("expected reason naming resolved outside path %q, got %q", outsideTarget, out.Reason)
+	}
+}
+
+func TestPreDeliveryRDDAdvisoryGitCTargetRepo_S7(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+	setRDDBackendNative(t)
+
+	// Dirty high-risk repo: prod code under guard/ without tests (review-due).
+	target := initRepoWithCommit(t, "README.md")
+	guardDir := filepath.Join(target, "internal", "guard")
+	if err := os.MkdirAll(guardDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(guardDir, "new.go"), []byte("package guard\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "."}, {"commit", "-m", "risky"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = target
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, string(out))
+		}
+	}
+
+	// Session cwd is a clean repo with RDD explicitly off.
+	clean := initRepoWithCommit(t, "README.md")
+	if _, err := rdd.SetMode(clean, "repo", "off"); err != nil {
+		t.Fatalf("rdd.SetMode(clean, repo, off): %v", err)
+	}
+
+	// git -C <dirty-repo> push from the clean/RDD-off cwd must still advise.
+	out := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: clean},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git -C " + target + " push origin main"}},
+	})
+	if out.Decision != "allow" {
+		t.Errorf("expected allow (advisory only), got %+v", out)
+	}
+	if out.SystemMessage == "" && out.AdditionalContext == "" {
+		t.Errorf("expected advisory for git -C target repo from clean/RDD-off cwd, got %+v", out)
+	}
+
+	// Relative -C resolves against cwd too: nested dirty repo inside a clean cwd.
+	nestedParent := initRepoWithCommit(t, "README.md")
+	if _, err := rdd.SetMode(nestedParent, "repo", "off"); err != nil {
+		t.Fatalf("rdd.SetMode(nestedParent, repo, off): %v", err)
+	}
+	nested := filepath.Join(nestedParent, "sub")
+	if err := os.MkdirAll(filepath.Join(nested, "internal", "guard"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "internal", "guard", "new.go"), []byte("package guard\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Nested detection is path-based (Assess looks at subdir commits); commit it.
+	for _, args := range [][]string{{"add", "."}, {"commit", "-m", "nested-risky"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = nestedParent
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, string(out))
+		}
+	}
+	// Force RDD on for the nested dir itself (parent off must not mask -C target).
+	if _, err := rdd.SetMode(nested, "repo", "on"); err != nil {
+		t.Fatalf("rdd.SetMode(nested, repo, on): %v", err)
+	}
+	relOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: nestedParent},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git -C sub push origin main"}},
+	})
+	if relOut.Decision != "allow" || (relOut.SystemMessage == "" && relOut.AdditionalContext == "") {
+		t.Errorf("expected advisory for relative git -C target repo, got %+v", relOut)
+	}
+
+	// extractAllowedSurfacesFromPrompt handles CRLF prompts identically.
+	crlfPrompt := "## Allowed edit surfaces\r\n- src/auth/**\r\n## Task\r\n- evil/outside.go\r\n"
+	surfaces := extractAllowedSurfacesFromPrompt(crlfPrompt)
+	if len(surfaces) != 1 || surfaces[0] != "src/auth/**" {
+		t.Errorf("extractAllowedSurfacesFromPrompt(CRLF) = %v, want [src/auth/**]", surfaces)
 	}
 }

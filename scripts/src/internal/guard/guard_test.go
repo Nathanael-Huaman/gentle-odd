@@ -1568,6 +1568,13 @@ func TestRecognizeDeliveryCommands_S1(t *testing.T) {
 		{"gh pr create", "gh pr create --title x", []string{"gh pr create"}},
 		{"gh pr merge", "gh pr merge 12", []string{"gh pr merge"}},
 		{"gh global repo flag", "gh --repo owner/repo pr create --title x", []string{"gh pr create"}},
+		{"gh pr persistent -R flag", "gh pr -R owner/repo create --title x", []string{"gh pr create"}},
+		{"gh pr persistent --repo= flag", "gh pr --repo=owner/repo merge 12", []string{"gh pr merge"}},
+		{"gh pr persistent --hostname flag", "gh pr --hostname example.com create --title x", []string{"gh pr create"}},
+		{"git --paginate push", "git --paginate push origin main", []string{"git push"}},
+		{"git -p push", "git -p push origin main", []string{"git push"}},
+		{"git --exec-path= push", "git --exec-path=/tmp push origin main", []string{"git push"}},
+		{"git chained -C push", "git -C repoA -C sub push origin main", []string{"git push"}},
 		{"two deliveries", "git push origin main && gh pr merge 3", []string{"git push", "gh pr merge"}},
 	}
 	for _, tc := range cases {
@@ -1728,5 +1735,87 @@ func TestValidateSurfacesUnifiesSurfaceEntry_S1(t *testing.T) {
 				t.Errorf("ValidateSurfaces(%q) = %v, want [%q]", tc.entry, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRecognizeDeliveryCommandsTargetDir_S7(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+		want []string
+	}{
+		{"plain push has no target", "git push origin main", nil},
+		{"relative -C", "git -C repoA push origin main", []string{"repoA"}},
+		{"chained -C raw order", "git -C repoA -C /abs push origin main", []string{"repoA", "/abs"}},
+		{"attached -C", "git -CrepoA push origin main", []string{"repoA"}},
+		{"--work-tree", "git --work-tree=/wt push origin main", []string{"/wt"}},
+		{"--git-dir parent repo", "git --git-dir=/repo/.git push origin main", []string{"/repo"}},
+		{"--git-dir separate arg", "git --git-dir /repo/.git push origin main", []string{"/repo"}},
+		{"gh has no target", "gh pr -R owner/repo create --title x", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			matches := RecognizeDeliveryCommands(tc.cmd)
+			if len(matches) != 1 {
+				t.Fatalf("RecognizeDeliveryCommands(%q) = %+v, want exactly one match", tc.cmd, matches)
+			}
+			if len(matches[0].TargetDirs) != len(tc.want) {
+				t.Fatalf("TargetDirs = %v, want %v", matches[0].TargetDirs, tc.want)
+			}
+			for i := range tc.want {
+				if matches[0].TargetDirs[i] != tc.want[i] {
+					t.Errorf("TargetDirs[%d] = %q, want %q (all=%v)", i, matches[0].TargetDirs[i], tc.want[i], matches[0].TargetDirs)
+				}
+			}
+		})
+	}
+}
+
+func TestParseAllowedEditSurfacesCRLF_S7(t *testing.T) {
+	crlf := "## Allowed edit surfaces\r\n" +
+		"- `My Dir/file.go`\r\n" +
+		"- src/auth/**\r\n" +
+		"## Task\r\n" +
+		"- evil/outside.go\r\n"
+	got, err := ParseAllowedEditSurfaces(crlf)
+	if err != nil {
+		t.Fatalf("ParseAllowedEditSurfaces CRLF error: %v", err)
+	}
+	want := []string{"My Dir/file.go", "src/auth/**"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("entry %d = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+
+	// CRLF prompt with no following heading parses identically to LF.
+	lfNoHeading := "## Allowed edit surfaces\n- src/auth/**\n"
+	crlfNoHeading := "## Allowed edit surfaces\r\n- src/auth/**\r\n"
+	lfGot, err := ParseAllowedEditSurfaces(lfNoHeading)
+	if err != nil {
+		t.Fatalf("LF parse error: %v", err)
+	}
+	crlfGot, err := ParseAllowedEditSurfaces(crlfNoHeading)
+	if err != nil {
+		t.Fatalf("CRLF parse error: %v", err)
+	}
+	if len(crlfGot) != len(lfGot) {
+		t.Fatalf("CRLF %v != LF %v", crlfGot, lfGot)
+	}
+	for i := range lfGot {
+		if crlfGot[i] != lfGot[i] {
+			t.Errorf("entry %d CRLF=%q LF=%q", i, crlfGot[i], lfGot[i])
+		}
+	}
+
+	// Heading lines: trailing CR alone must not change termination.
+	if !IsMarkdownHeadingLine("## Next\r") {
+		t.Errorf("IsMarkdownHeadingLine(%q) = false, want true", "## Next\\r")
+	}
+	if IsMarkdownHeadingLine("    ## Next") {
+		t.Errorf("IsMarkdownHeadingLine(%q) = true, want false (4-space indent)", "    ## Next")
 	}
 }

@@ -3611,6 +3611,11 @@ func checkChildAgyCommand(args []parsedWord) (string, bool) {
 type DeliveryMatch struct {
 	Command string `json:"command"`
 	Index   int    `json:"index"`
+	// TargetDirs holds raw -C / --work-tree / --git-dir values in order.
+	// --git-dir values are normalized so the trailing ".git" segment is
+	// stripped (i.e. the repo/parent dir). Empty for gh deliveries and for
+	// git invocations without directory flags.
+	TargetDirs []string `json:"targetDirs,omitempty"`
 }
 
 // RecognizeDeliveryCommands parses shell syntax and detects delivery commands:
@@ -3667,8 +3672,8 @@ func inspectDeliveryCall(call *syntax.CallExpr, args []parsedWord) []DeliveryMat
 	headIdx := int(call.Args[argPosIdx].Pos().Offset())
 	rest := args[c+1:]
 	if head == "git" {
-		if cmd, ok := gitDeliverySubcommand(rest); ok {
-			matches = append(matches, DeliveryMatch{Command: cmd, Index: headIdx})
+		if cmd, targets, ok := gitDeliverySubcommand(rest); ok {
+			matches = append(matches, DeliveryMatch{Command: cmd, Index: headIdx, TargetDirs: targets})
 			return matches
 		}
 	}
@@ -3693,19 +3698,64 @@ func inspectDeliveryCall(call *syntax.CallExpr, args []parsedWord) []DeliveryMat
 	return matches
 }
 
-func gitDeliverySubcommand(rest []parsedWord) (string, bool) {
+// gitDirTarget normalizes a --git-dir value to its repo (parent) dir: a
+// trailing ".git" segment (bare-repo layout) is stripped, so
+// "/repo/.git" and "/repo" both resolve to "/repo".
+func gitDirTarget(dir string) string {
+	clean := strings.TrimSuffix(dir, "/")
+	if clean == ".git" {
+		return "."
+	}
+	if strings.HasSuffix(clean, "/.git") {
+		return strings.TrimSuffix(clean, "/.git")
+	}
+	return clean
+}
+
+func gitDeliverySubcommand(rest []parsedWord) (string, []string, bool) {
+	var targets []string
 	i := 0
 subcommand:
 	for i < len(rest) {
 		v := rest[i].value
 		switch {
-		case v == "--no-pager" || v == "-P" || v == "--literal-pathspecs" || v == "--no-optional-locks" || v == "--bare":
+		case v == "--no-pager" || v == "-P" || v == "--paginate" || v == "-p" ||
+			v == "--bare" || v == "--no-replace-objects" ||
+			v == "--literal-pathspecs" || v == "--glob-pathspecs" ||
+			v == "--noglob-pathspecs" || v == "--icase-pathspecs" ||
+			v == "--no-optional-locks":
 			i++
-		case v == "-C" || v == "-c" || v == "--git-dir" || v == "--work-tree" || v == "--namespace" || v == "--super-prefix":
+		case v == "-C":
+			if i+1 < len(rest) {
+				targets = append(targets, rest[i+1].value)
+			}
 			i += 2
-		case strings.HasPrefix(v, "--git-dir=") || strings.HasPrefix(v, "--work-tree=") || strings.HasPrefix(v, "--namespace=") || strings.HasPrefix(v, "--super-prefix="):
+		case v == "--work-tree":
+			if i+1 < len(rest) {
+				targets = append(targets, rest[i+1].value)
+			}
+			i += 2
+		case v == "--git-dir":
+			if i+1 < len(rest) {
+				targets = append(targets, gitDirTarget(rest[i+1].value))
+			}
+			i += 2
+		case v == "-c" || v == "--namespace" || v == "--super-prefix" || v == "--exec-path" ||
+			v == "--html-path" || v == "--man-path" || v == "--info-path" || v == "--config-env":
+			i += 2
+		case strings.HasPrefix(v, "--work-tree="):
+			targets = append(targets, strings.TrimPrefix(v, "--work-tree="))
+			i++
+		case strings.HasPrefix(v, "--git-dir="):
+			targets = append(targets, gitDirTarget(strings.TrimPrefix(v, "--git-dir=")))
+			i++
+		case strings.HasPrefix(v, "--exec-path=") || strings.HasPrefix(v, "--namespace=") ||
+			strings.HasPrefix(v, "--super-prefix=") || strings.HasPrefix(v, "--html-path=") ||
+			strings.HasPrefix(v, "--man-path=") || strings.HasPrefix(v, "--info-path=") ||
+			strings.HasPrefix(v, "--config-env="):
 			i++
 		case strings.HasPrefix(v, "-C") && len(v) > 2:
+			targets = append(targets, v[2:])
 			i++
 		case strings.HasPrefix(v, "-c") && len(v) > 2:
 			i++
@@ -3714,15 +3764,15 @@ subcommand:
 		}
 	}
 	if i >= len(rest) {
-		return "", false
+		return "", targets, false
 	}
 	switch rest[i].value {
 	case "push":
-		return "git push", true
+		return "git push", targets, true
 	case "merge":
-		return "git merge", true
+		return "git merge", targets, true
 	}
-	return "", false
+	return "", targets, false
 }
 
 func ghDeliverySubcommand(rest []parsedWord) (string, bool) {
@@ -3743,10 +3793,27 @@ sub:
 			break sub
 		}
 	}
-	if i+1 >= len(rest) || rest[i].value != "pr" {
+	if i >= len(rest) || rest[i].value != "pr" {
 		return "", false
 	}
-	switch rest[i+1].value {
+	i++
+	// gh pr persistent flags may appear between "pr" and create/merge.
+prsub:
+	for i < len(rest) {
+		v := rest[i].value
+		switch {
+		case v == "--repo" || v == "-R" || v == "--hostname":
+			i += 2
+		case strings.HasPrefix(v, "--repo=") || strings.HasPrefix(v, "--hostname=") || (strings.HasPrefix(v, "-R") && len(v) > 2):
+			i++
+		default:
+			break prsub
+		}
+	}
+	if i >= len(rest) {
+		return "", false
+	}
+	switch rest[i].value {
 	case "create":
 		return "gh pr create", true
 	case "merge":
@@ -3775,8 +3842,8 @@ func fallbackRecognizeDeliveryCommands(command string) []DeliveryMatch {
 		head := executableName(words[c].value)
 		rest := words[c+1:]
 		if head == "git" {
-			if cmd, ok := gitDeliverySubcommand(rest); ok {
-				matches = append(matches, DeliveryMatch{Command: cmd})
+			if cmd, targets, ok := gitDeliverySubcommand(rest); ok {
+				matches = append(matches, DeliveryMatch{Command: cmd, TargetDirs: targets})
 			}
 		} else if head == "gh" {
 			if cmd, ok := ghDeliverySubcommand(rest); ok {

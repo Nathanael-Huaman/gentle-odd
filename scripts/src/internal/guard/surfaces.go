@@ -12,13 +12,13 @@ import (
 // Ported from Gentleman-Programming/gentle-shell lib/writer-surfaces.ts and orchestrator-full-delegation-card.md.
 
 var markdownHeadingLineRe = regexp.MustCompile(`^ {0,3}#{1,6} `)
-var allowedSurfacesHeadingRe = regexp.MustCompile(`(?mi)^## Allowed edit surfaces[ \t]*$`)
+var allowedSurfacesHeadingRe = regexp.MustCompile(`(?mi)^## Allowed edit surfaces[ \t]*\r?$`)
 var listMarkerRe = regexp.MustCompile(`^(?:[-*+]|\d+[.)]) +`)
 
 // IsMarkdownHeadingLine reports whether line terminates a surfaces section:
 // 0-3 leading ASCII spaces, 1-6 '#', then an ASCII space (gentle-pi parity).
 func IsMarkdownHeadingLine(line string) bool {
-	return markdownHeadingLineRe.MatchString(line)
+	return markdownHeadingLineRe.MatchString(strings.TrimSuffix(line, "\r"))
 }
 
 func surfaceEntryPath(rawLine string) (string, bool) {
@@ -39,40 +39,42 @@ func surfaceEntryPath(rawLine string) (string, bool) {
 	return unlisted, false
 }
 
-func validateSurfaceEntry(entry string, backticked bool) error {
+func validateSurfaceEntry(entry string, backticked bool) (string, error) {
 	if entry == "" {
-		return fmt.Errorf("empty surface entry")
+		return "", fmt.Errorf("empty surface entry")
 	}
 	if strings.ContainsAny(entry, "\n\r") {
-		return fmt.Errorf("surface %q contains control characters", entry)
+		return "", fmt.Errorf("surface %q contains control characters", entry)
 	}
 	if !backticked && strings.ContainsAny(entry, " \t") {
-		return fmt.Errorf("surface %q contains whitespace; wrap the whole entry in backticks for a path with spaces", entry)
+		return "", fmt.Errorf("surface %q contains whitespace; wrap the whole entry in backticks for a path with spaces", entry)
 	}
 	if strings.HasPrefix(entry, "/") || strings.HasPrefix(entry, `\`) || strings.HasPrefix(entry, "~") || (len(entry) >= 2 && entry[1] == ':') {
-		return fmt.Errorf("surface %q must be repository-relative, not absolute", entry)
+		return "", fmt.Errorf("surface %q must be repository-relative, not absolute", entry)
 	}
 	norm := strings.ReplaceAll(entry, `\`, "/")
 	for strings.HasPrefix(norm, "./") {
 		norm = strings.TrimPrefix(norm, "./")
 	}
 	if strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "~") || (len(norm) >= 2 && norm[1] == ':') {
-		return fmt.Errorf("surface %q must be repository-relative, not absolute", entry)
+		return "", fmt.Errorf("surface %q must be repository-relative, not absolute", entry)
 	}
 	isDirPrefix := strings.HasSuffix(norm, "/")
 	normClean := path.Clean(strings.TrimSuffix(norm, "/"))
 	if normClean == "." || normClean == "" || normClean == "/" || normClean == "*" || normClean == "**" || normClean == "**/*" {
-		return fmt.Errorf("surface %q is too broad (never '.' or bare repository root)", entry)
+		return "", fmt.Errorf("surface %q is too broad (never '.' or bare repository root)", entry)
 	}
 	if normClean == ".." || strings.HasPrefix(normClean, "../") || strings.Contains(normClean, "/../") || strings.HasSuffix(normClean, "/..") {
-		return fmt.Errorf("surface %q escapes repository root", entry)
+		return "", fmt.Errorf("surface %q escapes repository root", entry)
 	}
 	firstSeg := strings.Split(normClean, "/")[0]
 	if strings.ContainsAny(firstSeg, "*?[") {
-		return fmt.Errorf("surface %q starts with a glob, so it spans the whole repository", entry)
+		return "", fmt.Errorf("surface %q starts with a glob, so it spans the whole repository", entry)
 	}
-	_ = isDirPrefix
-	return nil
+	if isDirPrefix {
+		normClean += "/"
+	}
+	return normClean, nil
 }
 
 // ParseAllowedEditSurfaces extracts and validates the `## Allowed edit surfaces`
@@ -114,15 +116,9 @@ func ParseAllowedEditSurfaces(text string) ([]string, error) {
 		if strings.Contains(entry, "`") && !backticked {
 			return nil, fmt.Errorf("surface %q has stray backticks or text outside its backticked path", line)
 		}
-		if err := validateSurfaceEntry(entry, backticked); err != nil {
+		normClean, err := validateSurfaceEntry(entry, backticked)
+		if err != nil {
 			return nil, err
-		}
-		norm := strings.ReplaceAll(entry, `\`, "/")
-		norm = strings.TrimPrefix(norm, "./")
-		isDir := strings.HasSuffix(norm, "/")
-		normClean := path.Clean(strings.TrimSuffix(norm, "/"))
-		if isDir {
-			normClean += "/"
 		}
 		entries = append(entries, normClean)
 	}
@@ -151,17 +147,9 @@ func ValidateSurfaces(surfaces []string) ([]string, error) {
 		if strings.Contains(entry, "`") && !backticked {
 			return nil, fmt.Errorf("surface %q has stray backticks or text outside its backticked path", raw)
 		}
-		if err := validateSurfaceEntry(entry, backticked); err != nil {
+		normClean, err := validateSurfaceEntry(entry, backticked)
+		if err != nil {
 			return nil, err
-		}
-		norm := strings.ReplaceAll(entry, `\`, "/")
-		for strings.HasPrefix(norm, "./") {
-			norm = strings.TrimPrefix(norm, "./")
-		}
-		isDirPrefix := strings.HasSuffix(norm, "/")
-		normClean := path.Clean(strings.TrimSuffix(norm, "/"))
-		if isDirPrefix {
-			normClean += "/"
 		}
 		cleaned = append(cleaned, normClean)
 	}

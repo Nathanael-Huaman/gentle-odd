@@ -283,15 +283,66 @@ const unreviewedDeliveryNotice = "RDD: this repository has an unreviewed candida
 
 // rddDeliveryAdvisory returns a non-blocking advisory when a delivery command
 // runs while RDD is on and the committed candidate is review-due (or assessment
-// fails open). It never blocks delivery.
+// fails open). It never blocks delivery. Each delivery match is assessed
+// against its resolved target repo directory (git -C / --work-tree /
+// --git-dir), falling back to cwd when no target is declared, deduplicated
+// in match order — so `git -C <other-repo> push` assesses <other-repo> even
+// when the session cwd is clean or has RDD disabled.
 func rddDeliveryAdvisory(cwd, cmdLine string) string {
-	if len(guard.RecognizeDeliveryCommands(cmdLine)) == 0 {
+	matches := guard.RecognizeDeliveryCommands(cmdLine)
+	if len(matches) == 0 {
 		return ""
 	}
-	if rdd.ResolveMode(cwd).Mode != "on" {
+	seen := map[string]bool{}
+	var dirs []string
+	for _, m := range matches {
+		dir := resolveDeliveryTargetDir(cwd, m.TargetDirs)
+		if dir == "" {
+			dir = cwd
+		}
+		if !seen[dir] {
+			seen[dir] = true
+			dirs = append(dirs, dir)
+		}
+	}
+	for _, dir := range dirs {
+		if advisory := rddDeliveryAdvisoryForDir(dir); advisory != "" {
+			return advisory
+		}
+	}
+	return ""
+}
+
+// resolveDeliveryTargetDir resolves raw -C / --work-tree / --git-dir values
+// (already order-preserving; --git-dir values pre-normalized to the repo dir)
+// against cwd. Relative entries chain in order: each resolves against the
+// previous target. Returns "" when no target is declared.
+func resolveDeliveryTargetDir(cwd string, targets []string) string {
+	base := cwd
+	hasTarget := false
+	for _, t := range targets {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		hasTarget = true
+		if filepath.IsAbs(t) {
+			base = filepath.Clean(t)
+		} else {
+			base = filepath.Join(base, t)
+		}
+	}
+	if !hasTarget {
 		return ""
 	}
-	assess, err := rdd.Assess(rdd.AssessOptions{Cwd: cwd, CommittedOnly: true})
+	return filepath.Clean(base)
+}
+
+func rddDeliveryAdvisoryForDir(dir string) string {
+	if rdd.ResolveMode(dir).Mode != "on" {
+		return ""
+	}
+	assess, err := rdd.Assess(rdd.AssessOptions{Cwd: dir, CommittedOnly: true})
 	if err != nil {
 		return unreviewedDeliveryNotice + " (assessment unavailable: " + err.Error() + ")"
 	}
@@ -306,6 +357,16 @@ func rddDeliveryAdvisory(cwd, cmdLine string) string {
 		return msg
 	}
 	return ""
+}
+
+// attachAdvisory returns the guard output with the non-blocking delivery
+// advisory attached to both advisory fields (empty advisory is a no-op).
+func attachAdvisory(out PreToolUseOutput, msg string) PreToolUseOutput {
+	if msg != "" {
+		out.SystemMessage = msg
+		out.AdditionalContext = msg
+	}
+	return out
 }
 
 func isTempPath(resolved string) bool {
@@ -443,11 +504,7 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 				Decision: "force_ask",
 				Reason:   fmt.Sprintf("Gentle ODD safety guard (%s): %s requires fresh explicit confirmation.", m.Kind, m.Reason),
 			}
-			if advisory != "" {
-				out.SystemMessage = advisory
-				out.AdditionalContext = advisory
-			}
-			return out
+			return attachAdvisory(out, advisory)
 		}
 		if sensPath, ok := guard.FindSensitivePathInCommand(cmdLine); ok {
 			if anyChild {
@@ -460,11 +517,7 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 				Decision: "force_ask",
 				Reason:   fmt.Sprintf("Gentle ODD sensitive-path guard: explicit confirmation required to access %s.", sensPath),
 			}
-			if advisory != "" {
-				out.SystemMessage = advisory
-				out.AdditionalContext = advisory
-			}
-			return out
+			return attachAdvisory(out, advisory)
 		}
 		if anyChild {
 			repoRoot := cwd
@@ -500,14 +553,10 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 				Decision: "ask",
 				Reason:   "Unsandboxed command requires standard Antigravity permission check.",
 			}
-			if advisory != "" {
-				out.SystemMessage = advisory
-				out.AdditionalContext = advisory
-			}
-			return out
+			return attachAdvisory(out, advisory)
 		}
 		if advisory != "" {
-			return PreToolUseOutput{Decision: "allow", SystemMessage: advisory, AdditionalContext: advisory}
+			return attachAdvisory(PreToolUseOutput{Decision: "allow"}, advisory)
 		}
 		return PreToolUseOutput{Decision: "allow"}
 	}
