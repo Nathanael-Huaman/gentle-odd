@@ -1285,6 +1285,183 @@ func TestGentleAISessionPrimaryWinsOverNewerFallback(t *testing.T) {
 	}
 }
 
+func TestGentleAIRoleCaptureRoutingS3(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+	const lineageID = "review-1122334455667788"
+	sess := &gentleAISession{
+		LineageID: lineageID, TargetIdentity: "target-1", RepositoryContext: "rctx-1", Revision: "rev-1",
+		HeadSHA: "abc123", Lenses: []string{"review-risk"}, ChangedPaths: []string{"app.go"},
+		Subjects:       []gentleAIArtifactSubject{{Lens: "risk", SelectedOrder: 0, SubjectHash: "sub-risk"}},
+		RecordedLenses: map[string]LensResult{}, Status: "frozen", CreatedAt: "2026-12-10T15:00:00Z",
+	}
+	if _, err := saveGentleAISession(repo, sess); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "role.log")
+	mockBin := filepath.Join(binDir, "gentle-ai")
+	script := "#!/bin/sh\nset -eu\n" +
+		"printf '%s\\n' \"$*\" >> " + shellSingleQuote(logFile) + "\n" +
+		"cat >/dev/null\n" +
+		"verb=\"${2:-}\"\n" +
+		"case \"$verb\" in\n" +
+		"  capture-refuter) printf '%s\\n' '{\"schema\":\"gentle-ai.review-provider-role-capture/v1\",\"lineage_id\":\"" + lineageID + "\",\"target_identity\":\"target-1\",\"role\":\"refuter\",\"captured\":true}' ;;\n" +
+		"  capture-validation) printf '%s\\n' '{\"schema\":\"gentle-ai.review-last-event-closure/v1\",\"operation\":\"review/capture-validation\",\"state\":\"approved\",\"acknowledgement\":{\"arguments\":{\"target\":\"target-1\",\"expected-revision\":\"rev-final\",\"token\":\"tok-role\"}}}' ;;\n" +
+		"  capture-result) printf '%s\\n' '{\"schema\":\"gentle-ai.review-result-artifact/v2\",\"recorded\":true}' ;;\n" +
+		"  *) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	refuterPayload := []byte(`{"refuter_request_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","results":[{"finding_id":"R1-001","outcome":"refuted","proof_refs":["changed-hunk:app.go:1"]}]}`)
+	rec, err := gentleAIRecordRole(mockBin, repo, lineageID, "refuter", "target-1", "rev-1", "rctx-1", "", refuterPayload)
+	if err != nil {
+		t.Fatalf("refuter capture failed: %v", err)
+	}
+	if rec == nil {
+		t.Fatal("refuter capture returned nil receipt")
+	}
+	validatorPayload := []byte(`{"targeted_validation_request_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","correction_target_identity":"target-1","original_criteria":[],"correction_regression":{"passed":true,"evidence":["checked app.go:1"]},"follow_ups":[]}`)
+	rec2, err := gentleAIRecordRole(mockBin, repo, lineageID, "targeted-validator", "target-1", "rev-1", "rctx-1", "sha256:0000000000000000000000000000000000000000000000000000000000000000", validatorPayload)
+	if err != nil {
+		t.Fatalf("validator capture failed: %v", err)
+	}
+	if rec2.Status != "approved" {
+		t.Fatalf("validator closure should approve lineage, got %+v", rec2)
+	}
+	gone, _, lErr := loadGentleAISession(repo, lineageID)
+	if lErr != nil {
+		t.Fatal(lErr)
+	}
+	if gone.AckToken != "tok-role" {
+		t.Fatalf("expected ack token captured from role closure, got %+v", gone)
+	}
+	logRaw, _ := os.ReadFile(logFile)
+	logStr := string(logRaw)
+	if !strings.Contains(logStr, "capture-refuter") || !strings.Contains(logStr, "capture-validation") {
+		t.Fatalf("expected role capture verbs in log:\n%s", logStr)
+	}
+	if strings.Contains(logStr, "capture-result") {
+		t.Fatalf("role captures must not route via capture-result:\n%s", logStr)
+	}
+	// Invalid role / empty payloads fail closed without invoking the binary.
+	if _, err := gentleAIRecordRole(mockBin, repo, lineageID, "bogus", "target-1", "rev-1", "rctx-1", "", refuterPayload); err == nil {
+		t.Fatal("expected invalid role to fail closed")
+	}
+	if _, err := gentleAIRecordRole(mockBin, repo, lineageID, "refuter", "", "rev-1", "rctx-1", "", refuterPayload); err == nil {
+		t.Fatal("expected missing target to fail closed")
+	}
+	if _, err := gentleAIRecordRole(mockBin, repo, lineageID, "refuter", "target-1", "rev-1", "rctx-1", "", []byte(`{}`)); err == nil {
+		t.Fatal("expected empty refuter payload to fail closed")
+	}
+	if _, err := gentleAIRecordRole(mockBin, repo, lineageID, "refuter", "--evil", "rev-1", "rctx-1", "", refuterPayload); err == nil {
+		t.Fatal("expected option-injection target to fail closed")
+	}
+}
+
+func TestRDDMaintenanceCLIbindingAndFailClosedS3(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "maint.log")
+	mockBin := filepath.Join(binDir, "gentle-ai")
+	script := "#!/bin/sh\nset -eu\n" +
+		"printf '%s\\n' \"$*\" >> " + shellSingleQuote(logFile) + "\n" +
+		"verb=\"${2:-}\"\n" +
+		"case \"$verb\" in\n" +
+		"  mode) printf '{\"status\":{\"effective\":\"on\",\"source\":\"default\"}}\\n' ;;\n" +
+		"  capabilities) printf '%s\\n' '{\"package\":{\"name\":\"gentle-ai\",\"version\":\"5.2.0\"},\"operations\":[\"review.start\"],\"features\":{\"mandatory\":[{\"name\":\"compact_v2_authority\",\"supported\":true}]}}' ;;\n" +
+		"  reclaim) printf '%s\\n' '{\"schema\":\"reclaimed\",\"lineage\":\"review-1122334455667788\"}' ;;\n" +
+		"  recover) printf '%s\\n' '{\"schema\":\"recovered\",\"lineage_id\":\"review-aabbccddeeff0011\"}' ;;\n" +
+		"  abandon) printf '%s\\n' '{\"schema\":\"abandoned\",\"lineage\":\"review-1122334455667788\"}' ;;\n" +
+		"  status) printf '%s\\n' '{\"schema\":\"gentle-ai.review-integration.status/v9\",\"action\":\"recover\",\"action_disposition\":\"scope_changed\",\"target_identity\":\"sha256:3d78d68db05c6c03e22358db64d44ff4a00471cc12b782d31e90812dea40c300\",\"authority\":{\"lineage_id\":\"review-1122334455667788\",\"revision\":\"rev-1\"},\"next_transition\":{\"kind\":\"stop\",\"reason_code\":\"recover_required\"}}' ;;\n" +
+		"  *) printf '{\"status\":{\"effective\":\"on\",\"source\":\"default\"}}\\n' ;;\nesac\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", mockBin)
+	clearProbeCacheForTest()
+	// Prime the probe cache so auto-resolution sees this mock as compatible.
+	if pr := ProbeGentleAI(); !pr.Available {
+		t.Fatalf("mock gentle-ai not probed available: %+v", pr)
+	}
+	// Missing --confirm / missing lineage / option injection all fail closed BEFORE any binary call for the mutation.
+	failCases := [][]string{
+		{"reset", "--lineage", "review-1122334455667788", "--actor", "op", "--reason", "stale"},
+		{"reset", "--actor", "op", "--reason", "stale", "--confirm"},
+		{"reset", "--lineage", "--evil", "--actor", "op", "--reason", "stale", "--confirm"},
+		{"recover", "--lineage", "review-1122334455667788", "--reason", "r", "--confirm"},
+		{"abandon", "--lineage", "review-1122334455667788", "--reason", "operator_disposition", "--confirm"},
+	}
+	for _, args := range failCases {
+		full := append([]string{args[0], "--cwd", repo}, args[1:]...)
+		if err := RunCLI(full); err == nil {
+			t.Errorf("expected fail-closed for %v", full)
+		}
+	}
+	// Happy paths.
+	out, err := captureStdout(t, func() error {
+		return RunMaintenanceCLI(repo, "reset", MaintenanceOptions{Lineage: "review-1122334455667788", Actor: "op", Reason: "stale", Confirm: true})
+	})
+	if err != nil || !strings.Contains(out, "reclaimed") {
+		t.Fatalf("reset happy path: out=%q err=%v", out, err)
+	}
+	out, err = captureStdout(t, func() error {
+		return RunMaintenanceCLI(repo, "recover", MaintenanceOptions{Lineage: "review-1122334455667788", ExpectedPredecessorRevision: "rev-1", SuccessorLineage: "review-aabbccddeeff0011", Actor: "op", Reason: "scope changed", Confirm: true})
+	})
+	if err != nil || !strings.Contains(out, "recovered") {
+		t.Fatalf("recover happy path: out=%q err=%v", out, err)
+	}
+	out, err = captureStdout(t, func() error {
+		return RunMaintenanceCLI(repo, "abandon", MaintenanceOptions{Lineage: "review-1122334455667788", ExpectedRevision: "rev-1", SnapshotIdentity: "sha256:3d78d68db05c6c03e22358db64d44ff4a00471cc12b782d31e90812dea40c300", Actor: "op", Reason: "operator_disposition", Confirm: true})
+	})
+	if err != nil || !strings.Contains(out, "abandoned") {
+		t.Fatalf("abandon happy path: out=%q err=%v", out, err)
+	}
+	logRaw, _ := os.ReadFile(logFile)
+	logStr := string(logRaw)
+	for _, want := range []string{"reclaim", "recover"} {
+		if !strings.Contains(logStr, want) {
+			t.Fatalf("expected %q in maintenance log:\n%s", want, logStr)
+		}
+	}
+	if strings.Contains(logStr, "--evil") {
+		t.Fatalf("option injection reached binary:\n%s", logStr)
+	}
+	// Native backend: reset/recover/abandon fail closed with backend named (no silent success).
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	clearProbeCacheForTest()
+	if _, err := SetBackend(repo, "repo", BackendNative); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunCLI([]string{"reset", "--cwd", repo, "--lineage", "review-1122334455667788", "--actor", "op", "--reason", "stale", "--confirm"}); err == nil || !strings.Contains(err.Error(), "native") {
+		t.Fatalf("expected native reset fail-closed naming backend, got %v", err)
+	}
+}
+
+func TestRDDRecordLensRoleFlagS3(t *testing.T) {
+	if r, err := normalizeRoleSlot("review-refuter"); err != nil || r != "refuter" {
+		t.Fatalf("normalize review-refuter = %q err=%v", r, err)
+	}
+	if r, err := normalizeRoleSlot("review-validator"); err != nil || r != "targeted-validator" {
+		t.Fatalf("normalize review-validator = %q err=%v", r, err)
+	}
+	if r, err := normalizeRoleSlot("targeted-validator"); err != nil || r != "targeted-validator" {
+		t.Fatalf("normalize targeted-validator = %q err=%v", r, err)
+	}
+	if _, err := normalizeRoleSlot("risk"); err == nil {
+		t.Fatal("expected 4R lens name rejected as role slot")
+	}
+}
+
 func runRawGentleAI(t *testing.T, bin string, stdin []byte, args ...string) []byte {
 	t.Helper()
 	cmd := exec.Command(bin, args...)

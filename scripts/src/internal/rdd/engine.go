@@ -62,18 +62,24 @@ type CompactV2Envelope struct {
 
 // Receipt represents a frozen RDD candidate lineage stored under .git/gentle-odd/receipts/.
 type Receipt struct {
-	Backend         string                `json:"backend,omitempty"`
-	LineageID       string                `json:"lineage_id"`
-	CreatedAt       string                `json:"created_at"`
-	Status          string                `json:"status"` // frozen | approved | correction_required | escalated | acknowledged
-	HeadSHA         string                `json:"head_sha"`
-	BaseRef         string                `json:"base_ref,omitempty"`
-	CommittedOnly   bool                  `json:"committed_only"`
-	CandidateSHA256 string                `json:"candidate_sha256"`
-	Lenses          []string              `json:"lenses"`
-	LensesReason    string                `json:"lenses_reason"`
-	RecordedLenses  map[string]LensResult `json:"recorded_lenses"`
-	AcknowledgedAt  string                `json:"acknowledged_at,omitempty"`
+	Backend          string                `json:"backend,omitempty"`
+	LineageID        string                `json:"lineage_id"`
+	CreatedAt        string                `json:"created_at"`
+	Status           string                `json:"status"` // frozen | approved | correction_required | escalated | acknowledged
+	HeadSHA          string                `json:"head_sha"`
+	BaseRef          string                `json:"base_ref,omitempty"`
+	CommittedOnly    bool                  `json:"committed_only"`
+	CandidateSHA256  string                `json:"candidate_sha256"`
+	Lenses           []string              `json:"lenses"`
+	LensesReason     string                `json:"lenses_reason"`
+	RecordedLenses   map[string]LensResult `json:"recorded_lenses"`
+	AcknowledgedAt   string                `json:"acknowledged_at,omitempty"`
+	Forecast         *Forecast             `json:"forecast,omitempty"`
+	StopReason       string                `json:"stop_reason,omitempty"`
+	StopContinuation *StopContinuation     `json:"stop_continuation,omitempty"`
+	StopDetail       string                `json:"stop_detail,omitempty"`
+	CostForecast     *CostForecast         `json:"cost_forecast,omitempty"`
+	PendingSlots     []PendingSlot         `json:"pending_slots,omitempty"`
 }
 
 // Freeze snapshots the exact candidate diff and persists a 0600 receipt.
@@ -283,6 +289,57 @@ func ValidateCompactV2(expectedLens string, raw []byte) (LensResult, error) {
 	return lr, nil
 }
 
+// RecordRole submits a refuter / targeted-validator provider role result for
+// a frozen gentle-ai lineage. role accepts refuter, targeted-validator,
+// review-refuter, or review-validator. Native backend fails closed: role
+// slots only exist in gentle-ai authority.
+func RecordRole(cwd, lineageID, role string, raw []byte) (*Receipt, error) {
+	cwd = resolveCWD(cwd)
+	canonical, err := normalizeRoleSlot(role)
+	if err != nil {
+		return nil, err
+	}
+	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return nil, err
+	}
+	if !useGentleAI {
+		return nil, fmt.Errorf("rdd record role slot %q is only supported by the gentle-ai backend (effective backend: %s); native receipts have no refuter/targeted-validator slots", canonical, be.Effective)
+	}
+	// The submission binding (target/revision/repository-context/request-hash)
+	// comes from fresh provider status — never invented. Fall back to the
+	// local session mirror only when status publishes no collect slot.
+	target, expectedRevision, repoCtx, requestHash := "", "", "", ""
+	if sess, _, sErr := loadGentleAISession(cwd, lineageID); sErr == nil {
+		target, expectedRevision, repoCtx = sess.TargetIdentity, sess.Revision, sess.RepositoryContext
+	}
+	if stResp, stErr := queryGentleAIStatusSurface(be.Binary, cwd, lineageID); stErr == nil {
+		_, _, _, slots := statusSurface(stResp)
+		for _, s := range slots {
+			if s.Role != canonical {
+				continue
+			}
+			if v := s.Binding["target"]; strings.TrimSpace(v) != "" {
+				target = v
+			}
+			if v := s.Binding["expected-revision"]; strings.TrimSpace(v) != "" {
+				expectedRevision = v
+			}
+			if v := s.Binding["repository-context"]; strings.TrimSpace(v) != "" {
+				repoCtx = v
+			}
+			if v := s.Binding["request-hash"]; strings.TrimSpace(v) != "" {
+				requestHash = v
+			}
+			break
+		}
+	}
+	if strings.TrimSpace(target) == "" || strings.TrimSpace(expectedRevision) == "" {
+		return nil, fmt.Errorf("rdd record role slot %q requires a provider-issued capture binding (target/expected-revision) from gentle-ai status or the frozen session for lineage %s; refusing to invent one", canonical, lineageID)
+	}
+	return gentleAIRecordRole(be.Binary, cwd, lineageID, canonical, target, expectedRevision, repoCtx, requestHash, raw)
+}
+
 // RecordLens validates and attaches a lens output to a frozen receipt and recomputes lineage status.
 func RecordLens(cwd, lineageID, lens string, raw []byte) (*Receipt, error) {
 	cwd = resolveCWD(cwd)
@@ -426,15 +483,124 @@ func Acknowledge(cwd, lineageID string) (*Receipt, error) {
 	return rec, nil
 }
 
+// ForecastStep mirrors one gentle-ai review-status forecast step
+// (gentle-ai.review-integration.status/v9 `forecast.steps[]`).
+type ForecastStep struct {
+	Step        int    `json:"step"`
+	Kind        string `json:"kind"`
+	ReasonCode  string `json:"reason_code"`
+	Description string `json:"description,omitempty"`
+}
+
+// Forecast mirrors the protocol forecast carried by gentle-ai review status:
+// horizon/steps on the v9 wire, plus the legacy action/reason_code head some
+// older envelopes still publish. Every field is omitempty so pre-S3 consumers
+// see no change when the provider sends none of it.
+type Forecast struct {
+	Horizon    string         `json:"horizon,omitempty"`
+	Steps      []ForecastStep `json:"steps,omitempty"`
+	Action     string         `json:"action,omitempty"`
+	ReasonCode string         `json:"reason_code,omitempty"`
+}
+
+// Visible returns f unchanged when it already carries steps or a legacy head;
+// otherwise it synthesizes the legacy head fields from the first step so
+// either wire shape surfaces uniformly.
+func (f *Forecast) Visible() *Forecast {
+	if f == nil {
+		return nil
+	}
+	if f.Action == "" && f.ReasonCode == "" && len(f.Steps) > 0 {
+		out := *f
+		out.Action = f.Steps[0].Kind
+		out.ReasonCode = f.Steps[0].ReasonCode
+		return &out
+	}
+	return f
+}
+
+// IsEmpty reports whether the forecast carries no horizon, steps, or legacy head.
+func (f *Forecast) IsEmpty() bool {
+	if f == nil {
+		return true
+	}
+	return f.Horizon == "" && len(f.Steps) == 0 && f.Action == "" && f.ReasonCode == ""
+}
+
+// StopContinuation mirrors a typed stop continuation (currently the
+// managed_assets_outdated `gentle-ai sync` invocation, gentle-pi#627).
+type StopContinuation struct {
+	Operation   string   `json:"operation,omitempty"`
+	Command     string   `json:"command,omitempty"`
+	Agent       string   `json:"agent,omitempty"`
+	StaleAssets []string `json:"stale_assets,omitempty"`
+}
+
+// CostForecast mirrors the host-relay cost forecast gentle-pi publishes before
+// a model run (transport/model_runs plus lenses or roles). gentle-ai itself
+// publishes the protocol forecast above; this shape is surfaced verbatim when
+// a provider or host payload carries one.
+type CostForecast struct {
+	Transport string   `json:"transport,omitempty"`
+	ModelRuns int      `json:"model_runs,omitempty"`
+	Lenses    []string `json:"lenses,omitempty"`
+	Roles     []string `json:"roles,omitempty"`
+}
+
+// IsEmpty reports whether no forecast field was populated.
+func (c *CostForecast) IsEmpty() bool {
+	if c == nil {
+		return true
+	}
+	return c.Transport == "" && c.ModelRuns == 0 && len(c.Lenses) == 0 && len(c.Roles) == 0
+}
+
+// PendingSlot is one host-mediated capture slot (refuter / targeted-validator)
+// offered by the provider's collect transition. Binding carries the exact
+// opaque arguments the provider issued for it; Role/Lens are the normalized
+// routing key (`refuter` or `targeted-validator`, with Lens aliasing Role for
+// consumers that key on lens).
+type PendingSlot struct {
+	Name             string             `json:"name,omitempty"`
+	Role             string             `json:"role"`
+	Lens             string             `json:"lens"`
+	CaptureOperation string             `json:"capture_operation"`
+	Schema           string             `json:"schema,omitempty"`
+	Binding          map[string]string  `json:"binding,omitempty"`
+	Submission       *CaptureSubmission `json:"submission,omitempty"`
+}
+
+// CaptureSubmission mirrors the provider-issued submission descriptor on a
+// host-mediated collect input (operation token + argument tokens + values).
+type CaptureSubmission struct {
+	OperationToken string                   `json:"operation_token"`
+	ArgumentTokens []string                 `json:"argument_tokens"`
+	Values         []CaptureSubmissionValue `json:"values,omitempty"`
+}
+
+// CaptureSubmissionValue is one {{value}} substitution row in a submission.
+type CaptureSubmissionValue struct {
+	Slot                 string `json:"slot"`
+	Domain               string `json:"domain,omitempty"`
+	Schema               string `json:"schema,omitempty"`
+	SubstitutionLocation int    `json:"substitution_location"`
+}
+
 // StatusReport summarizes current RDD mode, branch reviewed boundary, and receipts.
 type StatusReport struct {
-	Backend          string           `json:"backend,omitempty"`
-	BackendState     *RDDBackendState `json:"backend_state,omitempty"`
-	Mode             RDDModeState     `json:"mode"`
-	Branch           string       `json:"branch,omitempty"`
-	ReviewedBoundary string       `json:"reviewed_boundary,omitempty"`
-	LatestReceipt    *Receipt     `json:"latest_receipt,omitempty"`
-	Receipts         []Receipt    `json:"receipts"`
+	Backend          string            `json:"backend,omitempty"`
+	BackendState     *RDDBackendState  `json:"backend_state,omitempty"`
+	Mode             RDDModeState      `json:"mode"`
+	Branch           string            `json:"branch,omitempty"`
+	ReviewedBoundary string            `json:"reviewed_boundary,omitempty"`
+	LatestReceipt    *Receipt          `json:"latest_receipt,omitempty"`
+	Receipts         []Receipt         `json:"receipts"`
+	Forecast         *Forecast         `json:"forecast,omitempty"`
+	StopReason       string            `json:"stop_reason,omitempty"`
+	StopContinuation *StopContinuation `json:"stop_continuation,omitempty"`
+	StopDetail       string            `json:"stop_detail,omitempty"`
+	CostForecast     *CostForecast     `json:"cost_forecast,omitempty"`
+	PendingSlots     []PendingSlot     `json:"pending_slots,omitempty"`
 }
 
 func loadAllReceipts(cwd string) []Receipt {
@@ -542,15 +708,21 @@ func Status(cwd, lineageID string) (*StatusReport, error) {
 // RunCLI handles `gentle-odd rdd ...` subcommands.
 func RunCLI(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: gentle-odd rdd <mode|backend|status|assess|freeze|record-lens|ack>")
+		return fmt.Errorf("usage: gentle-odd rdd <mode|backend|status|assess|freeze|record-lens|ack|recover|reset|abandon>")
 	}
 	sub := args[0]
 	rest := args[1:]
 
 	switch sub {
 	case "-h", "--help", "help":
-		fmt.Println("usage: gentle-odd rdd <mode|backend|status|assess|freeze|record-lens|ack> [flags]")
+		fmt.Println("usage: gentle-odd rdd <mode|backend|status|assess|freeze|record-lens|ack|recover|reset|abandon> [flags]")
+		fmt.Println("  rdd recover  --cwd <dir> --lineage <id> --successor-lineage <id> --actor <who> --reason <why> --confirm [--expected-predecessor-revision <rev>] [--disposition <scope_changed|invalidated|escalated>] [--base-ref <ref> --committed-only]")
+		fmt.Println("  rdd reset    --cwd <dir> --lineage <id> --actor <who> --reason <why> --confirm   (routes to gentle-ai review reclaim; native backend fails closed)")
+		fmt.Println("  rdd abandon  --cwd <dir> --lineage <id> --actor <who> --reason <operator_disposition|retired_schema> --confirm [--expected-revision <rev>] [--snapshot-identity <id>] [--captured-lens-results <csv>] [--findings-present]")
 		return nil
+
+	case "recover", "reset", "abandon":
+		return runMaintenanceCLI(sub, rest)
 
 	case "backend":
 		return runBackendCLI(rest)
@@ -657,18 +829,45 @@ func RunCLI(args []string) error {
 		fs := flag.NewFlagSet("rdd record-lens", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory")
 		lineage := fs.String("lineage", "", "lineage id")
-		lens := fs.String("lens", "", "4R lens name")
+		lens := fs.String("lens", "", "4R lens name (or role lens: review-refuter|review-validator)")
+		role := fs.String("role", "", "provider role slot: refuter|targeted-validator")
 		inputPath := fs.String("input", "", "path to compact-v2 JSON output file")
 		_ = fs.Bool("json", true, "json output")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
-		if *lineage == "" || *lens == "" || *inputPath == "" {
-			return fmt.Errorf("--lineage, --lens, and --input are required")
-		}
 		raw, err := os.ReadFile(*inputPath)
-		if err != nil {
+		if err != nil && *inputPath != "" {
 			return err
+		}
+		if *role != "" {
+			if *lineage == "" || *inputPath == "" {
+				return fmt.Errorf("--lineage and --input are required with --role")
+			}
+			normalized, nErr := normalizeRoleSlot(*role)
+			if nErr != nil {
+				return nErr
+			}
+			rec, err := RecordRole(resolveCWD(*cwd), *lineage, normalized, raw)
+			if err != nil {
+				return err
+			}
+			return encodeJSON(rec)
+		}
+		if *lineage == "" || *lens == "" || *inputPath == "" {
+			// A role lens passed via --lens routes to the provider role verb.
+			if *lineage != "" && *inputPath != "" && isRoleLens(*lens) {
+				normalized, nErr := normalizeRoleSlot(*lens)
+				if nErr != nil {
+					return nErr
+				}
+				rec, err := RecordRole(resolveCWD(*cwd), *lineage, normalized, raw)
+				if err != nil {
+					return err
+				}
+				return encodeJSON(rec)
+			}
+			return fmt.Errorf("--lineage, --lens (or --role), and --input are required")
 		}
 		rec, err := RecordLens(resolveCWD(*cwd), *lineage, *lens, raw)
 		if err != nil {
@@ -696,6 +895,74 @@ func RunCLI(args []string) error {
 	default:
 		return fmt.Errorf("unknown rdd subcommand %q", sub)
 	}
+}
+
+func runMaintenanceCLI(op string, rest []string) error {
+	fs := flag.NewFlagSet("rdd "+op, flag.ContinueOnError)
+	cwd := fs.String("cwd", "", "repository directory")
+	lineage := fs.String("lineage", "", "lineage id")
+	actor := fs.String("actor", "", "maintenance actor")
+	reason := fs.String("reason", "", "maintenance reason")
+	confirm := fs.Bool("confirm", false, "explicit confirmation (required)")
+	successor := fs.String("successor-lineage", "", "successor lineage (recover only)")
+	expectedPredRev := fs.String("expected-predecessor-revision", "", "predecessor revision (recover only)")
+	disposition := fs.String("disposition", "", "scope_changed|invalidated|escalated (recover; defaults to provider disposition)")
+	expectedRev := fs.String("expected-revision", "", "current authority revision (abandon only)")
+	snapshotID := fs.String("snapshot-identity", "", "snapshot identity (abandon only)")
+	capturedCSV := fs.String("captured-lens-results", "", "comma-separated discarded captured lens results (abandon only)")
+	findingsPresent := fs.Bool("findings-present", false, "discarded work contains findings (abandon only)")
+	baseRef := fs.String("base-ref", "", "base ref (recover only, requires --committed-only)")
+	committedOnly := fs.Bool("committed-only", false, "acknowledge base-ref committed-only scope (recover only)")
+	_ = fs.Bool("json", true, "json output")
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	var captured []string
+	for _, item := range strings.Split(*capturedCSV, ",") {
+		if t := strings.TrimSpace(item); t != "" {
+			captured = append(captured, t)
+		}
+	}
+	opts := MaintenanceOptions{
+		Lineage: *lineage, Actor: *actor, Reason: *reason, Confirm: *confirm,
+		SuccessorLineage: *successor, ExpectedPredecessorRevision: *expectedPredRev,
+		Disposition: *disposition, ExpectedRevision: *expectedRev, SnapshotIdentity: *snapshotID,
+		CapturedLensResults: captured, FindingsPresent: *findingsPresent,
+		BaseRef: *baseRef, CommittedOnly: *committedOnly,
+	}
+	return RunMaintenanceCLI(resolveCWD(*cwd), op, opts)
+}
+
+// RunMaintenanceCLI executes an explicit RDD maintenance operation
+// (recover|reset|abandon) against the effective backend. It is never invoked
+// automatically and fails closed without --confirm or required arguments.
+func RunMaintenanceCLI(cwd, op string, opts MaintenanceOptions) error {
+	cwd = resolveCWD(cwd)
+	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return err
+	}
+	if !useGentleAI {
+		return fmt.Errorf("rdd %s is only supported by the gentle-ai backend (effective backend: %s); native backend (%s) has no gentle-ai maintenance authority — refusing to invent one", op, be.Effective, be.Effective)
+	}
+	var raw json.RawMessage
+	switch op {
+	case "reset":
+		raw, err = gentleAIReclaim(be.Binary, cwd, opts)
+	case "recover":
+		raw, err = gentleAIRecover(be.Binary, cwd, opts)
+	case "abandon":
+		raw, err = gentleAIAbandon(be.Binary, cwd, opts)
+	default:
+		return fmt.Errorf("unknown rdd maintenance operation %q (use recover, reset, or abandon)", op)
+	}
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 {
+		raw = json.RawMessage(`{}`)
+	}
+	return encodeJSON(raw)
 }
 
 func runBackendCLI(rest []string) error {

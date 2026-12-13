@@ -26,31 +26,36 @@ type AssessOptions struct {
 
 // Assessment is the deterministic JSON result returned by `gentle-odd rdd assess`.
 type Assessment struct {
-	Backend           string   `json:"backend,omitempty"`
-	RDDMode           string   `json:"rdd_mode"`
-	RDDSource         string   `json:"rdd_source"`
-	HeadSHA           string   `json:"head_sha"`
-	BaseRef           string   `json:"base_ref,omitempty"`
-	CommittedOnly     bool     `json:"committed_only"`
-	Tier              string   `json:"tier"`              // passive | medium | high_risk
-	ReviewDue         bool     `json:"review_due"`        // true only on high_risk (when not already_reviewed)
-	ReviewDueReason   string   `json:"review_due_reason"` // passive | under_budget | high_risk | already_reviewed
-	AuthoredLines     int      `json:"authored_lines"`
-	TouchedFiles      []string `json:"touched_files"`
-	MatchedRiskItems  []string `json:"matched_risk_items,omitempty"`
-	RecommendedLenses []string `json:"recommended_lenses,omitempty"`
-	LensesReason      string   `json:"lenses_reason,omitempty"`
-	CandidateSHA256   string   `json:"candidate_sha256"`
+	Backend           string            `json:"backend,omitempty"`
+	RDDMode           string            `json:"rdd_mode"`
+	RDDSource         string            `json:"rdd_source"`
+	HeadSHA           string            `json:"head_sha"`
+	BaseRef           string            `json:"base_ref,omitempty"`
+	CommittedOnly     bool              `json:"committed_only"`
+	Tier              string            `json:"tier"`              // passive | medium | high_risk
+	ReviewDue         bool              `json:"review_due"`        // true only on high_risk (when not already_reviewed)
+	ReviewDueReason   string            `json:"review_due_reason"` // passive | under_budget | high_risk | already_reviewed
+	AuthoredLines     int               `json:"authored_lines"`
+	TouchedFiles      []string          `json:"touched_files"`
+	MatchedRiskItems  []string          `json:"matched_risk_items,omitempty"`
+	RecommendedLenses []string          `json:"recommended_lenses,omitempty"`
+	LensesReason      string            `json:"lenses_reason,omitempty"`
+	CandidateSHA256   string            `json:"candidate_sha256"`
+	CostForecast      *CostForecast     `json:"cost_forecast,omitempty"`
+	Forecast          *Forecast         `json:"forecast,omitempty"`
+	StopReason        string            `json:"stop_reason,omitempty"`
+	StopContinuation  *StopContinuation `json:"stop_continuation,omitempty"`
+	StopDetail        string            `json:"stop_detail,omitempty"`
 }
 
 var (
-	passiveDocRe    = regexp.MustCompile(`(?i)(^|/)(readme|changelog|license|contributing|authors)(\.[a-z0-9]+)?$|\.(md|mdx|txt|rst|svg|png|jpg|jpeg|gif|webp)$`)
-	testFileRe      = regexp.MustCompile(`(?i)(_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?|(^|/)tests?/|(^|/)__tests__/|(^|/)fixtures/)`)
-	dataRiskRe      = regexp.MustCompile(`(?i)(migration|schema|sqlite|postgres|mysql|drizzle|prisma|\.sql$)`)
-	securityRiskRe  = regexp.MustCompile(`(?i)(auth|security|permission|credential|secret|crypto|token|oauth|jwt|guard|sandbox|acl|policy)`)
-	contractRiskRe  = regexp.MustCompile(`(?i)(^|/)(api|contracts?|cli|cmd|exports?|plugin\.json|hooks\.json|mcp_config\.json|openapi|swagger|proto)`)
-	concurRiskRe    = regexp.MustCompile(`(?i)(lock|mutex|atomic|worker|queue|concurrency|parallel|runner|scheduler|channel|async)`)
-	deliveryRiskRe  = regexp.MustCompile(`(?i)(^\.github/workflows/|dockerfile|docker-compose|makefile|release|deploy|install|package\.json|go\.mod|cargo\.toml|pyproject\.toml)`)
+	passiveDocRe   = regexp.MustCompile(`(?i)(^|/)(readme|changelog|license|contributing|authors)(\.[a-z0-9]+)?$|\.(md|mdx|txt|rst|svg|png|jpg|jpeg|gif|webp)$`)
+	testFileRe     = regexp.MustCompile(`(?i)(_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?|(^|/)tests?/|(^|/)__tests__/|(^|/)fixtures/)`)
+	dataRiskRe     = regexp.MustCompile(`(?i)(migration|schema|sqlite|postgres|mysql|drizzle|prisma|\.sql$)`)
+	securityRiskRe = regexp.MustCompile(`(?i)(auth|security|permission|credential|secret|crypto|token|oauth|jwt|guard|sandbox|acl|policy)`)
+	contractRiskRe = regexp.MustCompile(`(?i)(^|/)(api|contracts?|cli|cmd|exports?|plugin\.json|hooks\.json|mcp_config\.json|openapi|swagger|proto)`)
+	concurRiskRe   = regexp.MustCompile(`(?i)(lock|mutex|atomic|worker|queue|concurrency|parallel|runner|scheduler|channel|async)`)
+	deliveryRiskRe = regexp.MustCompile(`(?i)(^\.github/workflows/|dockerfile|docker-compose|makefile|release|deploy|install|package\.json|go\.mod|cargo\.toml|pyproject\.toml)`)
 )
 
 func validateBaseRef(baseRef string) error {

@@ -68,6 +68,26 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
    - `correction_required` (candidate-caused `BLOCKER`/`CRITICAL`): perform at most **one** bounded correction addressing only corroborated findings, commit/update candidate, freeze a new candidate, and re-verify affected lenses.
    - `escalated` (`unknown`/`insufficient`/malformed severe claims): stop and surface the exact findings to the user.
 
+   **Forecast / stop surface (S3)**: `rdd status`, `rdd freeze`, and `rdd record-lens` JSON now surface the provider's protocol `forecast` (`horizon`, `steps[]` with `step`/`kind`/`reason_code`/`description`, plus legacy `action`/`reason_code`), any `cost_forecast` (`transport`, `model_runs`, `lenses`, `roles`), and typed `stop` details (`stop_reason`, `stop_continuation`, `stop_detail`) instead of dropping or flattening them into opaque errors. A `stop` transition (e.g. `managed_assets_outdated` with its `gentle-ai sync` continuation) is reported with its reason code and continuation command — follow the continuation, never invent a substitute.
+
+   **Refuter & targeted-validator slots (S3)**: When `gentle-ai` offers non-lens role captures, `rdd status` surfaces them as `pending_slots` (each with `role`/`lens` = `refuter` or `targeted-validator`, its `capture_operation` — `review.capture-refuter` / `review.capture-validation` — schema, exact opaque `binding`, and submission descriptor). Submit them through:
+   ```bash
+   gentle-odd rdd record-lens --cwd <repo> --lineage <lineage_id> --role <refuter|targeted-validator> --input <role-output.json> --json
+   # equivalently: --lens review-refuter | review-validator | refuter | targeted-validator
+   ```
+   `gentle-odd` routes refuter results to `gentle-ai review capture-refuter` and targeted-validator results to `gentle-ai review capture-validation` (never `capture-result`), validating the provider role schemas (`refuter_request_hash` + `results[]`; `targeted_validation_request_hash` + `correction_target_identity`) and the exact provider-issued binding (target / expected-revision / repository-context / request-hash) from fresh status or the frozen session. When a role capture closes the lineage, the acknowledgement token is captured and `rdd ack` burns it as usual. The `native` backend has no role slots and fails closed.
+
+   **Explicit maintenance operations (S3)**: Destructive authority maintenance is never automatic and always requires `--confirm` plus explicit arguments (fail-closed when missing; values starting with `-` are rejected as option injection):
+   ```bash
+   gentle-odd rdd reset   --cwd <repo> --lineage <id> --actor <who> --reason "<why>" --confirm
+   gentle-odd rdd recover --cwd <repo> --lineage <predecessor> --successor-lineage <new-id> --expected-predecessor-revision <rev> --actor <who> --reason "<why>" --confirm [--disposition <scope_changed|invalidated|escalated>] [--base-ref <ref> --committed-only]
+   gentle-odd rdd abandon --cwd <repo> --lineage <id> --expected-revision <rev> --snapshot-identity <id> --actor <who> --reason <operator_disposition|retired_schema> --confirm [--captured-lens-results <csv>] [--findings-present]
+   ```
+   - `reset` routes to `gentle-ai review reclaim` (quarantines one incomplete store entry; entries holding authoritative artifacts are refused by `gentle-ai`).
+   - `recover` routes to `gentle-ai review recover`: `gentle-odd` reads fresh provider status first, uses the provider-published `action_disposition` (a conflicting `--disposition` is refused), builds the exact `gentle-ai.review-recovery-authorization/v1` binding from the live `target_identity`, and requires the caller-supplied `--expected-predecessor-revision` — it never invents authorization, revisions, or lineages.
+   - `abandon` routes to `gentle-ai review abandon` with the exact eight-line `gentle-ai.review-abandon-authorization/v2` maintainer binding (`lineage`/`revision`/`snapshot_identity`/`reason`/`captured_lens_results`/`findings_present`/`actor`) derived from the caller-supplied fresh-status values; missing `--expected-revision`/`--snapshot-identity` fails closed with that diagnostic.
+   - On the `native` backend all three fail closed with a diagnostic naming the backend — native receipts have no gentle-ai maintenance authority to route to.
+
 7. **Acknowledge approved lineage**:
    After reporting results and confirming with the user, burn terminal authority and advance the reviewed boundary:
    ```bash

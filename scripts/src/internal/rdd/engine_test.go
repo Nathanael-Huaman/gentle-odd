@@ -240,6 +240,147 @@ func TestRDDStatusCommand(t *testing.T) {
 	}
 }
 
+func TestRDDS3ForecastStopAndPendingSlotsSurfaced(t *testing.T) {
+	type forecastStep struct {
+		Step        int    `json:"step"`
+		Kind        string `json:"kind"`
+		ReasonCode  string `json:"reason_code"`
+		Description string `json:"description"`
+	}
+	cases := []struct {
+		name         string
+		statusJSON   string
+		wantHorizon  string
+		wantStepKind string
+		wantReason   string
+		wantStop     string
+		wantCont     string
+		wantSlots    int
+		wantSlotRole string
+		wantSlotOp   string
+	}{
+		{
+			name:         "stop forecast with continuation",
+			statusJSON:   `{"schema":"gentle-ai.review-integration.status/v9","action":"stop","forecast":{"horizon":"terminal","steps":[{"step":1,"kind":"stop","reason_code":"managed_assets_outdated","description":"managed assets outdated"}]},"next_transition":{"kind":"stop","reason_code":"managed_assets_outdated","continuation":{"operation":"sync","command":"gentle-ai sync --agent gentle-odd","agent":"gentle-odd","stale_assets":["rules/AGENTS.md"]}}}`,
+			wantHorizon:  "terminal",
+			wantStepKind: "stop",
+			wantReason:   "managed_assets_outdated",
+			wantStop:     "managed_assets_outdated",
+			wantCont:     "gentle-ai sync --agent gentle-odd",
+		},
+		{
+			name:         "collect with refuter and targeted-validator slots",
+			statusJSON:   `{"schema":"gentle-ai.review-integration.status/v9","action":"collect","forecast":{"horizon":"partial","steps":[{"step":1,"kind":"collect","reason_code":"refuter_required","description":"refuter required"}]},"next_transition":{"kind":"collect","reason_code":"reviewer_results_required","collect":{"inputs":[{"name":"reviewer_result","schema":"https://gentle-ai.dev/schema/review/reviewer/v1","capture_operation":"review.capture-result","arguments":[{"name":"lineage","value":"review-1122334455667788"},{"name":"lens","value":"review-risk"}]},{"name":"provider_refuter","schema":"https://gentle-ai.dev/schema/review/refuter/v1","capture_operation":"review.capture-refuter","arguments":[{"name":"lineage","value":"review-1122334455667788"},{"name":"expected-revision","value":"rev-1"},{"name":"target","value":"target-1"},{"name":"repository-context","value":"rctx-1"},{"name":"materialize","value":"true"}],"submission":{"operation_token":"capture-refuter","argument_tokens":["--lineage=review-1122334455667788","--materialize=true"],"values":[]}},{"name":"provider_targeted_validator","schema":"https://gentle-ai.dev/schema/review/validator/v1","capture_operation":"review.capture-validation","arguments":[{"name":"lineage","value":"review-1122334455667788"},{"name":"request-hash","value":"sha256:"},{"name":"materialize","value":"true"}],"submission":{"operation_token":"capture-validation","argument_tokens":["--lineage=review-1122334455667788"],"values":[]}}]}}}`,
+			wantHorizon:  "partial",
+			wantStepKind: "collect",
+			wantReason:   "refuter_required",
+			wantSlots:    2,
+			wantSlotRole: "refuter",
+			wantSlotOp:   "review.capture-refuter",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			gitExec(t, repo, "init", "-b", "main")
+			_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+			gitExec(t, repo, "add", ".")
+			gitExec(t, repo, "commit", "-m", "chore: init")
+			binDir := t.TempDir()
+			mockBin := filepath.Join(binDir, "gentle-ai")
+			script := "#!/bin/sh\nset -eu\n" +
+				"case \"${2:-}\" in\n" +
+				"  mode) printf '{\"status\":{\"effective\":\"on\",\"source\":\"default\"}}\\n' ;;\n" +
+				"  status) printf '%s\\n' '" + strings.ReplaceAll(tc.statusJSON, "'", "'\\''") + "' ;;\n" +
+				"  *) exit 1 ;;\nesac\n"
+			if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			rep := mysteriousStatusViaMock(t, mockBin, repo)
+			if rep.Forecast == nil || rep.Forecast.Horizon != tc.wantHorizon {
+				t.Fatalf("forecast horizon mismatch: %+v", rep.Forecast)
+			}
+			if len(rep.Forecast.Steps) != 1 || rep.Forecast.Steps[0].Kind != tc.wantStepKind || rep.Forecast.Steps[0].ReasonCode != tc.wantReason {
+				t.Fatalf("forecast step mismatch: %+v", rep.Forecast.Steps)
+			}
+			if tc.wantStop != "" && rep.StopReason != tc.wantStop {
+				t.Fatalf("stop_reason = %q, want %q", rep.StopReason, tc.wantStop)
+			}
+			if tc.wantCont != "" && (rep.StopContinuation == nil || rep.StopContinuation.Command != tc.wantCont) {
+				t.Fatalf("stop_continuation = %+v, want command %q", rep.StopContinuation, tc.wantCont)
+			}
+			if len(rep.PendingSlots) != tc.wantSlots {
+				t.Fatalf("pending_slots = %+v, want %d slots", rep.PendingSlots, tc.wantSlots)
+			}
+			if tc.wantSlots > 0 {
+				if rep.PendingSlots[0].Role != tc.wantSlotRole || rep.PendingSlots[0].Lens != tc.wantSlotRole {
+					t.Fatalf("slot[0] role/lens = %+v, want %q", rep.PendingSlots[0], tc.wantSlotRole)
+				}
+				if rep.PendingSlots[0].CaptureOperation != tc.wantSlotOp {
+					t.Fatalf("slot[0] capture_operation = %q, want %q", rep.PendingSlots[0].CaptureOperation, tc.wantSlotOp)
+				}
+				if rep.PendingSlots[0].Binding["lineage"] != "review-1122334455667788" {
+					t.Fatalf("slot[0] binding = %+v", rep.PendingSlots[0].Binding)
+				}
+				if rep.PendingSlots[1].Role != "targeted-validator" && rep.PendingSlots[1].Role != "review-validator" {
+					t.Fatalf("slot[1] role = %q, want targeted-validator", rep.PendingSlots[1].Role)
+				}
+			}
+			// JSON must carry the additive fields (backward compat: omitempty only drops empties)
+			raw, err := json.Marshal(rep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{`"forecast"`} {
+				if !strings.Contains(string(raw), key) {
+					t.Fatalf("status JSON missing %s: %s", key, raw)
+				}
+			}
+		})
+	}
+	// Legacy forecast shape (action/reason_code without steps) still parses.
+	legacy := parseForecastForTest(t, `{"action":"stop","reason_code":"legacy_stop"}`)
+	if legacy == nil || legacy.Action != "stop" || legacy.ReasonCode != "legacy_stop" {
+		t.Fatalf("legacy forecast parse: %+v", legacy)
+	}
+	// Cost forecast passthrough on assess-like envelope.
+	cf := parseCostForecastForTest(t, `{"transport":"pi_host_relay","model_runs":2,"lenses":["review-risk"],"roles":["refuter"]}`)
+	if cf == nil || cf.Transport != "pi_host_relay" || cf.ModelRuns != 2 || len(cf.Lenses) != 1 || len(cf.Roles) != 1 {
+		t.Fatalf("cost_forecast parse: %+v", cf)
+	}
+}
+
+func mysteriousStatusViaMock(t *testing.T, mockBin, repo string) *StatusReport {
+	t.Helper()
+	rep, err := gentleAIStatus(mockBin, repo, "")
+	if err != nil {
+		t.Fatalf("gentleAIStatus failed: %v", err)
+	}
+	return rep
+}
+
+func parseForecastForTest(t *testing.T, raw string) *Forecast {
+	t.Helper()
+	var f Forecast
+	if err := json.Unmarshal([]byte(raw), &f); err != nil {
+		t.Fatal(err)
+	}
+	// VisibleForecast normalizes legacy action/reason_code when present.
+	return f.Visible()
+}
+
+func parseCostForecastForTest(t *testing.T, raw string) *CostForecast {
+	t.Helper()
+	var c CostForecast
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.IsEmpty() {
+		return nil
+	}
+	return &c
+}
+
 func TestReceiptFallbackFreshness_JDA007(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")

@@ -155,6 +155,9 @@ type gentleAIAssessResponse struct {
 	ReviewDueReason string                 `json:"review_due_reason"`
 	ChangedPaths    json.RawMessage        `json:"changed_paths"`
 	ChangedLines    int                    `json:"changed_lines"`
+	CostForecast    *CostForecast          `json:"cost_forecast"`
+	Forecast        *Forecast              `json:"forecast"`
+	StopReason      string                 `json:"stop_reason"`
 	Reasons         []gentleAIAssessReason `json:"reasons"`
 	Candidate       struct {
 		Kind           string `json:"kind"`
@@ -165,21 +168,65 @@ type gentleAIAssessResponse struct {
 }
 
 type gentleAIStatusResponse struct {
+	Action                     string                 `json:"action"`
+	ActionDisposition          string                 `json:"action_disposition"`
+	TargetIdentity             string                 `json:"target_identity"`
+	EligibleUntrackedInventory string                 `json:"eligible_untracked_inventory"`
+	Forecast                   Forecast               `json:"forecast"`
+	Receipt                    json.RawMessage        `json:"receipt"`
+	CostForecast               *CostForecast          `json:"cost_forecast"`
+	Binding                    map[string]string      `json:"binding"`
+	NextTransition             gentleAINextTransition `json:"next_transition"`
+}
+
+type gentleAINextTransition struct {
+	Kind                       string `json:"kind"`
 	Action                     string `json:"action"`
+	ReasonCode                 string `json:"reason_code"`
 	EligibleUntrackedInventory string `json:"eligible_untracked_inventory"`
-	Forecast                   struct {
-		Action     string `json:"action"`
-		ReasonCode string `json:"reason_code"`
-	} `json:"forecast"`
-	Binding        map[string]string `json:"binding"`
-	NextTransition struct {
-		Action                     string `json:"action"`
-		ReasonCode                 string `json:"reason_code"`
-		EligibleUntrackedInventory string `json:"eligible_untracked_inventory"`
-		Execute                    struct {
-			Arguments gentleAIArgMap `json:"arguments"`
-		} `json:"execute"`
-	} `json:"next_transition"`
+	Execute                    struct {
+		Arguments gentleAIArgMap    `json:"arguments"`
+		Binding   map[string]string `json:"binding"`
+	} `json:"execute"`
+	Collect      *gentleAICollect  `json:"collect"`
+	Continuation *StopContinuation `json:"continuation"`
+}
+
+type gentleAICollect struct {
+	Inputs []gentleAICollectInput `json:"inputs"`
+}
+
+type gentleAICollectInput struct {
+	Name             string                       `json:"name"`
+	Schema           string                       `json:"schema"`
+	CaptureOperation string                       `json:"capture_operation"`
+	Arguments        []gentleAITransitionArgument `json:"arguments"`
+	Submission       *gentleAISubmission          `json:"submission"`
+	ArtifactSubject  json.RawMessage              `json:"artifact_subject"`
+}
+
+type gentleAITransitionArgument struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+	Token string `json:"token"`
+}
+
+type gentleAISubmission struct {
+	OperationToken string                   `json:"operation_token"`
+	ArgumentTokens []string                 `json:"argument_tokens"`
+	Values         []CaptureSubmissionValue `json:"values"`
+	Value          *CaptureSubmissionValue  `json:"value"`
+}
+
+func (s *gentleAISubmission) toCaptureSubmission() *CaptureSubmission {
+	if s == nil {
+		return nil
+	}
+	vals := append([]CaptureSubmissionValue(nil), s.Values...)
+	if s.Value != nil && len(vals) == 0 {
+		vals = []CaptureSubmissionValue{*s.Value}
+	}
+	return &CaptureSubmission{OperationToken: s.OperationToken, ArgumentTokens: append([]string(nil), s.ArgumentTokens...), Values: vals}
 }
 
 type gentleAIPathManifest []string
@@ -578,6 +625,15 @@ func gentleAIAssess(bin string, opts AssessOptions) (*Assessment, error) {
 		CandidateSHA256: candidateHash,
 	}
 
+	if resp.CostForecast != nil && !resp.CostForecast.IsEmpty() {
+		res.CostForecast = resp.CostForecast
+	}
+	if resp.Forecast != nil && !resp.Forecast.IsEmpty() {
+		res.Forecast = resp.Forecast.Visible()
+	}
+	if strings.TrimSpace(resp.StopReason) != "" {
+		res.StopReason = strings.TrimSpace(resp.StopReason)
+	}
 	if res.ReviewDue {
 		matched, lenses, lReason := deriveLensesFromGentleAIReasons(resp.Reasons, touched, opts.EscalateItem, opts.EscalateReason)
 		res.MatchedRiskItems = matched
@@ -1114,6 +1170,44 @@ func queryGentleAIStatusTransition(bin, cwd, baseRef string, committedOnly bool,
 	return &resp, nil
 }
 
+// statusSurface extracts the S3 forecast/stop/pending-slot surface from a
+// gentle-ai status envelope without dropping typed stop detail.
+func statusSurface(resp *gentleAIStatusResponse) (fc *Forecast, stopReason string, cont *StopContinuation, slots []PendingSlot) {
+	if resp == nil {
+		return nil, "", nil, nil
+	}
+	if !resp.Forecast.IsEmpty() {
+		fc = resp.Forecast.Visible()
+	}
+	isStop := resp.Action == "stop" || resp.NextTransition.Kind == "stop" || (resp.NextTransition.Action == "stop" && resp.NextTransition.Kind == "")
+	if isStop {
+		stopReason = firstNonEmpty(resp.NextTransition.ReasonCode, resp.Forecast.ReasonCode, resp.Forecast.Action)
+		if resp.NextTransition.Continuation != nil {
+			cont = resp.NextTransition.Continuation
+		}
+	}
+	if resp.NextTransition.Collect != nil {
+		for _, in := range resp.NextTransition.Collect.Inputs {
+			role := ""
+			if in.CaptureOperation == "review.capture-refuter" {
+				role = "refuter"
+			} else if in.CaptureOperation == "review.capture-validation" {
+				role = "targeted-validator"
+			} else {
+				continue
+			}
+			binding := map[string]string{}
+			for _, a := range in.Arguments {
+				if a.Name != "" {
+					binding[a.Name] = a.Value
+				}
+			}
+			slots = append(slots, PendingSlot{Name: in.Name, Role: role, Lens: role, CaptureOperation: in.CaptureOperation, Schema: in.Schema, Binding: binding, Submission: in.Submission.toCaptureSubmission()})
+		}
+	}
+	return fc, stopReason, cont, slots
+}
+
 func isAlreadyAcknowledgedStatus(resp *gentleAIStatusResponse) bool {
 	if resp == nil {
 		return false
@@ -1192,8 +1286,13 @@ func gentleAIFreeze(bin, cwd, baseRef string, committedOnly bool, lenses []strin
 	if isAlreadyAcknowledgedStatus(statusResp) {
 		return nil, fmt.Errorf("candidate is already acknowledged in gentle-ai")
 	}
-	if statusResp.Action == "stop" || statusResp.NextTransition.Action == "stop" {
-		return nil, fmt.Errorf("gentle-ai stopped transition (%s)", firstNonEmpty(statusResp.NextTransition.ReasonCode, statusResp.Forecast.ReasonCode, "stop"))
+	if statusResp.Action == "stop" || statusResp.NextTransition.Action == "stop" || statusResp.NextTransition.Kind == "stop" {
+		_, stopReason, cont, _ := statusSurface(statusResp)
+		reason := firstNonEmpty(stopReason, "stop")
+		if cont != nil && strings.TrimSpace(cont.Command) != "" {
+			return nil, fmt.Errorf("gentle-ai stopped transition (%s): continuation: %s", reason, cont.Command)
+		}
+		return nil, fmt.Errorf("gentle-ai stopped transition (%s)", reason)
 	}
 
 	execArgs := statusResp.NextTransition.Execute.Arguments
@@ -1537,12 +1636,374 @@ func gentleAIRecordLens(bin, cwd, lineageID, lens string, rawJSON []byte) (*Rece
 			return sErr
 		}
 		updated = latest.toReceipt()
+		attachStatusSurfaceToReceipt(bin, cwd, lineageID, updated)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return updated, nil
+}
+
+// attachStatusSurfaceToReceipt best-effort refreshes forecast/stop/pending
+// slots on a receipt from fresh provider status. Failures leave the receipt
+// untouched — the capture already succeeded.
+func attachStatusSurfaceToReceipt(bin, cwd, lineageID string, rec *Receipt) {
+	if rec == nil {
+		return
+	}
+	resp, err := queryGentleAIStatusSurface(bin, cwd, lineageID)
+	if err != nil || resp == nil {
+		return
+	}
+	fc, stopReason, cont, slots := statusSurface(resp)
+	rec.Forecast = fc
+	rec.StopReason = stopReason
+	rec.StopContinuation = cont
+	if cont != nil && strings.TrimSpace(cont.Command) != "" {
+		rec.StopDetail = cont.Command
+	}
+	rec.PendingSlots = slots
+	if resp.CostForecast != nil && !resp.CostForecast.IsEmpty() {
+		rec.CostForecast = resp.CostForecast
+	}
+}
+
+func queryGentleAIStatusSurface(bin, cwd, lineageID string) (*gentleAIStatusResponse, error) {
+	args := []string{"review", "status", "--cwd", cwd}
+	if strings.TrimSpace(lineageID) != "" {
+		args = append(args, "--lineage", strings.TrimSpace(lineageID))
+	}
+	args = append(args, "--contract", gentleAIContractV2, "--next-transition")
+	out, err := runGentleAI(bin, cwd, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	var resp gentleAIStatusResponse
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("parse gentle-ai status JSON: %w", err)
+	}
+	return &resp, nil
+}
+
+// normalizeRoleSlot maps every accepted spelling of a provider role slot to
+// its canonical routing key: refuter | targeted-validator.
+func normalizeRoleSlot(role string) (string, error) {
+	switch strings.TrimSpace(role) {
+	case "refuter", "review-refuter":
+		return "refuter", nil
+	case "targeted-validator", "review-validator", "validator":
+		return "targeted-validator", nil
+	default:
+		return "", fmt.Errorf("invalid role slot %q (valid: refuter, targeted-validator, review-refuter, review-validator)", role)
+	}
+}
+
+func isRoleLens(lens string) bool {
+	_, err := normalizeRoleSlot(lens)
+	return err == nil
+}
+
+func validateNoOptionInjection(field, value string) error {
+	v := strings.TrimSpace(value)
+	if v == "" || strings.HasPrefix(v, "-") || strings.ContainsAny(v, "\x00\n\r") {
+		return fmt.Errorf("invalid %s %q: must be non-empty and must not start with '-' or contain newlines", field, value)
+	}
+	return nil
+}
+
+func gentleAIRecordRole(bin, cwd, lineageID, role, target, expectedRevision, repositoryContext, requestHash string, payload []byte) (*Receipt, error) {
+	canonical, err := normalizeRoleSlot(role)
+	if err != nil {
+		return nil, err
+	}
+	for field, v := range map[string]string{"target": target, "expected-revision": expectedRevision, "lineage": lineageID} {
+		if err := validateNoOptionInjection(field, v); err != nil {
+			return nil, err
+		}
+	}
+	if len(bytes.TrimSpace(payload)) == 0 {
+		return nil, fmt.Errorf("role payload is empty")
+	}
+	verb := "capture-refuter"
+	if canonical == "targeted-validator" {
+		verb = "capture-validation"
+		if err := validateNoOptionInjection("request-hash", requestHash); err != nil {
+			return nil, err
+		}
+	}
+	// Validate the provider role schema locally so a doomed invocation never
+	// burns authority: refuter needs refuter_request_hash + results[];
+	// validator needs targeted_validation_request_hash + correction_target_identity.
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &probe); err != nil {
+		return nil, fmt.Errorf("malformed provider role JSON: %w", err)
+	}
+	if canonical == "refuter" {
+		if _, ok := probe["refuter_request_hash"]; !ok {
+			return nil, fmt.Errorf("refuter payload missing refuter_request_hash")
+		}
+		if _, ok := probe["results"]; !ok {
+			return nil, fmt.Errorf("refuter payload missing results")
+		}
+	} else {
+		if _, ok := probe["targeted_validation_request_hash"]; !ok {
+			return nil, fmt.Errorf("validator payload missing targeted_validation_request_hash")
+		}
+		if _, ok := probe["correction_target_identity"]; !ok {
+			return nil, fmt.Errorf("validator payload missing correction_target_identity")
+		}
+	}
+	args := []string{"review", verb, "--cwd", cwd, "--lineage", lineageID, "--target", target, "--expected-revision", expectedRevision, "--input", "-"}
+	if canonical == "targeted-validator" {
+		args = append(args, "--request-hash", requestHash)
+	}
+	if strings.TrimSpace(repositoryContext) != "" {
+		if err := validateNoOptionInjection("repository-context", repositoryContext); err != nil {
+			return nil, err
+		}
+		args = append(args, "--repository-context", repositoryContext)
+	}
+	// gentle-ai 5.2.0 requires --agent when --input is used (host-relay submissions).
+	args = append(args, "--agent", "gentle-odd")
+	out, err := runGentleAI(bin, cwd, payload, args...)
+	if err != nil {
+		return nil, err
+	}
+	var resp gentleAICaptureResponse
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("parse gentle-ai %s JSON: %w\nraw: %s", verb, err, strings.TrimSpace(string(out)))
+	}
+	// Update the local session mirror when one exists: record the role result
+	// and, when this capture closed the lineage, capture ack tokens.
+	sess, _, sErr := loadGentleAISession(cwd, lineageID)
+	if sErr != nil {
+		return &Receipt{Backend: BackendGentleAI, LineageID: lineageID, Status: firstNonEmpty(resp.State, "frozen"), CandidateSHA256: target, CostForecast: nil}, nil
+	}
+	updated, uErr := applyRoleCaptureToSession(cwd, sess, canonical, resp)
+	if uErr != nil {
+		return nil, uErr
+	}
+	return updated, nil
+}
+
+func applyRoleCaptureToSession(cwd string, sess *gentleAISession, role string, resp gentleAICaptureResponse) (*Receipt, error) {
+	var updated *Receipt
+	err := withGentleAISessionLock(cwd, sess.LineageID, func() error {
+		latest, _, lErr := loadGentleAISession(cwd, sess.LineageID)
+		if lErr != nil {
+			return lErr
+		}
+		if latest.RecordedLenses == nil {
+			latest.RecordedLenses = map[string]LensResult{}
+		}
+		// Role results are not 4R lenses; keep them out of RecordedLenses so the
+		// frozen-lens completeness check in RecordLens stays truthful. The
+		// provider authority already admitted the role verdict.
+		if resp.State != "" && receiptStatusRank(resp.State) > receiptStatusRank(latest.Status) {
+			latest.Status = resp.State
+		}
+		if latest.Status != "acknowledged" && resp.Acknowledgement != nil && resp.Acknowledgement.Arguments != nil {
+			if v := resp.Acknowledgement.Arguments["target"]; strings.TrimSpace(v) != "" && strings.TrimSpace(latest.AckTarget) == "" {
+				latest.AckTarget = v
+			}
+			if v := resp.Acknowledgement.Arguments["expected-revision"]; strings.TrimSpace(v) != "" && strings.TrimSpace(latest.AckExpectedRevision) == "" {
+				latest.AckExpectedRevision = v
+			}
+			if v := resp.Acknowledgement.Arguments["token"]; strings.TrimSpace(v) != "" && strings.TrimSpace(latest.AckToken) == "" {
+				latest.AckToken = v
+			}
+		}
+		if _, sErr := saveGentleAISession(cwd, latest); sErr != nil {
+			return sErr
+		}
+		updated = latest.toReceipt()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+// MaintenanceOptions carries the explicit, human-supplied inputs for the
+// destructive maintenance verbs. Confirm must be true; the adapter never
+// invents an actor, reason, lineage, or authorization binding.
+type MaintenanceOptions struct {
+	Lineage                     string
+	Actor                       string
+	Reason                      string
+	Confirm                     bool
+	SuccessorLineage            string
+	ExpectedPredecessorRevision string
+	Disposition                 string
+	ExpectedRevision            string
+	SnapshotIdentity            string
+	CapturedLensResults         []string
+	FindingsPresent             bool
+	BaseRef                     string
+	CommittedOnly               bool
+}
+
+func validateMaintenanceCommon(op string, opts MaintenanceOptions) error {
+	if !opts.Confirm {
+		return fmt.Errorf("rdd %s requires explicit --confirm", op)
+	}
+	for field, v := range map[string]string{"lineage": opts.Lineage, "actor": opts.Actor, "reason": opts.Reason} {
+		if err := validateNoOptionInjection(field, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func gentleAIReclaim(bin, cwd string, opts MaintenanceOptions) (json.RawMessage, error) {
+	if err := validateMaintenanceCommon("reset", opts); err != nil {
+		return nil, err
+	}
+	if err := validateGentleAILineageID(opts.Lineage); err != nil {
+		return nil, err
+	}
+	out, err := runGentleAI(bin, cwd, nil, "review", "reclaim", "--cwd", cwd, "--lineage", opts.Lineage, "--actor", opts.Actor, "--reason", opts.Reason)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(bytes.TrimSpace(out)), nil
+}
+
+func gentleAIRecover(bin, cwd string, opts MaintenanceOptions) (json.RawMessage, error) {
+	if err := validateMaintenanceCommon("recover", opts); err != nil {
+		return nil, err
+	}
+	if err := validateGentleAILineageID(opts.Lineage); err != nil {
+		return nil, err
+	}
+	if err := validateNoOptionInjection("successor-lineage", opts.SuccessorLineage); err != nil {
+		return nil, err
+	}
+	if err := validateGentleAILineageID(opts.SuccessorLineage); err != nil {
+		return nil, err
+	}
+	// Read fresh status first (fail-closed): recover requires the provider's
+	// own disposition + target identity + predecessor revision. Never invent.
+	statusResp, err := queryGentleAIStatusSurface(bin, cwd, opts.Lineage)
+	if err != nil {
+		return nil, fmt.Errorf("rdd recover requires fresh gentle-ai status for lineage %s: %w", opts.Lineage, err)
+	}
+	disposition := strings.TrimSpace(opts.Disposition)
+	if statusResp.ActionDisposition != "" {
+		if disposition != "" && disposition != statusResp.ActionDisposition {
+			return nil, fmt.Errorf("rdd recover disposition %q does not match provider disposition %q; resubmit with the provider disposition", disposition, statusResp.ActionDisposition)
+		}
+		disposition = statusResp.ActionDisposition
+	}
+	if disposition == "" {
+		return nil, fmt.Errorf("rdd recover requires --disposition (scope_changed|invalidated|escalated); gentle-ai status for lineage %s published no action_disposition", opts.Lineage)
+	}
+	switch disposition {
+	case "scope_changed", "invalidated", "escalated":
+	default:
+		return nil, fmt.Errorf("rdd recover disposition %q is invalid (scope_changed|invalidated|escalated)", disposition)
+	}
+	predecessorRevision := strings.TrimSpace(opts.ExpectedPredecessorRevision)
+	if predecessorRevision == "" {
+		return nil, fmt.Errorf("rdd recover requires --expected-predecessor-revision (read it from gentle-ai review status --lineage %s); never invented", opts.Lineage)
+	}
+	if err := validateNoOptionInjection("expected-predecessor-revision", predecessorRevision); err != nil {
+		return nil, err
+	}
+	args := []string{"review", "recover", "--cwd", cwd,
+		"--predecessor-lineage", opts.Lineage,
+		"--expected-predecessor-revision", predecessorRevision,
+		"--successor-lineage", opts.SuccessorLineage,
+		"--disposition", disposition,
+		"--actor", opts.Actor,
+		"--reason", opts.Reason,
+	}
+	if strings.TrimSpace(opts.BaseRef) != "" {
+		if err := validateBaseRef(opts.BaseRef); err != nil {
+			return nil, err
+		}
+		args = append(args, "--base-ref", opts.BaseRef, "--committed-only")
+	}
+	if statusResp.TargetIdentityForRecover() != "" {
+		auth := nativeReviewRecoverAuthorization(opts, predecessorRevision, statusResp.TargetIdentityForRecover())
+		args = append(args, "--maintainer-authorization", auth)
+	}
+	out, err := runGentleAI(bin, cwd, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(bytes.TrimSpace(out)), nil
+}
+
+func (r *gentleAIStatusResponse) TargetIdentityForRecover() string {
+	// The v9 envelope carries target_identity at the top level; the mock/legacy
+	// binding map may carry it too. Read both, never invent.
+	if r == nil {
+		return ""
+	}
+	if strings.TrimSpace(r.TargetIdentity) != "" {
+		return r.TargetIdentity
+	}
+	if v := r.Binding["target_identity"]; strings.TrimSpace(v) != "" {
+		return v
+	}
+	return ""
+}
+
+func nativeReviewRecoverAuthorization(opts MaintenanceOptions, predecessorRevision, targetIdentity string) string {
+	return strings.Join([]string{
+		"gentle-ai.review-recovery-authorization/v1",
+		"predecessor_lineage=" + opts.Lineage,
+		"predecessor_revision=" + predecessorRevision,
+		"target_identity=" + targetIdentity,
+		"actor=" + strings.TrimSpace(opts.Actor),
+		"reason=" + strings.TrimSpace(opts.Reason),
+	}, "\n")
+}
+
+func gentleAIAbandon(bin, cwd string, opts MaintenanceOptions) (json.RawMessage, error) {
+	if err := validateMaintenanceCommon("abandon", opts); err != nil {
+		return nil, err
+	}
+	if opts.Reason != "operator_disposition" && opts.Reason != "retired_schema" {
+		return nil, fmt.Errorf("rdd abandon --reason must be operator_disposition or retired_schema (got %q)", opts.Reason)
+	}
+	if err := validateGentleAILineageID(opts.Lineage); err != nil {
+		return nil, err
+	}
+	// Abandon needs the exact maintainer binding derived from fresh plain
+	// status entries[]. Fail closed when any input is missing — never invent.
+	if strings.TrimSpace(opts.ExpectedRevision) == "" || strings.TrimSpace(opts.SnapshotIdentity) == "" {
+		return nil, fmt.Errorf("rdd abandon requires --expected-revision and --snapshot-identity read from fresh `gentle-ai review status` entries[] for lineage %s; refusing to invent the maintainer binding", opts.Lineage)
+	}
+	if err := validateNoOptionInjection("expected-revision", opts.ExpectedRevision); err != nil {
+		return nil, err
+	}
+	if err := validateNoOptionInjection("snapshot-identity", opts.SnapshotIdentity); err != nil {
+		return nil, err
+	}
+	captured := append([]string(nil), opts.CapturedLensResults...)
+	auth := nativeReviewAbandonAuthorization(opts.Lineage, opts.ExpectedRevision, opts.SnapshotIdentity, opts.Reason, captured, opts.FindingsPresent, opts.Actor)
+	out, err := runGentleAI(bin, cwd, nil, "review", "abandon", "--cwd", cwd, "--lineage", opts.Lineage, "--expected-revision", opts.ExpectedRevision, "--actor", opts.Actor, "--reason", opts.Reason, "--maintainer-authorization", auth)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(bytes.TrimSpace(out)), nil
+}
+
+func nativeReviewAbandonAuthorization(lineage, expectedRevision, snapshotIdentity, reason string, capturedLensResults []string, findingsPresent bool, actor string) string {
+	return strings.Join([]string{
+		"gentle-ai.review-abandon-authorization/v2",
+		"lineage=" + lineage,
+		"revision=" + expectedRevision,
+		"snapshot_identity=" + snapshotIdentity,
+		"reason=" + reason,
+		"captured_lens_results=" + strings.Join(capturedLensResults, ","),
+		fmt.Sprintf("findings_present=%v", findingsPresent),
+		"actor=" + strings.TrimSpace(actor),
+	}, "\n")
 }
 
 func gentleAIAcknowledge(bin, cwd, lineageID string) (*Receipt, error) {
@@ -1613,6 +2074,25 @@ func gentleAIStatus(bin, cwd, lineageID string) (*StatusReport, error) {
 		BackendState: &be,
 		Mode:         mode,
 		Receipts:     []Receipt{},
+	}
+	// Best-effort S3 surface: query the negotiated status (lineage-scoped when
+	// the caller named one) and surface forecast/stop/pending slots. A query
+	// failure never fails the report itself — receipts stay truthful.
+	{
+		surfaceResp, sErr := queryGentleAIStatusSurface(bin, cwd, lineageID)
+		if sErr == nil && surfaceResp != nil {
+			fc, stopReason, cont, slots := statusSurface(surfaceResp)
+			rep.Forecast = fc
+			rep.StopReason = stopReason
+			rep.StopContinuation = cont
+			if cont != nil && strings.TrimSpace(cont.Command) != "" {
+				rep.StopDetail = cont.Command
+			}
+			rep.PendingSlots = slots
+			if surfaceResp.CostForecast != nil && !surfaceResp.CostForecast.IsEmpty() {
+				rep.CostForecast = surfaceResp.CostForecast
+			}
+		}
 	}
 	if branch, bErr := gitutil.RunGit(cwd, "symbolic-ref", "-q", "--short", "HEAD"); bErr == nil && branch != "" {
 		rep.Branch = branch
