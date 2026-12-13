@@ -17,8 +17,10 @@ import (
 // Ported from Gentleman-Programming/gentle-shell lib/agent-profiles.ts & lib/agent-profile-pin.ts.
 
 const (
-	ProfilesKind    = "gentle-odd.agent_model_profiles"
-	ProfilesVersion = 1
+	ProfilesKind         = "gentle-odd.agent_model_profiles"
+	ProfilesVersion      = 1
+	ProfileExportKind    = "gentle-odd.agent_model_profile"
+	ProfileExportVersion = 1
 
 	ModeOrganic        = "organic"
 	ModeFullDelegation = "full-delegation"
@@ -38,10 +40,10 @@ var (
 		"jd-fix-agent",
 	}
 
-	validRoleSet    = toSet(ValidRoles)
-	validEfforts    = map[string]bool{"": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true}
-	profileNameRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	reservedNames   = map[string]bool{"__proto__": true, "constructor": true, "prototype": true}
+	validRoleSet  = toSet(ValidRoles)
+	validEfforts  = map[string]bool{"": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true}
+	profileNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	reservedNames = map[string]bool{"__proto__": true, "constructor": true, "prototype": true}
 )
 
 func toSet(items []string) map[string]bool {
@@ -358,13 +360,223 @@ func ResolveRole(cwd, role, modelOverride, effortOverride string) (ResolvedRole,
 }
 
 func isValidProfileName(name string) bool {
-	return profileNameRe.MatchString(name) && !reservedNames[name]
+	return ValidateProfileName(name) == nil
+}
+
+// ValidateProfileName rejects empty/whitespace-only names, path separators,
+// control characters, overlong names, and reserved record keys. It mirrors
+// gentle-pi's PROFILE_NAME_PATTERN + reserved-names rule.
+func ValidateProfileName(name string) error {
+	if name == "" {
+		return fmt.Errorf("invalid profile name: name must not be empty")
+	}
+	if strings.TrimSpace(name) != name {
+		return fmt.Errorf("invalid profile name %q: leading or trailing whitespace", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid profile name %q: control characters are not allowed", name)
+		}
+	}
+	if strings.ContainsAny(name, "/\\") {
+		return fmt.Errorf("invalid profile name %q: path separators are not allowed", name)
+	}
+	if !profileNameRe.MatchString(name) {
+		return fmt.Errorf("invalid profile name %q: use 1-64 characters (letters, numbers, '.', '_', '-') starting with a letter or number", name)
+	}
+	if reservedNames[name] {
+		return fmt.Errorf("invalid profile name %q: name is reserved", name)
+	}
+	return nil
+}
+
+func cloneRoles(src map[string]RoleRouting) map[string]RoleRouting {
+	out := make(map[string]RoleRouting, len(src))
+	for role, cfg := range src {
+		out[role] = RoleRouting{Model: cfg.Model, Effort: cfg.Effort, Fallbacks: append([]string(nil), cfg.Fallbacks...)}
+	}
+	return out
+}
+
+// DuplicateProfile deep-copies profile `from` (roles + workflow) to `to`.
+func DuplicateProfile(pf *ProfilesFile, from, to string) error {
+	if err := ValidateProfileName(from); err != nil {
+		return err
+	}
+	if err := ValidateProfileName(to); err != nil {
+		return err
+	}
+	cfg, ok := pf.Profiles[from]
+	if !ok {
+		return fmt.Errorf("profile %q not found", from)
+	}
+	if _, exists := pf.Profiles[to]; exists {
+		return fmt.Errorf("profile %q already exists", to)
+	}
+	if pf.Profiles == nil {
+		pf.Profiles = map[string]map[string]RoleRouting{}
+	}
+	if pf.Workflow == nil {
+		pf.Workflow = map[string]ProfileWorkflow{}
+	}
+	pf.Profiles[to] = cloneRoles(cfg)
+	if wf, ok := pf.Workflow[from]; ok {
+		pf.Workflow[to] = wf
+	}
+	return nil
+}
+
+// RenameProfile moves profile `from` to `to`, updating Active and the
+// per-profile workflow entry so no stale key survives.
+func RenameProfile(pf *ProfilesFile, from, to string) error {
+	if err := ValidateProfileName(from); err != nil {
+		return err
+	}
+	if err := ValidateProfileName(to); err != nil {
+		return err
+	}
+	cfg, ok := pf.Profiles[from]
+	if !ok {
+		return fmt.Errorf("profile %q not found", from)
+	}
+	if _, exists := pf.Profiles[to]; exists {
+		return fmt.Errorf("profile %q already exists", to)
+	}
+	delete(pf.Profiles, from)
+	pf.Profiles[to] = cfg
+	if wf, ok := pf.Workflow[from]; ok {
+		delete(pf.Workflow, from)
+		pf.Workflow[to] = wf
+	}
+	if pf.Active == from {
+		pf.Active = to
+	}
+	return nil
+}
+
+// DeleteProfile removes a profile and its workflow entry. Deleting the last
+// remaining profile is refused; deleting the active profile moves Active to
+// the first surviving profile (sorted).
+func DeleteProfile(pf *ProfilesFile, name string) error {
+	if err := ValidateProfileName(name); err != nil {
+		return err
+	}
+	if _, ok := pf.Profiles[name]; !ok {
+		return fmt.Errorf("profile %q not found", name)
+	}
+	if len(pf.Profiles) <= 1 {
+		return fmt.Errorf("cannot delete the last remaining profile %q", name)
+	}
+	delete(pf.Profiles, name)
+	delete(pf.Workflow, name)
+	if pf.Active == name {
+		names := make([]string, 0, len(pf.Profiles))
+		for k := range pf.Profiles {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		pf.Active = names[0]
+	}
+	return nil
+}
+
+// ProfileExportPayload is the single-profile export/import document.
+type ProfileExportPayload struct {
+	Kind     string                 `json:"kind"`
+	Version  int                    `json:"version"`
+	Name     string                 `json:"name"`
+	Roles    map[string]RoleRouting `json:"roles,omitempty"`
+	Config   map[string]RoleRouting `json:"config,omitempty"`
+	Workflow *ProfileWorkflow       `json:"workflow,omitempty"`
+}
+
+func (p *ProfileExportPayload) roles() map[string]RoleRouting {
+	if len(p.Roles) > 0 {
+		return p.Roles
+	}
+	return p.Config
+}
+
+// BuildExportPayload snapshots one profile into an export payload.
+func BuildExportPayload(pf *ProfilesFile, name string) (*ProfileExportPayload, error) {
+	cfg, ok := pf.Profiles[name]
+	if !ok {
+		return nil, fmt.Errorf("profile %q not found", name)
+	}
+	p := &ProfileExportPayload{
+		Kind:    ProfileExportKind,
+		Version: ProfileExportVersion,
+		Name:    name,
+		Roles:   cloneRoles(cfg),
+	}
+	if wf, ok := pf.Workflow[name]; ok {
+		wfCopy := wf
+		p.Workflow = &wfCopy
+	}
+	return p, nil
+}
+
+// ParseExportPayload validates an export payload: kind/version, profile name,
+// known roles, and valid efforts. profiles.json itself is never touched here.
+func ParseExportPayload(data []byte) (*ProfileExportPayload, error) {
+	var p ProfileExportPayload
+	if err := json.Unmarshal(data, &p); err != nil {
+		return nil, fmt.Errorf("parse profile export: %w", err)
+	}
+	if p.Kind != ProfileExportKind {
+		return nil, fmt.Errorf("invalid profile export kind %q (want %q)", p.Kind, ProfileExportKind)
+	}
+	if p.Version != ProfileExportVersion {
+		return nil, fmt.Errorf("unsupported profile export version %d (want %d)", p.Version, ProfileExportVersion)
+	}
+	if err := ValidateProfileName(p.Name); err != nil {
+		return nil, err
+	}
+	roles := p.roles()
+	if len(roles) == 0 {
+		return nil, fmt.Errorf("profile export %q has no role routing", p.Name)
+	}
+	for role, cfg := range roles {
+		if !validRoleSet[role] {
+			return nil, fmt.Errorf("unknown role %q in profile export %q (valid: %s)", role, p.Name, strings.Join(ValidRoles, ", "))
+		}
+		if !validEfforts[cfg.Effort] {
+			return nil, fmt.Errorf("invalid effort %q for role %q in profile export %q", cfg.Effort, role, p.Name)
+		}
+		for _, m := range append([]string{cfg.Model}, cfg.Fallbacks...) {
+			for _, r := range m {
+				if r < 0x20 || r == 0x7f {
+					return nil, fmt.Errorf("model id for role %q contains control characters", role)
+				}
+			}
+		}
+	}
+	if p.Workflow != nil && p.Workflow.OrchestratorMode != ModeOrganic && p.Workflow.OrchestratorMode != ModeFullDelegation {
+		return nil, fmt.Errorf("invalid orchestrator mode %q in profile export %q", p.Workflow.OrchestratorMode, p.Name)
+	}
+	p.Roles = roles
+	p.Config = nil
+	return &p, nil
+}
+
+// syncRepoPinAfterRename best-effort rewrites a repo pin naming the old profile.
+func syncRepoPinAfterRename(cwd, oldName, newName string) {
+	if ReadRepoPin(cwd) == oldName {
+		_ = SetRepoPin(cwd, newName)
+	}
+}
+
+// syncRepoPinAfterDelete best-effort clears a repo pin naming the deleted profile.
+func syncRepoPinAfterDelete(cwd, name string) {
+	if ReadRepoPin(cwd) == name {
+		_ = SetRepoPin(cwd, "")
+	}
 }
 
 // RunCLI handles `gentle-odd profile ...` subcommands.
 func RunCLI(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role>")
+		return fmt.Errorf("usage: gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role|duplicate|rename|delete|export|import>")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -560,6 +772,155 @@ func RunCLI(args []string) error {
 			return err
 		}
 		return printJSON(map[string]any{"profile": targetProfile, "role": role, "routing": cur})
+
+	case "duplicate":
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: gentle-odd profile duplicate <from> <to>")
+		}
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		if err := DuplicateProfile(pf, rest[0], rest[1]); err != nil {
+			return err
+		}
+		if err := SaveProfiles(pf); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"duplicated": rest[1], "from": rest[0]})
+
+	case "rename":
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: gentle-odd profile rename <from> <to> [--cwd <dir>]")
+		}
+		from, to := rest[0], rest[1]
+		fs := flag.NewFlagSet("profile rename", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "repository directory (syncs its profile pin)")
+		if err := fs.Parse(rest[2:]); err != nil {
+			return err
+		}
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		if err := RenameProfile(pf, from, to); err != nil {
+			return err
+		}
+		if err := SaveProfiles(pf); err != nil {
+			return err
+		}
+		syncRepoPinAfterRename(resolveCWD(*cwd), from, to)
+		return printJSON(map[string]any{"renamed": to, "from": from, "active": pf.Active})
+
+	case "delete":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: gentle-odd profile delete <name> [--cwd <dir>]")
+		}
+		name := rest[0]
+		fs := flag.NewFlagSet("profile delete", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "repository directory (clears its pin if it names the profile)")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		if err := DeleteProfile(pf, name); err != nil {
+			return err
+		}
+		if err := SaveProfiles(pf); err != nil {
+			return err
+		}
+		syncRepoPinAfterDelete(resolveCWD(*cwd), name)
+		return printJSON(map[string]any{"deleted": name, "active": pf.Active})
+
+	case "export":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: gentle-odd profile export <name> [--out <file>]")
+		}
+		name := rest[0]
+		fs := flag.NewFlagSet("profile export", flag.ContinueOnError)
+		outFile := fs.String("out", "", "write payload to file instead of stdout")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		payload, err := BuildExportPayload(pf, name)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(*outFile) != "" {
+			data, err := json.MarshalIndent(payload, "", "  ")
+			if err != nil {
+				return err
+			}
+			data = append(data, '\n')
+			if dir := filepath.Dir(*outFile); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return err
+				}
+			}
+			if err := os.WriteFile(*outFile, data, 0o644); err != nil {
+				return err
+			}
+			return printJSON(map[string]any{"exported": name, "out": *outFile})
+		}
+		return printJSON(payload)
+
+	case "import":
+		fs := flag.NewFlagSet("profile import", flag.ContinueOnError)
+		inFile := fs.String("in", "", "profile export JSON file")
+		nameOverride := fs.String("name", "", "import under this name instead of the payload name")
+		force := fs.Bool("force", false, "overwrite an existing profile with the same name")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*inFile) == "" {
+			return fmt.Errorf("usage: gentle-odd profile import --in <file> [--name <override>] [--force]")
+		}
+		data, err := os.ReadFile(*inFile)
+		if err != nil {
+			return err
+		}
+		payload, err := ParseExportPayload(data)
+		if err != nil {
+			return err
+		}
+		target := payload.Name
+		if strings.TrimSpace(*nameOverride) != "" {
+			target = strings.TrimSpace(*nameOverride)
+		}
+		if err := ValidateProfileName(target); err != nil {
+			return err
+		}
+		pf, _, err := LoadProfiles()
+		if err != nil {
+			return err
+		}
+		_, exists := pf.Profiles[target]
+		if exists && !*force {
+			return fmt.Errorf("profile %q already exists (pass --force to overwrite)", target)
+		}
+		if pf.Profiles == nil {
+			pf.Profiles = map[string]map[string]RoleRouting{}
+		}
+		if pf.Workflow == nil {
+			pf.Workflow = map[string]ProfileWorkflow{}
+		}
+		pf.Profiles[target] = cloneRoles(payload.Roles)
+		if payload.Workflow != nil {
+			pf.Workflow[target] = *payload.Workflow
+		} else if exists {
+			delete(pf.Workflow, target)
+		}
+		if err := SaveProfiles(pf); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"imported": target, "forced": *force && exists})
 
 	default:
 		return fmt.Errorf("unknown profile subcommand %q", sub)

@@ -284,7 +284,7 @@ func (a *App) renderRolesTab(b *strings.Builder, w int) {
 		}
 		fb := "-"
 		if len(cfg.Fallbacks) > 0 {
-			fb = cfg.Fallbacks[0]
+			fb = strings.Join(cfg.Fallbacks, " → ")
 		}
 		sel := a.Cursor[TabRoles] == i
 		marker := "  "
@@ -384,15 +384,29 @@ func (a *App) renderOverlay(b *strings.Builder, w int) {
 		b.WriteString(boxLine(ansiDim+"Clones current role models from profile '"+a.ActiveProfile+"'."+ansiReset, w))
 		b.WriteString(boxBottom(w))
 
+	case OverlayRenameProfile:
+		b.WriteString(boxTop(ansiPink+ansiBold+"Rename Profile"+ansiReset, w))
+		nameDisplay := a.RenameInput
+		if nameDisplay == "" {
+			nameDisplay = ansiDim + "(type a name)" + ansiReset
+		} else {
+			nameDisplay = ansiBold + nameDisplay + ansiPink + "▏" + ansiReset
+		}
+		b.WriteString(boxLine("New name:  "+nameDisplay, w))
+		b.WriteString(boxLine(ansiDim+fmt.Sprintf("Renames '%s'; Active moves with it.", a.ActiveProfile)+ansiReset, w))
+		b.WriteString(boxBottom(w))
+
+	case OverlayConfirmDeleteProfile:
+		b.WriteString(boxTop(ansiPink+ansiBold+"Delete Profile"+ansiReset, w))
+		b.WriteString(boxLine(ansiAmber+fmt.Sprintf("Really delete profile %q?", a.DeleteTarget)+ansiReset, w))
+		b.WriteString(boxLine(ansiDim+"This cannot be undone. Enter confirms, Esc cancels."+ansiReset, w))
+		b.WriteString(boxBottom(w))
+
 	case OverlayRoleEditor:
 		cur := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]
 		model := cur.Model
 		if model == "" {
 			model = "(inherit default)"
-		}
-		fb := "(none)"
-		if len(cur.Fallbacks) > 0 {
-			fb = cur.Fallbacks[0]
 		}
 		var effortPills strings.Builder
 		for _, ef := range effortOrder {
@@ -403,17 +417,48 @@ func (a *App) renderOverlay(b *strings.Builder, w int) {
 			effortPills.WriteString(pill(lbl, cur.Effort == ef) + " ")
 		}
 
-		b.WriteString(boxTop(ansiPink+ansiBold+"Configure Role: "+a.RoleEditorRole+ansiReset, w))
-		editorRows := []string{
-			fmt.Sprintf("%-12s  %s%s%s  %s(Enter to search & pick)%s", "Model", ansiCyan+ansiBold, model, ansiReset, ansiDim, ansiReset),
-			fmt.Sprintf("%-12s  %s", "Effort", effortPills.String()),
-			fmt.Sprintf("%-12s  %s%s%s  %s(Enter to search & pick)%s", "Fallback", ansiCyan, fb, ansiReset, ansiDim, ansiReset),
+		labelRow := func(cursorIdx int, label string) string {
+			return fmt.Sprintf("%-12s", label)
 		}
-		for i, r := range editorRows {
-			if i == a.RoleEditorCursor {
-				b.WriteString(boxSelectedLine(ansiPink+"▸ "+ansiReset+r, w))
-			} else {
-				b.WriteString(boxLine("  "+r, w))
+		_ = labelRow
+
+		b.WriteString(boxTop(ansiPink+ansiBold+"Configure Role: "+a.RoleEditorRole+ansiReset, w))
+		// Row 0: Model
+		modelRow := fmt.Sprintf("%-12s  %s%s%s  %s(Enter to search & pick)%s", "Model", ansiCyan+ansiBold, model, ansiReset, ansiDim, ansiReset)
+		if a.RoleEditorCursor == 0 {
+			b.WriteString(boxSelectedLine(ansiPink+"▸ "+ansiReset+modelRow, w))
+		} else {
+			b.WriteString(boxLine("  "+modelRow, w))
+		}
+		// Row 1: Effort
+		effortRow := fmt.Sprintf("%-12s  %s", "Effort", effortPills.String())
+		if a.RoleEditorCursor == 1 {
+			b.WriteString(boxSelectedLine(ansiPink+"▸ "+ansiReset+effortRow, w))
+		} else {
+			b.WriteString(boxLine("  "+effortRow, w))
+		}
+		// Row 2: Fallbacks (all ordered entries; Enter appends via picker)
+		fbHeaderRow := fmt.Sprintf("%-12s  %s(%d — Enter to add, K/J reorder, x remove, X clear)%s", "Fallbacks", ansiDim, len(cur.Fallbacks), ansiReset)
+		if a.RoleEditorCursor == 2 {
+			b.WriteString(boxSelectedLine(ansiPink+"▸ "+ansiReset+fbHeaderRow, w))
+		} else {
+			b.WriteString(boxLine("  "+fbHeaderRow, w))
+		}
+		if len(cur.Fallbacks) == 0 {
+			b.WriteString(boxLine("    "+ansiDim+"(none)"+ansiReset, w))
+		} else {
+			sel := a.FallbackCursor()
+			for i, fb := range cur.Fallbacks {
+				mark := "  ○ "
+				if i == sel {
+					mark = ansiPink + "▸ " + ansiReset
+				}
+				line := fmt.Sprintf("%s%d. %s%s%s", mark, i+1, ansiCyan, fb, ansiReset)
+				if i == sel && a.RoleEditorCursor == 2 {
+					b.WriteString(boxSelectedLine(line, w))
+				} else {
+					b.WriteString(boxLine("    "+line, w))
+				}
 			}
 		}
 		b.WriteString(boxBottom(w))
@@ -455,17 +500,15 @@ func (a *App) renderOverlay(b *strings.Builder, w int) {
 			curCfg := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]
 			activeVal := curCfg.Model
 			if a.PickerForFallbck {
-				activeVal = ""
-				if len(curCfg.Fallbacks) > 0 {
-					activeVal = curCfg.Fallbacks[0]
-				}
+				// Add-mode picker: nothing is pre-marked; Enter appends.
+				activeVal = "\x00add-fallback"
 			}
 			for i := start; i < end; i++ {
 				m := items[i]
 				label := m
 				if label == "" {
 					if a.PickerForFallbck {
-						label = "(none — disable fallback)"
+						label = "(none — clear all fallbacks)"
 					} else {
 						label = "(inherit default agy model)"
 					}
@@ -501,9 +544,19 @@ func (a *App) renderFooter(b *strings.Builder, w int) {
 	var hint string
 	switch a.Overlay {
 	case OverlayNone:
-		hint = "↑/↓ Move   ·   Enter / ←→ Select   ·   Tab Switch tab   ·   Esc / q Quit"
-	case OverlayProfilePicker, OverlayRoleEditor:
+		if a.Tab == TabModes {
+			hint = "↑/↓ Move   ·   Enter / ←→ Select   ·   c/d Duplicate   ·   r Rename   ·   x Delete   ·   Tab Switch tab   ·   Esc / q Quit"
+		} else {
+			hint = "↑/↓ Move   ·   Enter / ←→ Select   ·   Tab Switch tab   ·   Esc / q Quit"
+		}
+	case OverlayProfilePicker:
 		hint = "↑/↓ Move   ·   Enter Select   ·   Esc Back"
+	case OverlayRoleEditor:
+		hint = "↑/↓ Move   ·   Enter Pick/add   ·   K/J Reorder fallback   ·   x Remove fallback   ·   X Clear fallbacks   ·   Esc Back"
+	case OverlayRenameProfile:
+		hint = "Type name   ·   Enter Rename   ·   Backspace Delete   ·   Esc Cancel"
+	case OverlayConfirmDeleteProfile:
+		hint = "Enter Confirm delete   ·   Esc Cancel"
 	case OverlayModelPicker:
 		hint = "Type to filter   ·   ↑/↓ Move   ·   Enter Apply   ·   Backspace Clear   ·   Esc Back"
 	case OverlayNewProfile:

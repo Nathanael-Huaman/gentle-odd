@@ -1,9 +1,11 @@
 package profiles
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -72,6 +74,222 @@ func TestProfileModesAndPrecedence(t *testing.T) {
 	m = ResolveEffectiveMode(repo)
 	if m.Mode != ModeOrganic || m.Source != "repo" {
 		t.Fatalf("expected repo organic override, got %+v", m)
+	}
+}
+
+func TestValidateProfileNameTable(t *testing.T) {
+	valid := []string{"default", "a", "A1._-x", "strict-fd", strings.Repeat("x", 64)}
+	for _, n := range valid {
+		if err := ValidateProfileName(n); err != nil {
+			t.Errorf("expected %q valid, got %v", n, err)
+		}
+	}
+	invalid := []string{"", " ", "  x", "x ", "a/b", `a\b`, "../x", "a b", "a\tb", "a\nb", "__proto__", "constructor", "prototype", "-lead", ".lead", strings.Repeat("x", 65), "café"}
+	for _, n := range invalid {
+		if err := ValidateProfileName(n); err == nil {
+			t.Errorf("expected %q invalid", n)
+		}
+	}
+}
+
+func TestProfileDuplicateRenameDeleteExportImport(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	must := func(err error, what string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	load := func() *ProfilesFile {
+		t.Helper()
+		pf, _, err := LoadProfiles()
+		must(err, "load profiles")
+		return pf
+	}
+
+	must(RunCLI([]string{"create", "alpha", "--mode", ModeFullDelegation}), "create alpha")
+	must(RunCLI([]string{"set-role", "gentle-ai-worker", "--profile", "alpha", "--model", "m-worker", "--fallback", "fb-1,fb-2"}), "set-role alpha")
+
+	// duplicate: deep copy of roles + workflow
+	must(RunCLI([]string{"duplicate", "alpha", "beta"}), "duplicate alpha->beta")
+	pf := load()
+	if got := pf.Profiles["beta"]["gentle-ai-worker"]; got.Model != "m-worker" || len(got.Fallbacks) != 2 {
+		t.Fatalf("duplicate must copy routing, got %+v", got)
+	}
+	if pf.Workflow["beta"].OrchestratorMode != ModeFullDelegation {
+		t.Fatalf("duplicate must copy workflow, got %+v", pf.Workflow["beta"])
+	}
+	if err := RunCLI([]string{"duplicate", "alpha", "beta"}); err == nil {
+		t.Error("duplicate onto existing name must fail")
+	}
+	if err := RunCLI([]string{"duplicate", "missing", "x1"}); err == nil {
+		t.Error("duplicate of missing profile must fail")
+	}
+	must(RunCLI([]string{"set-role", "gentle-ai-worker", "--profile", "beta", "--fallback", "only"}), "set-role beta")
+	if n := len(load().Profiles["alpha"]["gentle-ai-worker"].Fallbacks); n != 2 {
+		t.Errorf("duplicate must deep-copy fallbacks; alpha now has %d", n)
+	}
+
+	// rename: moves Active + Workflow key
+	must(RunCLI([]string{"use", "beta"}), "use beta")
+	must(RunCLI([]string{"rename", "beta", "gamma"}), "rename beta->gamma")
+	pf = load()
+	if pf.Active != "gamma" {
+		t.Errorf("rename must move Active, got %q", pf.Active)
+	}
+	if _, ok := pf.Profiles["beta"]; ok {
+		t.Error("rename must remove old profile key")
+	}
+	if _, ok := pf.Workflow["beta"]; ok {
+		t.Error("rename must remove old workflow key")
+	}
+	if pf.Workflow["gamma"].OrchestratorMode != ModeFullDelegation {
+		t.Error("rename must move workflow entry to new name")
+	}
+
+	// invalid renames fail and leave the store byte-identical
+	before, err := os.ReadFile(profilesPath())
+	must(err, "read store before invalid renames")
+	for _, bad := range []string{"", " ", "a/b", `a\b`, "../x", "__proto__", "alpha"} {
+		if err := RunCLI([]string{"rename", "gamma", bad}); err == nil {
+			t.Errorf("rename to %q must fail", bad)
+		}
+	}
+	after, err := os.ReadFile(profilesPath())
+	must(err, "read store after invalid renames")
+	if string(before) != string(after) {
+		t.Error("rejected renames must leave profiles.json unchanged")
+	}
+
+	// export alpha to a file: single-profile payload
+	out := filepath.Join(t.TempDir(), "alpha.json")
+	must(RunCLI([]string{"export", "alpha", "--out", out}), "export alpha")
+	data, err := os.ReadFile(out)
+	must(err, "read export file")
+	var payload struct {
+		Kind  string `json:"kind"`
+		Name  string `json:"name"`
+		Roles map[string]struct {
+			Model     string   `json:"model"`
+			Fallbacks []string `json:"fallbacks"`
+		} `json:"roles"`
+	}
+	must(json.Unmarshal(data, &payload), "decode export payload")
+	if payload.Kind != ProfileExportKind || payload.Name != "alpha" {
+		t.Fatalf("unexpected export payload header: %+v", payload)
+	}
+	if len(payload.Roles["gentle-ai-worker"].Fallbacks) != 2 {
+		t.Fatalf("export must carry all fallbacks: %+v", payload.Roles["gentle-ai-worker"])
+	}
+	if err := RunCLI([]string{"export", "missing", "--out", out}); err == nil {
+		t.Error("export of missing profile must fail")
+	}
+
+	// import: override name, conflict without --force, then --force
+	must(RunCLI([]string{"import", "--in", out, "--name", "imported"}), "import as imported")
+	pf = load()
+	if _, ok := pf.Profiles["imported"]; !ok {
+		t.Fatal("import must create the overridden profile")
+	}
+	if pf.Workflow["imported"].OrchestratorMode != ModeFullDelegation {
+		t.Error("import must carry the workflow mode")
+	}
+	if err := RunCLI([]string{"import", "--in", out, "--name", "imported"}); err == nil {
+		t.Error("re-import without --force must fail")
+	}
+	must(RunCLI([]string{"import", "--in", out, "--name", "imported", "--force"}), "force import")
+	// payload default name (alpha) already exists
+	if err := RunCLI([]string{"import", "--in", out}); err == nil {
+		t.Error("import under existing payload name without --force must fail")
+	}
+	if err := RunCLI([]string{"import", "--in", out, "--name", "a/b"}); err == nil {
+		t.Error("import with invalid override name must fail")
+	}
+
+	// invalid import payloads: bad kind, unknown role, bad effort, bad name
+	badDir := t.TempDir()
+	writeBad := func(name, body string) string {
+		p := filepath.Join(badDir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	badCases := map[string]string{
+		"kind":    `{"kind":"nope","version":1,"name":"badkind","roles":{"gentle-ai-worker":{"model":"m"}}}`,
+		"role":    `{"kind":"` + ProfileExportKind + `","version":1,"name":"badrole","roles":{"no-such-role":{"model":"m"}}}`,
+		"effort":  `{"kind":"` + ProfileExportKind + `","version":1,"name":"badeffort","roles":{"gentle-ai-worker":{"model":"m","effort":"turbo"}}}`,
+		"name":    `{"kind":"` + ProfileExportKind + `","version":1,"name":"a/b","roles":{"gentle-ai-worker":{"model":"m"}}}`,
+		"version": `{"kind":"` + ProfileExportKind + `","version":99,"name":"badver","roles":{"gentle-ai-worker":{"model":"m"}}}`,
+	}
+	for label, body := range badCases {
+		p := writeBad(label+".json", body)
+		if err := RunCLI([]string{"import", "--in", p}); err == nil {
+			t.Errorf("import with bad %s must fail", label)
+		}
+	}
+	pf = load()
+	for _, name := range []string{"badkind", "badrole", "badeffort", "badver"} {
+		if _, ok := pf.Profiles[name]; ok {
+			t.Errorf("rejected import must not create profile %q", name)
+		}
+	}
+
+	// delete active profile (gamma): Active moves to a survivor, workflow entry gone
+	must(RunCLI([]string{"delete", "gamma"}), "delete active gamma")
+	pf = load()
+	if _, ok := pf.Profiles["gamma"]; ok {
+		t.Error("delete must remove the profile")
+	}
+	if pf.Active == "gamma" {
+		t.Error("delete of active profile must move Active")
+	}
+	if _, ok := pf.Workflow["gamma"]; ok {
+		t.Error("delete must remove the workflow entry")
+	}
+	if err := RunCLI([]string{"delete", "gamma"}); err == nil {
+		t.Error("delete of missing profile must fail")
+	}
+	if err := RunCLI([]string{"delete", "a/b"}); err == nil {
+		t.Error("delete with invalid name must fail")
+	}
+
+	// refuse deleting the last remaining profile
+	must(RunCLI([]string{"delete", "alpha"}), "delete alpha")
+	must(RunCLI([]string{"delete", "imported"}), "delete imported")
+	pf = load()
+	if len(pf.Profiles) != 1 {
+		t.Fatalf("expected exactly the default profile left, got %v", pf.Profiles)
+	}
+	if err := RunCLI([]string{"delete", pf.Active}); err == nil {
+		t.Error("deleting the last remaining profile must fail")
+	}
+	if n := len(load().Profiles); n != 1 {
+		t.Errorf("refused last-profile delete must leave the store unchanged, profiles=%d", n)
+	}
+}
+
+func TestProfileRenameDeleteUpdatesRepoPin(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initTestRepo(t)
+	must := func(err error, what string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	must(RunCLI([]string{"create", "pinned-1"}), "create pinned-1")
+	must(RunCLI([]string{"pin", "pinned-1", "--cwd", repo}), "pin pinned-1")
+	if got := ReadRepoPin(repo); got != "pinned-1" {
+		t.Fatalf("expected pin pinned-1, got %q", got)
+	}
+	must(RunCLI([]string{"rename", "pinned-1", "pinned-2", "--cwd", repo}), "rename pinned")
+	if got := ReadRepoPin(repo); got != "pinned-2" {
+		t.Fatalf("rename must update the repo pin, got %q", got)
+	}
+	must(RunCLI([]string{"delete", "pinned-2", "--cwd", repo}), "delete pinned")
+	if got := ReadRepoPin(repo); got != "" {
+		t.Fatalf("delete must clear a repo pin naming the deleted profile, got %q", got)
 	}
 }
 

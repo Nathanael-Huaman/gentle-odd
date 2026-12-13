@@ -143,6 +143,8 @@ func TestRedesignedTUIPillsModalsAndSearchablePicker(t *testing.T) {
 
 	// Esc closes Role Editor -> Tab 3 renders RDD & Repo Status -> q quits
 	app.HandleKey(KeyEsc)
+	// (multi-fallback + profile-management coverage lives in
+	// TestTUIMultiFallbackEditor and TestTUIProfileManagement below)
 	if app.Overlay != OverlayNone {
 		t.Fatalf("expected OverlayNone after Esc, got %v", app.Overlay)
 	}
@@ -153,5 +155,221 @@ func TestRedesignedTUIPillsModalsAndSearchablePicker(t *testing.T) {
 	app.HandleKey("q")
 	if !app.Quit {
 		t.Error("expected Quit=true")
+	}
+}
+
+func newTUIApp(t *testing.T, catalog []string) (*App, string) {
+	t.Helper()
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/unreachable")
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	repo := initTUIRepo(t)
+	app := NewApp(repo, catalog, true)
+	app.SetSize(92, 28)
+	return app, repo
+}
+
+func setRoleFallbacks(t *testing.T, app *App, profile, role string, fbs []string) {
+	t.Helper()
+	pf := app.Profiles
+	cur := pf.Profiles[profile][role]
+	cur.Fallbacks = append([]string(nil), fbs...)
+	if pf.Profiles[profile] == nil {
+		pf.Profiles[profile] = map[string]profiles.RoleRouting{}
+	}
+	pf.Profiles[profile][role] = cur
+	if err := profiles.SaveProfiles(pf); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func roleFallbacks(app *App, profile, role string) []string {
+	return app.Profiles.Profiles[profile][role].Fallbacks
+}
+
+func openRoleEditor(t *testing.T, app *App, roleIdx int) {
+	t.Helper()
+	app.HandleKey("2")
+	for i := 0; i < roleIdx; i++ {
+		app.HandleKey(KeyDown)
+	}
+	app.HandleKey(KeyEnter)
+	if app.Overlay != OverlayRoleEditor {
+		t.Fatalf("expected OverlayRoleEditor, got %v", app.Overlay)
+	}
+}
+
+func TestTUIMultiFallbackEditor(t *testing.T) {
+	catalog := []string{"model-a", "model-b", "model-c", "model-d"}
+	app, _ := newTUIApp(t, catalog)
+	role := "gentle-ai-worker" // ValidRoles[1]
+	setRoleFallbacks(t, app, "default", role, []string{"model-b", "model-c"})
+	app.Refresh()
+
+	openRoleEditor(t, app, 1)
+	// Editor shows ALL fallbacks, not only Fallbacks[0]
+	rendered := app.Render()
+	if !strings.Contains(rendered, "model-b") || !strings.Contains(rendered, "model-c") {
+		t.Fatalf("role editor must render every fallback:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "Fallbacks") {
+		t.Errorf("role editor must label the multi-fallback chain:\n%s", rendered)
+	}
+
+	// Navigate to the fallbacks row; Enter opens the picker in add mode
+	if app.FallbackCursor() != -1 {
+		t.Fatalf("expected no selected fallback initially, got %d", app.FallbackCursor())
+	}
+	app.HandleKey(KeyDown) // effort
+	app.HandleKey(KeyDown) // fallbacks row
+	if app.RoleEditorCursor != 2 {
+		t.Fatalf("expected fallbacks row cursor 2, got %d", app.RoleEditorCursor)
+	}
+	app.HandleKey(KeyEnter)
+	if app.Overlay != OverlayModelPicker {
+		t.Fatalf("expected model picker for add-fallback, got %v", app.Overlay)
+	}
+	// pick model-d: move down past (inherit / none), model-a..model-d
+	for i := 0; i < 4; i++ {
+		app.HandleKey(KeyDown)
+	}
+	app.HandleKey(KeyEnter)
+	if app.Overlay != OverlayRoleEditor {
+		t.Fatalf("expected back to role editor, got %v", app.Overlay)
+	}
+	if got := roleFallbacks(app, "default", role); len(got) != 3 || got[2] != "model-d" {
+		t.Fatalf("add fallback must append model-d, got %v", got)
+	}
+	if app.FallbackCursor() != 2 {
+		t.Fatalf("new fallback must become selected, cursor=%d", app.FallbackCursor())
+	}
+
+	// Move selected fallback up (Alt+Up equivalent is 'K' shift-up key)
+	app.HandleKey("K")
+	if got := roleFallbacks(app, "default", role); len(got) != 3 || got[1] != "model-d" || got[2] != "model-c" {
+		t.Fatalf("move-up must swap selected fallback up, got %v", got)
+	}
+	// Move down again
+	app.HandleKey("J")
+	if got := roleFallbacks(app, "default", role); len(got) != 3 || got[2] != "model-d" {
+		t.Fatalf("move-down must swap selected fallback down, got %v", got)
+	}
+
+	// Remove selected fallback with x
+	app.HandleKey("x")
+	if got := roleFallbacks(app, "default", role); len(got) != 2 || got[0] != "model-b" || got[1] != "model-c" {
+		t.Fatalf("remove must drop selected fallback, got %v", got)
+	}
+	if app.FallbackCursor() != 1 {
+		t.Fatalf("cursor must clamp to last fallback after remove, got %d", app.FallbackCursor())
+	}
+
+	// Clear all fallbacks with X
+	app.HandleKey("X")
+	if got := roleFallbacks(app, "default", role); len(got) != 0 {
+		t.Fatalf("clear must empty fallbacks, got %v", got)
+	}
+	if app.FallbackCursor() != -1 {
+		t.Fatalf("cursor must be -1 after clear, got %d", app.FallbackCursor())
+	}
+
+	// Persisted to disk
+	pf, _, err := profiles.LoadProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pf.Profiles["default"][role].Fallbacks; len(got) != 0 {
+		t.Fatalf("cleared fallbacks must persist, got %v", got)
+	}
+}
+
+func TestTUIProfileManagement(t *testing.T) {
+	catalog := []string{"model-a"}
+	app, _ := newTUIApp(t, catalog)
+	if app.Tab != TabModes || app.ActiveProfile != "default" {
+		t.Fatalf("expected Modes tab on default profile, got tab=%d profile=%q", app.Tab, app.ActiveProfile)
+	}
+
+	// 'd' duplicates the active profile
+	app.HandleKey("d")
+	if _, ok := app.Profiles.Profiles["default-copy"]; !ok {
+		t.Fatalf("duplicate must create default-copy, profiles=%v", app.ProfileNames)
+	}
+	// 'c' also duplicates with the next free suffix
+	app.HandleKey("c")
+	if _, ok := app.Profiles.Profiles["default-copy-2"]; !ok {
+		t.Fatalf("second duplicate must create default-copy-2, profiles=%v", app.ProfileNames)
+	}
+
+	// 'r' opens the rename overlay pre-filled with the active name
+	app.HandleKey("r")
+	if app.Overlay != OverlayRenameProfile {
+		t.Fatalf("expected OverlayRenameProfile, got %v", app.Overlay)
+	}
+	if app.RenameInput != "default" {
+		t.Fatalf("rename input must prefill active profile, got %q", app.RenameInput)
+	}
+	for i := 0; i < len("default"); i++ {
+		app.HandleKey(KeyBackspace)
+	}
+	for _, ch := range []Key{"r", "e", "n", "a", "m", "e", "d"} {
+		app.HandleKey(ch)
+	}
+	app.HandleKey(KeyEnter)
+	if app.Overlay != OverlayNone || app.ActiveProfile != "renamed" {
+		t.Fatalf("rename must activate the new name, overlay=%v active=%q", app.Overlay, app.ActiveProfile)
+	}
+	if _, ok := app.Profiles.Profiles["default"]; ok {
+		t.Error("rename must remove the old profile")
+	}
+
+	// 'x' asks for confirmation before deleting a non-sole profile
+	app.HandleKey("x")
+	if app.Overlay != OverlayConfirmDeleteProfile {
+		t.Fatalf("expected OverlayConfirmDeleteProfile, got %v", app.Overlay)
+	}
+	app.HandleKey(KeyEsc) // cancel
+	if app.Overlay != OverlayNone {
+		t.Fatalf("Esc must cancel delete confirmation, got %v", app.Overlay)
+	}
+	if _, ok := app.Profiles.Profiles["renamed"]; !ok {
+		t.Fatal("cancelled delete must keep the profile")
+	}
+	app.HandleKey("x")
+	app.HandleKey(KeyEnter) // confirm
+	if app.Overlay != OverlayNone {
+		t.Fatalf("confirm must close overlay, got %v", app.Overlay)
+	}
+	if _, ok := app.Profiles.Profiles["renamed"]; ok {
+		t.Fatal("confirmed delete must remove the profile")
+	}
+	if app.ActiveProfile == "renamed" || app.ActiveProfile == "" {
+		t.Fatalf("Active must move to a survivor after delete, got %q", app.ActiveProfile)
+	}
+
+	// Delete down to a single profile; further deletes are refused
+	for len(app.ProfileNames) > 1 {
+		app.HandleKey("x")
+		app.HandleKey(KeyEnter)
+	}
+	if len(app.ProfileNames) != 1 {
+		t.Fatalf("expected one profile left, got %v", app.ProfileNames)
+	}
+	sole := app.ActiveProfile
+	app.HandleKey("x")
+	if app.Overlay == OverlayConfirmDeleteProfile {
+		t.Fatal("deleting the sole profile must not even ask")
+	}
+	if !app.ToastIsError || !strings.Contains(app.StatusToast, "last") {
+		t.Fatalf("sole-profile delete must be refused with an error toast, got %q err=%v", app.StatusToast, app.ToastIsError)
+	}
+	if _, ok := app.Profiles.Profiles[sole]; !ok {
+		t.Fatal("sole profile must survive the refused delete")
+	}
+
+	// Backspace also arms the delete confirmation on Modes tab
+	app.HandleKey(KeyBackspace)
+	if app.Overlay == OverlayConfirmDeleteProfile {
+		t.Fatal("Backspace on sole profile must also be refused")
 	}
 }

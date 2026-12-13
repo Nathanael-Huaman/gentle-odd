@@ -40,7 +40,8 @@ The installer:
 ## Included Components
 
 - **Rules (`rules/AGENTS.md`)**: Always-on ODD v1.7.0 7-step protocol, Task Size, 6 High-Risk items, 7 Delegation Triggers, `organic` & `full-delegation` modes, Language Boundary, and RDD entry rules.
-- **Lifecycle Hooks (`hooks.json`)**: Synchronous Go binary hooks (`~2-5 ms` startup) implementing `SessionStart`, `PreInvocation`, `PreToolUse` (destructive command guard, sensitive paths guard, full-delegation & child edit-surface enforcement), `PostToolUse` (evidence-budget tracker & commit-slice signal), and `Stop` (single-pass close verification check).
+- **Lifecycle Hooks (`hooks.json`)**: Synchronous Go binary hooks (`~2-5 ms` startup) implementing `SessionStart`, `PreInvocation`, `PreToolUse` (destructive command guard, sensitive paths guard, full-delegation & child edit-surface enforcement, organic outside-workspace write confirmation, and a non-blocking advisory pre-delivery RDD gate — delivery commands (`git push`, `gh pr create/merge`, `git merge`, incl. `git -C <dir> push` and compound forms) detected via the AST shell parser warn when `review_due` but always allow and never override destructive-guard decisions), `PostToolUse` (evidence-budget tracker & commit-slice signal), and `Stop` (single-pass close verification check).
+  - Outside-workspace organic write guard: parent file writes/edits outside the repo root (and outside `/tmp`, `/var/tmp`, `$TMPDIR`) require explicit confirmation naming the resolved path; reads stay exempt.
 - **MCP Servers (`mcp_config.json`)**:
   - `engram` (`engram mcp --tools=agent`): persistent `odd/<feature>/tasks` memory mirroring.
   - `gentle-design` (`gentle-odd design mcp`): pure-Go stdio MCP server exposing `gentle_design` (`list`, `open`, `stop`, `implement`, `handoff`) and `gentle_design_comments` (`list`, `resolve`).
@@ -53,6 +54,13 @@ The installer:
 # Open interactive TUI control panel (Overview & Modes, Role Models, RDD & Status)
 gentle-odd
 gentle-odd ui [--cwd <repo>] [--snapshot]
+# TUI gestures:
+# - Modes tab: Enter/←→ adjust the focused setting; c/d duplicate the active profile,
+#   r rename it (on this tab `r` renames instead of refreshing), x/Backspace delete it
+#   behind a confirmation overlay (the sole remaining profile is refused).
+# - Role editor (Enter on a role): Model + Effort rows as before; the Fallbacks row lists
+#   ALL ordered fallbacks. Enter appends a fallback via the model picker, K/J move the
+#   selected fallback up/down, x removes it, X clears the whole chain.
 
 # Orchestrator mode & per-role model profiles
 gentle-odd profile list
@@ -60,11 +68,31 @@ gentle-odd profile show [--cwd <repo>]
 gentle-odd profile mode status|set organic|full-delegation [--scope profile|repo]
 gentle-odd profile set-role gentle-ai-explore --model gemini-4-carbon-low --effort low
 gentle-odd profile pin <name> --cwd <repo>
+gentle-odd profile create <name> [--mode organic|full-delegation]
+gentle-odd profile duplicate <from> <to>
+gentle-odd profile rename <from> <to> [--cwd <repo>]   # moves Active + Workflow; updates a repo pin naming <from>
+gentle-odd profile delete <name> [--cwd <repo>]        # refuses the last profile; clears a repo pin naming <name>
+gentle-odd profile export <name> [--out <file>]        # single-profile JSON payload (kind gentle-odd.agent_model_profile)
+gentle-odd profile import --in <file> [--name <override>] [--force]
+# Profile names are validated (1-64 chars, letters/digits/./_/- starting alphanumerically;
+# no path separators, control chars, or reserved names). Import validates kind/version,
+# role names, and efforts, and never clobbers an existing profile without --force.
+# profiles.json stays byte-compatible with earlier stores.
 
 # Per-role subagent dispatch via agy -p --model
 gentle-odd agent roles
 gentle-odd agent run --role gentle-ai-explore --cwd <repo> --prompt "..."
 gentle-odd agent run-parallel --spec tasks.json
+# Organic admission gates (fail-closed, only when the effective mode is `organic`):
+# - Single writer (`gentle-ai-worker`, `jd-fix-agent`) via `agent run` requires a line
+#   `Spec: odd/tasks/<existing>.md, T<n>` in the prompt; the file must exist (symlink-safe)
+#   under <cwd>/odd/tasks/.
+# - `agent run-parallel` with >=2 disjoint writers admits them without Spec: (gentle-pi parity);
+#   a single writer in a batch still needs Spec:.
+# - Verifier (`gentle-ai-verify`) requires the Spec: line OR `Risk: item N` (N=1-6) at the start
+#   of a line or sentence.
+# - `full-delegation` exempts writers/verifiers from these gates; Allowed edit surfaces and all
+#   other safety checks still apply.
 
 # Native Receipt-Driven Development (RDD)
 gentle-odd rdd backend status [--cwd <repo>] [--json]
@@ -74,7 +102,16 @@ gentle-odd rdd status [--cwd <repo>]
 gentle-odd rdd assess --cwd <repo> [--base-ref <ref>] [--committed-only] [--json]
 gentle-odd rdd freeze --cwd <repo> --lenses review-risk,review-reliability --lenses-reason "..."
 gentle-odd rdd record-lens --cwd <repo> --lineage <id> --lens review-risk --input findings.json
+gentle-odd rdd record-lens --cwd <repo> --lineage <id> --role refuter --input findings.json
+gentle-odd rdd record-lens --cwd <repo> --lineage <id> --role targeted-validator --input findings.json
 gentle-odd rdd ack --cwd <repo> --lineage <id>
+# Explicit RDD maintenance (never auto-invoked; fail closed without required flags/support):
+gentle-odd rdd recover --cwd <repo> --lineage <id> --successor-lineage <id> --actor <who> --reason <why> --confirm
+gentle-odd rdd reset --cwd <dir> --lineage <id> --actor <who> --reason <why> --confirm
+gentle-odd rdd abandon --cwd <dir> --lineage <id> --actor <who> --reason <operator_disposition|retired_schema> --confirm
+# `rdd status`, `rdd freeze`, and `rdd record-lens` surface `cost_forecast`, protocol
+# `forecast` (steps/horizon/action/reason_code), typed `stop` reasons with continuation
+# instructions, and pending `refuter` / `targeted-validator` capture slots.
 
 # Gentle Design MCP & Canvas Studio
 gentle-odd design mcp [--cwd <repo>]

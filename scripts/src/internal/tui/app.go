@@ -47,6 +47,8 @@ const (
 	OverlayNewProfile
 	OverlayRoleEditor
 	OverlayModelPicker
+	OverlayRenameProfile
+	OverlayConfirmDeleteProfile
 )
 
 var effortOrder = []string{"", "low", "medium", "high", "xhigh", "max"}
@@ -84,9 +86,12 @@ type App struct {
 	PickerQuery      string
 	PickerForFallbck bool
 	RoleEditorRole   string
-	RoleEditorCursor int // 0=Model, 1=Effort, 2=Fallback
+	RoleEditorCursor int // 0=Model, 1=Effort, 2=Fallbacks
+	FallbackSel      int // selected fallback index in role editor; -1 = none
 	NewProfileInput  string
 	NewProfileMode   string
+	RenameInput      string
+	DeleteTarget     string
 }
 
 // NewApp initializes the TUI state from live disk/git/engram state.
@@ -104,6 +109,7 @@ func NewApp(cwd string, models []string, liveModels bool) *App {
 		Models:         models,
 		ModelsLive:     liveModels,
 		NewProfileMode: profiles.ModeOrganic,
+		FallbackSel:    -1,
 	}
 	a.Refresh()
 	return a
@@ -203,10 +209,23 @@ func (a *App) setToast(msg string, isErr bool) {
 	a.ToastIsError = isErr
 }
 
+// FallbackCursor returns the selected fallback index in the role editor, or
+// -1 when the role has no fallbacks / none is selected.
+func (a *App) FallbackCursor() int {
+	cur := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]
+	if len(cur.Fallbacks) == 0 || a.FallbackSel < 0 {
+		return -1
+	}
+	if a.FallbackSel >= len(cur.Fallbacks) {
+		return len(cur.Fallbacks) - 1
+	}
+	return a.FallbackSel
+}
+
 func (a *App) maxRows() int {
 	switch a.Tab {
 	case TabModes:
-		return 7 // 5 settings + Pin/Unpin + Create Profile
+		return 7 // 5 settings + Pin/Unpin + Create Profile (+ duplicate/rename/delete keys)
 	case TabRoles:
 		return len(profiles.ValidRoles)
 	default:
@@ -260,6 +279,12 @@ func (a *App) HandleKey(k Key) {
 		a.Tab = TabRDD
 		return
 	case "r":
+		if a.Tab == TabModes {
+			// Modes tab: 'r' opens rename instead of refresh.
+			if a.handleModesProfileKey(k) {
+				return
+			}
+		}
 		a.Refresh()
 		a.setToast("Refreshed live status", false)
 		return
@@ -275,6 +300,14 @@ func (a *App) HandleKey(k Key) {
 		return
 	}
 
+	// Profile management keys on the Modes tab (before row actions so 'r' does
+	// not shadow refresh and 'x'/Backspace stay delete affordances).
+	if a.Tab == TabModes {
+		if a.handleModesProfileKey(k) {
+			return
+		}
+	}
+
 	switch a.Tab {
 	case TabModes:
 		a.handleModesKey(k)
@@ -282,12 +315,63 @@ func (a *App) HandleKey(k Key) {
 		if k == KeyEnter || k == KeySpace || k == KeyRight {
 			a.RoleEditorRole = profiles.ValidRoles[a.Cursor[TabRoles]]
 			a.RoleEditorCursor = 0
+			a.FallbackSel = -1
 			a.Overlay = OverlayRoleEditor
 		}
 	case TabRDD:
 		if k == KeyEnter || k == KeySpace {
 			a.Refresh()
 			a.setToast("Re-ran RDD assess on workspace", false)
+		}
+	}
+}
+
+// handleModesProfileKey implements duplicate (c/d), rename (r), and delete
+// (x/Backspace with confirmation) on the Modes tab. Returns true when handled.
+// NOTE: 'r' here replaces the generic refresh shortcut on this tab only.
+func (a *App) handleModesProfileKey(k Key) bool {
+	if a.Profiles == nil {
+		return false
+	}
+	switch k {
+	case "c", "d":
+		to := a.suggestDuplicateName(a.ActiveProfile)
+		if err := profiles.DuplicateProfile(a.Profiles, a.ActiveProfile, to); err != nil {
+			a.setToast(err.Error(), true)
+			return true
+		}
+		if err := profiles.SaveProfiles(a.Profiles); err != nil {
+			a.setToast(err.Error(), true)
+			return true
+		}
+		a.setToast(fmt.Sprintf("Duplicated profile %q -> %q", a.ActiveProfile, to), false)
+		a.Refresh()
+		return true
+	case "r":
+		a.RenameInput = a.ActiveProfile
+		a.Overlay = OverlayRenameProfile
+		return true
+	case "x", KeyBackspace:
+		if len(a.ProfileNames) <= 1 {
+			a.setToast(fmt.Sprintf("Cannot delete the last remaining profile %q", a.ActiveProfile), true)
+			return true
+		}
+		a.DeleteTarget = a.ActiveProfile
+		a.Overlay = OverlayConfirmDeleteProfile
+		return true
+	}
+	return false
+}
+
+func (a *App) suggestDuplicateName(base string) string {
+	cand := base + "-copy"
+	if _, ok := a.Profiles.Profiles[cand]; !ok {
+		return cand
+	}
+	for i := 2; ; i++ {
+		cand = fmt.Sprintf("%s-copy-%d", base, i)
+		if _, ok := a.Profiles.Profiles[cand]; !ok {
+			return cand
 		}
 	}
 }
@@ -491,18 +575,88 @@ func (a *App) handleOverlayKey(k Key) {
 			}
 		}
 
+	case OverlayRenameProfile:
+		switch k {
+		case KeyEsc:
+			a.Overlay = OverlayNone
+		case KeyBackspace:
+			if len(a.RenameInput) > 0 {
+				a.RenameInput = a.RenameInput[:len(a.RenameInput)-1]
+			}
+		case KeyEnter:
+			to := strings.TrimSpace(a.RenameInput)
+			if to == a.ActiveProfile {
+				a.Overlay = OverlayNone
+				return
+			}
+			if err := profiles.RenameProfile(a.Profiles, a.ActiveProfile, to); err != nil {
+				a.setToast(err.Error(), true)
+				a.Overlay = OverlayNone
+				return
+			}
+			if err := profiles.SaveProfiles(a.Profiles); err != nil {
+				a.setToast(err.Error(), true)
+				a.Overlay = OverlayNone
+				return
+			}
+			a.setToast(fmt.Sprintf("Renamed profile -> %s", to), false)
+			a.Refresh()
+			a.Overlay = OverlayNone
+		default:
+			if isAllowedProfileChar(k) && len(a.RenameInput) < 64 {
+				a.RenameInput += string(k)
+			}
+		}
+
+	case OverlayConfirmDeleteProfile:
+		switch k {
+		case KeyEsc:
+			a.Overlay = OverlayNone
+		case KeyEnter, KeySpace:
+			target := a.DeleteTarget
+			if err := profiles.DeleteProfile(a.Profiles, target); err != nil {
+				a.setToast(err.Error(), true)
+				a.Overlay = OverlayNone
+				return
+			}
+			if err := profiles.SaveProfiles(a.Profiles); err != nil {
+				a.setToast(err.Error(), true)
+				a.Overlay = OverlayNone
+				return
+			}
+			a.setToast(fmt.Sprintf("Deleted profile %q", target), false)
+			a.Refresh()
+			a.Overlay = OverlayNone
+		}
+
 	case OverlayRoleEditor:
 		cur := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]
 		switch k {
 		case KeyEsc, "q":
 			a.Overlay = OverlayNone
-		case KeyUp, "k":
+		case KeyUp, "k", "K":
+			if k == "K" && a.RoleEditorCursor == 2 {
+				a.moveFallback(-1)
+				return
+			}
 			if a.RoleEditorCursor > 0 {
 				a.RoleEditorCursor--
 			}
-		case KeyDown, "j":
+		case KeyDown, "j", "J":
+			if k == "J" && a.RoleEditorCursor == 2 {
+				a.moveFallback(1)
+				return
+			}
 			if a.RoleEditorCursor < 2 {
 				a.RoleEditorCursor++
+			}
+		case "x":
+			if a.RoleEditorCursor == 2 {
+				a.removeFallback()
+			}
+		case "X":
+			if a.RoleEditorCursor == 2 {
+				a.clearFallbacks()
 			}
 		case KeyLeft, KeyRight:
 			if a.RoleEditorCursor == 1 {
@@ -545,14 +699,10 @@ func (a *App) handleOverlayKey(k Key) {
 					a.setToast(fmt.Sprintf("%s effort -> %s", a.RoleEditorRole, lbl), false)
 					a.Refresh()
 				}
-			case 2: // Open searchable Model Picker for Fallback Model
+			case 2: // Open searchable Model Picker to ADD a fallback
 				a.PickerForFallbck = true
 				a.PickerQuery = ""
-				curFB := ""
-				if len(cur.Fallbacks) > 0 {
-					curFB = cur.Fallbacks[0]
-				}
-				a.PickerCursor = max(0, indexOf(a.FilteredModels(), curFB))
+				a.PickerCursor = 0
 				a.Overlay = OverlayModelPicker
 			}
 		}
@@ -587,8 +737,10 @@ func (a *App) handleOverlayKey(k Key) {
 			if a.PickerForFallbck {
 				if chosen == "" {
 					cur.Fallbacks = nil
+					a.FallbackSel = -1
 				} else {
-					cur.Fallbacks = []string{chosen}
+					cur.Fallbacks = append(append([]string(nil), cur.Fallbacks...), chosen)
+					a.FallbackSel = len(cur.Fallbacks) - 1
 				}
 			} else {
 				cur.Model = chosen
@@ -616,6 +768,57 @@ func (a *App) handleOverlayKey(k Key) {
 			}
 		}
 	}
+}
+
+func (a *App) saveRoleFallbacks(cur profiles.RoleRouting, msg string) {
+	a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole] = cur
+	if err := profiles.SaveProfiles(a.Profiles); err != nil {
+		a.setToast(err.Error(), true)
+	} else {
+		a.setToast(msg, false)
+		a.Refresh()
+	}
+}
+
+func (a *App) moveFallback(delta int) {
+	cur := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]
+	sel := a.FallbackCursor()
+	if sel < 0 {
+		return
+	}
+	next := sel + delta
+	if next < 0 || next >= len(cur.Fallbacks) {
+		return
+	}
+	cur.Fallbacks[sel], cur.Fallbacks[next] = cur.Fallbacks[next], cur.Fallbacks[sel]
+	a.FallbackSel = next
+	a.saveRoleFallbacks(cur, fmt.Sprintf("%s fallback %d -> position %d", a.RoleEditorRole, sel+1, next+1))
+}
+
+func (a *App) removeFallback() {
+	cur := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]
+	sel := a.FallbackCursor()
+	if sel < 0 {
+		return
+	}
+	removed := cur.Fallbacks[sel]
+	cur.Fallbacks = append(append([]string(nil), cur.Fallbacks[:sel]...), cur.Fallbacks[sel+1:]...)
+	if len(cur.Fallbacks) == 0 {
+		a.FallbackSel = -1
+	} else if a.FallbackSel >= len(cur.Fallbacks) {
+		a.FallbackSel = len(cur.Fallbacks) - 1
+	}
+	a.saveRoleFallbacks(cur, fmt.Sprintf("%s fallback removed: %s", a.RoleEditorRole, removed))
+}
+
+func (a *App) clearFallbacks() {
+	cur := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]
+	if len(cur.Fallbacks) == 0 {
+		return
+	}
+	cur.Fallbacks = nil
+	a.FallbackSel = -1
+	a.saveRoleFallbacks(cur, fmt.Sprintf("%s fallbacks cleared", a.RoleEditorRole))
 }
 
 func (a *App) suggestProfileName() string {
