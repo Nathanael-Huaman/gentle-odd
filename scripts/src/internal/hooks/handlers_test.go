@@ -16,6 +16,48 @@ import (
 	"gentle-odd/internal/runner"
 )
 
+func TestTempScratchShellPolicy(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	scratch := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(scratch, "escape")); err != nil { t.Fatal(err) }
+	if err := os.Symlink("/", filepath.Join(scratch, "root-link")); err != nil { t.Fatal(err) }
+	t.Setenv(runner.EnvRepoRoot, "/non-temp-project")
+	invoke := func(cmd, cwd string) string {
+		return HandlePreToolUse(PreToolUseInput{CommonInput: CommonInput{Cwd: cwd}, ToolCall: ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}}}).Decision
+	}
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-verify")
+	for _, tc := range []struct{cmd, cwd, want string}{
+		{"node auth.js issue --user alice", scratch, "allow"},
+		{"node --no-warnings ./bin/cli.mjs --help", scratch, "allow"},
+		{"node -e code", scratch, "deny"}, {"node --eval code", scratch, "deny"},
+		{"node -p code", scratch, "deny"}, {"node --print code", scratch, "deny"},
+		{"node -r x auth.js", scratch, "deny"}, {"node --require x auth.js", scratch, "deny"},
+		{"node --import x auth.js", scratch, "deny"}, {"node --loader x auth.js", scratch, "deny"},
+		{"node --experimental-loader x auth.js", scratch, "deny"}, {"node -C x auth.js", scratch, "deny"},
+		{"node --conditions x auth.js", scratch, "deny"}, {"node --unknown auth.js", scratch, "deny"},
+		{"node -", scratch, "deny"}, {"node /tmp/x.js", scratch, "deny"},
+		{"node ../x.js", scratch, "deny"}, {"node escape/x.js", scratch, "deny"},
+		{"node auth.js", "/", "deny"}, {"node auth.js", os.TempDir(), "deny"},
+		{"node --test a.js", scratch, "allow"},
+	} { t.Run(tc.cmd+tc.cwd, func(t *testing.T) { if got:=invoke(tc.cmd,tc.cwd); got!=tc.want { t.Errorf("got %s want %s",got,tc.want) } }) }
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	if got:=invoke("node auth.js", scratch); got!="deny" { t.Errorf("worker: %s", got) }
+	if got:=invoke("rm -rf "+scratch, scratch); got!="deny" { t.Errorf("child rm: %s",got) }
+	t.Setenv(runner.EnvChild, "")
+	for _, tc := range []struct{cmd, want string}{
+		{"rm -rf "+filepath.Join(scratch,"one"), "allow"},
+		{"rm -rf "+filepath.Join(scratch,"one")+" "+filepath.Join(scratch,"two"), "allow"},
+		{"rm -rf /tmp", "force_ask"}, {"rm -rf /tmp/", "force_ask"},
+		{"rm -rf /tmp/*", "force_ask"}, {"rm -rf $TMPDIR/foo", "force_ask"},
+		{"rm -rf /tmp/foo/../etc", "force_ask"}, {"rm -rf ./scratch", "force_ask"},
+		{"rm -rf "+filepath.Join(scratch,"root-link"), "force_ask"},
+		{"rm -rf ~/Desktop/foo", "force_ask"}, {"rm -rf /tmp/ok && rm -rf ./repo", "force_ask"},
+		{"rm -rf "+filepath.Join(scratch,"one")+" /", "force_ask"},
+	} { t.Run(tc.cmd,func(t *testing.T) { if got:=invoke(tc.cmd,scratch); got!=tc.want { t.Errorf("got %s want %s",got,tc.want) } }) }
+}
+
 func initHookRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()

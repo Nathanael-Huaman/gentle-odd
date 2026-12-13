@@ -543,7 +543,7 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 		if !anyChild {
 			advisory = rddDeliveryAdvisory(cwd, cmdLine)
 		}
-		if matches := guard.RecognizeDestructiveCommands(cmdLine); len(matches) > 0 {
+		if matches := guard.RecognizeDestructiveCommands(cmdLine); len(matches) > 0 && (anyChild || !guard.IsSafeTempCleanup(cmdLine)) {
 			m := matches[0]
 			if anyChild {
 				return PreToolUseOutput{
@@ -592,7 +592,7 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 					allowedSurfaces = validSurfaces
 				}
 			}
-			if reason, blocked := guard.CheckChildShellMutation(cmdLine, repoRoot, readOnly, allowedSurfaces); blocked {
+			if reason, blocked := guard.CheckChildShellMutationForRole(cmdLine, repoRoot, readOnly, allowedSurfaces, role, in.Cwd); blocked {
 				return PreToolUseOutput{
 					Decision: "deny",
 					Reason:   reason,

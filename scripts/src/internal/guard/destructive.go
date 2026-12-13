@@ -2,6 +2,7 @@ package guard
 
 import (
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -2104,6 +2105,11 @@ func detectDatabaseDestructionText(head string, idx int, full string) (Destructi
 // heredocs, here-strings, process substitutions, background execution, function declarations,
 // arbitrary interpreters, dangerous env overrides, or mutating commands/flags.
 func CheckChildShellMutation(command, repoRoot string, readOnly bool, allowedSurfaces []string) (string, bool) {
+	return CheckChildShellMutationForRole(command, repoRoot, readOnly, allowedSurfaces, "", "")
+}
+
+// CheckChildShellMutationForRole applies the child policy with verifier scratch context.
+func CheckChildShellMutationForRole(command, repoRoot string, readOnly bool, allowedSurfaces []string, role, cwd string) (string, bool) {
 	if strings.TrimSpace(command) == "" {
 		return "Gentle ODD child safety blocked empty shell command.", true
 	}
@@ -2184,7 +2190,7 @@ func CheckChildShellMutation(command, repoRoot string, readOnly bool, allowedSur
 				return false
 			}
 		case *syntax.CallExpr:
-			if reason, blocked := checkChildCallExpr(n); blocked {
+			if reason, blocked := checkChildCallExpr(n, role, cwd, repoRoot); blocked {
 				blockReason = reason
 				return false
 			}
@@ -2274,7 +2280,7 @@ func checkChildRedirect(r *syntax.Redirect) (string, bool) {
 	}
 }
 
-func checkChildCallExpr(call *syntax.CallExpr) (string, bool) {
+func checkChildCallExpr(call *syntax.CallExpr, role, cwd, repoRoot string) (string, bool) {
 	if len(call.Args) == 0 {
 		return "Gentle ODD child safety blocked bare variable assignment without command.", true
 	}
@@ -2318,7 +2324,13 @@ func checkChildCallExpr(call *syntax.CallExpr) (string, bool) {
 	case "go":
 		return checkChildGoCommand(args)
 	case "node":
-		return checkChildNodeCommand(args)
+		if reason, blocked := checkChildNodeCommand(args); blocked {
+			if role == "gentle-ai-verify" && verifierNodeScratch(args, cwd, repoRoot) {
+				return "", false
+			}
+			return reason, true
+		}
+		return "", false
 	case "npm", "pnpm", "yarn", "bun":
 		return checkChildPkgMgrCommand(head, args)
 	case "cargo":
@@ -3242,6 +3254,83 @@ func checkChildGoCommand(args []parsedWord) (string, bool) {
 		return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted go %s flag %q.", sub, a.value), true
 	}
 	return "", false
+}
+
+// strictDescendant compares already-resolved paths without prefix ambiguity.
+func strictDescendant(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func tempDescendant(target string) bool {
+	if !filepath.IsAbs(target) { return false }
+	resolved, err := resolveDeepestSymlink(target)
+	if err != nil { return false }
+	roots := []string{"/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", os.TempDir()}
+	for _, root := range roots {
+		r, err := resolveDeepestSymlink(root)
+		if err == nil && resolved == r { return false }
+	}
+	for _, root := range roots {
+		r, err := resolveDeepestSymlink(root)
+		if err == nil && strictDescendant(r, resolved) { return true }
+	}
+	return false
+}
+
+func literalSafePath(w parsedWord) bool {
+	if w.hasDynamic || w.hasDollarQuote || w.hasGlob || w.hasTilde || strings.ContainsAny(w.value, "$`*?[") { return false }
+	for _, part := range strings.Split(filepath.ToSlash(w.value), "/") { if part == ".." { return false } }
+	return true
+}
+
+// IsSafeTempCleanup only exempts an isolated, literal recursive forced rm.
+func IsSafeTempCleanup(command string) bool {
+	file, err := parseShellAST(command)
+	if err != nil || len(file.Stmts) != 1 { return false }
+	stmt := file.Stmts[0]
+	if stmt.Background || stmt.Coprocess || stmt.Disown || len(stmt.Redirs) != 0 { return false }
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Assigns) != 0 || len(call.Args) < 3 { return false }
+	head := parseWord(call.Args[0])
+	if head.value != "rm" || !literalSafePath(head) { return false }
+	recursive, force, targets, options := false, false, 0, true
+	for _, arg := range call.Args[1:] {
+		w := parseWord(arg)
+		if !literalSafePath(w) { return false }
+		if options && w.value == "--" { options = false; continue }
+		if options && strings.HasPrefix(w.value, "-") {
+			switch w.value { case "--recursive": recursive = true; case "--force": force = true; default:
+				if len(w.value) < 2 || strings.HasPrefix(w.value, "--") { return false }
+				for _, c := range w.value[1:] { switch c { case 'r', 'R': recursive = true; case 'f': force = true; default: return false } }
+			}
+			continue
+		}
+		targets++
+		if !tempDescendant(w.value) { return false }
+	}
+	return recursive && force && targets > 0
+}
+
+func verifierNodeScratch(args []parsedWord, cwd, repoRoot string) bool {
+	if !tempDescendant(cwd) { return false }
+	resolvedCwd, err := filepath.EvalSymlinks(cwd)
+	if err != nil { return false }
+	info, err := os.Stat(resolvedCwd)
+	if err != nil || !info.IsDir() { return false }
+	if filepath.IsAbs(repoRoot) {
+		if root, err := resolveDeepestSymlink(repoRoot); err == nil && (root == resolvedCwd || strictDescendant(root, resolvedCwd)) { return false }
+	}
+	for i, a := range args {
+		if !literalSafePath(a) { return false }
+		if a.value == "--no-warnings" { continue }
+		if strings.HasPrefix(a.value, "-") || filepath.IsAbs(a.value) || a.value == "" { return false }
+		resolved, err := resolveDeepestSymlink(filepath.Join(resolvedCwd, a.value))
+		if err != nil || !strictDescendant(resolvedCwd, resolved) { return false }
+		for _, rest := range args[i+1:] { if rest.hasDynamic || rest.hasDollarQuote { return false } }
+		return true
+	}
+	return false
 }
 
 func checkChildNodeCommand(args []parsedWord) (string, bool) {

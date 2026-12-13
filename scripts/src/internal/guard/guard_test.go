@@ -8,6 +8,59 @@ import (
 	"testing"
 )
 
+func TestScratchPolicyGuardBoundaries(t *testing.T) {
+	scratch := t.TempDir()
+	if err := os.Symlink("/", filepath.Join(scratch, "escape")); err != nil { t.Fatal(err) }
+	if err := os.Symlink("/nonexistent-outside-temp", filepath.Join(scratch, "dangling")); err != nil { t.Fatal(err) }
+	for _, tc := range []struct { cmd string; safe bool }{
+		{"rm -rf "+filepath.Join(scratch,"one"), true},
+		{"rm -r -f -- "+filepath.Join(scratch,"one"), true},
+		{"rm -rf "+filepath.Join(scratch,"escape"), false},
+		{"rm -rf "+filepath.Join(scratch,"dangling"), false},
+		{"rm -rf "+filepath.Join(scratch,"escape","tmp"), false},
+		{"rm -rf "+scratch+"/../other", false},
+		{"rm -rf "+scratch+"/*", false},
+		{"rm -rf "+scratch+"/$(echo x)", false},
+		{"rm -rf "+scratch+"/`echo x`", false},
+		{"rm -rf "+scratch+"/[ab]", false},
+		{"rm -rf "+scratch+"/x?", false},
+		{"rm -rf "+scratch+"; rm -rf ./repo", false},
+		{"rm -rf "+scratch+" /", false},
+		{"rm -r "+scratch, false},
+		{"rm -rf "+os.TempDir(), false},
+	} { t.Run(tc.cmd,func(t *testing.T) { if got:=IsSafeTempCleanup(tc.cmd); got!=tc.safe { t.Errorf("got %v want %v",got,tc.safe) } }) }
+	for _, tc := range []struct{cmd, role, cwd, root string; blocked bool}{
+		{"node auth.js --print --user x", "gentle-ai-verify", scratch, "/regular-project", false},
+		{"node --no-warnings ./bin/cli.mjs --help", "gentle-ai-verify", scratch, "/regular-project", false},
+		{"node escape/etc/x.js", "gentle-ai-verify", scratch, "/regular-project", true},
+		{"node dangling/x.js", "gentle-ai-verify", scratch, "/regular-project", true},
+		{"node auth.js", "gentle-ai-verify", scratch, scratch, true},
+		{"node auth.js", "gentle-ai-worker", scratch, "/regular-project", true},
+		{"node auth.js", "gentle-ai-verify", os.TempDir(), "/regular-project", true},
+		{"node --test a.js", "gentle-ai-worker", scratch, "/regular-project", false},
+	} { t.Run(tc.cmd+tc.role+tc.root,func(t *testing.T) { _, got:=CheckChildShellMutationForRole(tc.cmd,tc.root,true,nil,tc.role,tc.cwd); if got!=tc.blocked { t.Errorf("blocked %v want %v",got,tc.blocked) } }) }
+	// The configured project root is excluded even when it is under OS temp.
+	project := filepath.Join(scratch, "project")
+	projectChild := filepath.Join(project, "subdir")
+	if err := os.MkdirAll(projectChild, 0o755); err != nil { t.Fatal(err) }
+	for _, cwd := range []string{project, projectChild} {
+		if _, blocked := CheckChildShellMutationForRole("node auth.js", project, true, nil, "gentle-ai-verify", cwd); !blocked { t.Errorf("project cwd %q accepted", cwd) }
+	}
+	// A separate scratch copy is eligible regardless of whether it retains Git metadata.
+	for _, gitMetadata := range []bool{false, true} {
+		copyDir := filepath.Join(scratch, "copy-plain")
+		if gitMetadata { copyDir = filepath.Join(scratch, "copy-git") }
+		if err := os.MkdirAll(copyDir, 0o755); err != nil { t.Fatal(err) }
+		if gitMetadata { if err := os.WriteFile(filepath.Join(copyDir, ".git"), []byte("gitdir: /not-read\n"), 0o600); err != nil { t.Fatal(err) } }
+		for _, role := range []string{"gentle-ai-verify", "gentle-ai-worker", "other", ""} {
+			_, blocked := CheckChildShellMutationForRole("node auth.js --user alice", project, true, nil, role, copyDir)
+			if blocked != (role != "gentle-ai-verify") { t.Errorf("git=%v role=%q blocked=%v", gitMetadata, role, blocked) }
+		}
+	}
+	if _, blocked := CheckChildShellMutation("node auth.js", scratch, true, nil); !blocked { t.Error("legacy child policy changed") }
+	if _, blocked := CheckChildShellMutation("node --test a.js", scratch, true, nil); blocked { t.Error("legacy node --test blocked") }
+}
+
 func TestRecognizeDestructiveCommands(t *testing.T) {
 	destructive := []struct {
 		cmd  string
