@@ -559,16 +559,20 @@ func ParseExportPayload(data []byte) (*ProfileExportPayload, error) {
 	return &p, nil
 }
 
-// syncRepoPinAfterRename best-effort rewrites a repo pin naming the old profile.
-func syncRepoPinAfterRename(cwd, oldName, newName string) {
+// SyncRepoPinOnRename best-effort rewrites a repo pin naming the old profile
+// to the new name. Shared by the CLI and the TUI so a renamed pinned profile
+// never leaves a dangling pin behind.
+func SyncRepoPinOnRename(cwd, oldName, newName string) {
 	if ReadRepoPin(cwd) == oldName {
 		_ = SetRepoPin(cwd, newName)
 	}
 }
 
-// syncRepoPinAfterDelete best-effort clears a repo pin naming the deleted profile.
-func syncRepoPinAfterDelete(cwd, name string) {
-	if ReadRepoPin(cwd) == name {
+// SyncRepoPinOnDelete best-effort clears a repo pin naming the deleted
+// profile. Shared by the CLI and the TUI so deleting a pinned profile never
+// leaves a dangling pin on disk.
+func SyncRepoPinOnDelete(cwd, deletedName string) {
+	if ReadRepoPin(cwd) == deletedName {
 		_ = SetRepoPin(cwd, "")
 	}
 }
@@ -821,7 +825,7 @@ func RunCLI(args []string) error {
 		if err := SaveProfiles(pf); err != nil {
 			return err
 		}
-		syncRepoPinAfterRename(resolveCWD(*cwd), from, to)
+		SyncRepoPinOnRename(resolveCWD(*cwd), from, to)
 		return printJSON(map[string]any{"renamed": to, "from": from, "active": pf.Active})
 
 	case "delete":
@@ -847,7 +851,7 @@ func RunCLI(args []string) error {
 		if err := SaveProfiles(pf); err != nil {
 			return err
 		}
-		syncRepoPinAfterDelete(resolveCWD(*cwd), name)
+		SyncRepoPinOnDelete(resolveCWD(*cwd), name)
 		return printJSON(map[string]any{"deleted": name, "active": pf.Active})
 
 	case "export":

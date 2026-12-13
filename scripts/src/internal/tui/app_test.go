@@ -496,3 +496,216 @@ func TestTUINewProfileRejectsInvalidName(t *testing.T) {
 		t.Fatalf("active profile must stay default, got %q", app.ActiveProfile)
 	}
 }
+
+func TestTUIRenameAndDeleteSyncRepoPin(t *testing.T) {
+	catalog := []string{"model-a"}
+
+	t.Run("rename updates repo pin", func(t *testing.T) {
+		app, repo := newTUIApp(t, catalog)
+		if err := profiles.SetRepoPin(repo, "default"); err != nil {
+			t.Fatal(err)
+		}
+		app.Refresh()
+		if app.RepoPinned != "default" {
+			t.Fatalf("expected repo pinned to default, got %q", app.RepoPinned)
+		}
+		app.HandleKey("r")
+		if app.Overlay != OverlayRenameProfile {
+			t.Fatalf("expected OverlayRenameProfile, got %v", app.Overlay)
+		}
+		for i := 0; i < len("default"); i++ {
+			app.HandleKey(KeyBackspace)
+		}
+		for _, ch := range []Key{"p", "i", "n", "-", "r", "e", "n", "a", "m", "e", "d"} {
+			app.HandleKey(ch)
+		}
+		app.HandleKey(KeyEnter)
+		if app.ActiveProfile != "pin-renamed" {
+			t.Fatalf("expected active pin-renamed, got %q (toast %q)", app.ActiveProfile, app.StatusToast)
+		}
+		if got := profiles.ReadRepoPin(repo); got != "pin-renamed" {
+			t.Fatalf("TUI rename must update repo pin on disk, got %q", got)
+		}
+		if app.RepoPinned != "pin-renamed" {
+			t.Fatalf("TUI rename must refresh RepoPinned, got %q", app.RepoPinned)
+		}
+	})
+
+	t.Run("delete clears repo pin", func(t *testing.T) {
+		app, repo := newTUIApp(t, catalog)
+		app.HandleKey("d") // creates default-copy so delete is allowed
+		if _, ok := app.Profiles.Profiles["default-copy"]; !ok {
+			t.Fatalf("setup duplicate failed, profiles=%v toast=%q", app.ProfileNames, app.StatusToast)
+		}
+		if err := profiles.SetRepoPin(repo, "default"); err != nil {
+			t.Fatal(err)
+		}
+		app.Refresh()
+		app.HandleKey("x")
+		if app.Overlay != OverlayConfirmDeleteProfile {
+			t.Fatalf("expected OverlayConfirmDeleteProfile, got %v", app.Overlay)
+		}
+		app.HandleKey(KeyEnter)
+		if _, ok := app.Profiles.Profiles["default"]; ok {
+			t.Fatal("confirmed delete must remove default")
+		}
+		if got := profiles.ReadRepoPin(repo); got != "" {
+			t.Fatalf("TUI delete must clear repo pin on disk (no dangling pin), got %q", got)
+		}
+		if app.RepoPinned != "" {
+			t.Fatalf("TUI delete must refresh RepoPinned, got %q", app.RepoPinned)
+		}
+	})
+}
+
+func TestTUISaveFailureRestoresProfilesFromDisk(t *testing.T) {
+	catalog := []string{"model-a", "model-b"}
+	setup := func(t *testing.T) (*App, string, string) {
+		t.Helper()
+		stateDir := t.TempDir()
+		t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/unreachable")
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		repo := initTUIRepo(t)
+		app := NewApp(repo, catalog, true)
+		app.SetSize(92, 28)
+		if err := profiles.SaveProfiles(app.Profiles); err != nil {
+			t.Fatal(err)
+		}
+		return app, repo, stateDir
+	}
+	makeReadOnly := func(t *testing.T, stateDir string) {
+		t.Helper()
+		if err := os.Chmod(stateDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
+	}
+
+	t.Run("duplicate", func(t *testing.T) {
+		app, _, stateDir := setup(t)
+		makeReadOnly(t, stateDir)
+		app.HandleKey("d")
+		if !app.ToastIsError {
+			t.Fatalf("expected error toast on save failure, got %q", app.StatusToast)
+		}
+		if _, ok := app.Profiles.Profiles["default-copy"]; ok {
+			t.Fatal("failed duplicate save must restore a.Profiles from disk (no default-copy)")
+		}
+		if len(app.ProfileNames) != 1 || app.ProfileNames[0] != "default" {
+			t.Fatalf("ProfileNames must reflect disk state, got %v", app.ProfileNames)
+		}
+	})
+
+	t.Run("rename", func(t *testing.T) {
+		app, _, stateDir := setup(t)
+		makeReadOnly(t, stateDir)
+		app.HandleKey("r")
+		for i := 0; i < len("default"); i++ {
+			app.HandleKey(KeyBackspace)
+		}
+		for _, ch := range []Key{"r", "e", "n", "a", "m", "e", "d", "2"} {
+			app.HandleKey(ch)
+		}
+		app.HandleKey(KeyEnter)
+		if !app.ToastIsError {
+			t.Fatalf("expected error toast on save failure, got %q", app.StatusToast)
+		}
+		if _, ok := app.Profiles.Profiles["default"]; !ok {
+			t.Fatal("failed rename save must restore a.Profiles from disk (default must survive)")
+		}
+		if _, ok := app.Profiles.Profiles["renamed2"]; ok {
+			t.Fatal("failed rename save must not leave renamed2 in memory")
+		}
+		if app.ActiveProfile != "default" {
+			t.Fatalf("active must stay default after failed rename save, got %q", app.ActiveProfile)
+		}
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		app, _, stateDir := setup(t)
+		app.HandleKey("d") // default-copy persisted before read-only
+		if _, ok := app.Profiles.Profiles["default-copy"]; !ok {
+			t.Fatalf("setup duplicate failed, profiles=%v", app.ProfileNames)
+		}
+		makeReadOnly(t, stateDir)
+		app.HandleKey("x")
+		app.HandleKey(KeyEnter)
+		if !app.ToastIsError {
+			t.Fatalf("expected error toast on save failure, got %q", app.StatusToast)
+		}
+		if _, ok := app.Profiles.Profiles["default"]; !ok {
+			t.Fatal("failed delete save must restore a.Profiles from disk (default must survive)")
+		}
+	})
+
+	t.Run("fallback edit", func(t *testing.T) {
+		app, _, stateDir := setup(t)
+		setRoleFallbacks(t, app, "default", "gentle-ai-worker", []string{"model-b"})
+		app.Refresh()
+		makeReadOnly(t, stateDir)
+		openRoleEditor(t, app, 1)
+		app.HandleKey(KeyDown) // effort
+		app.HandleKey(KeyDown) // fallbacks row
+		app.HandleKey("X")     // clear fallbacks -> save must fail
+		if !app.ToastIsError {
+			t.Fatalf("expected error toast on save failure, got %q", app.StatusToast)
+		}
+		if got := roleFallbacks(app, "default", "gentle-ai-worker"); len(got) != 1 || got[0] != "model-b" {
+			t.Fatalf("failed fallback save must restore fallbacks from disk, got %v", got)
+		}
+	})
+}
+
+func TestTUIDuplicateLongNameBoundedTo64(t *testing.T) {
+	catalog := []string{"model-a"}
+	app, _ := newTUIApp(t, catalog)
+	longName := strings.Repeat("a", 64)
+	pf := app.Profiles
+	if err := profiles.DuplicateProfile(pf, "default", longName); err != nil {
+		t.Fatal(err)
+	}
+	pf.Active = longName
+	if err := profiles.SaveProfiles(pf); err != nil {
+		t.Fatal(err)
+	}
+	app.Refresh()
+	if app.ActiveProfile != longName {
+		t.Fatalf("expected active %q, got %q", longName, app.ActiveProfile)
+	}
+
+	app.HandleKey("d")
+	if app.ToastIsError {
+		t.Fatalf("duplicating a 64-char profile must succeed, got error toast %q", app.StatusToast)
+	}
+	first := strings.Repeat("a", 59) + "-copy"
+	if len(first) != 64 {
+		t.Fatalf("test bug: first candidate len=%d", len(first))
+	}
+	if err := profiles.ValidateProfileName(first); err != nil {
+		t.Fatalf("first duplicate name must be valid: %v", err)
+	}
+	if _, ok := app.Profiles.Profiles[first]; !ok {
+		t.Fatalf("expected truncated duplicate %q (len %d), profiles=%v toast=%q", first, len(first), app.ProfileNames, app.StatusToast)
+	}
+
+	app.HandleKey("d")
+	if app.ToastIsError {
+		t.Fatalf("second duplicate of 64-char profile must succeed, got error toast %q", app.StatusToast)
+	}
+	second := strings.Repeat("a", 57) + "-copy-2"
+	if len(second) != 64 {
+		t.Fatalf("test bug: second candidate len=%d", len(second))
+	}
+	if err := profiles.ValidateProfileName(second); err != nil {
+		t.Fatalf("second duplicate name must be valid: %v", err)
+	}
+	if _, ok := app.Profiles.Profiles[second]; !ok {
+		t.Fatalf("expected truncated duplicate %q, profiles=%v toast=%q", second, app.ProfileNames, app.StatusToast)
+	}
+	for _, name := range app.ProfileNames {
+		if len(name) > 64 {
+			t.Errorf("profile name %q exceeds 64 chars", name)
+		}
+	}
+}

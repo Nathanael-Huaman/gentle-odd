@@ -417,11 +417,6 @@ func (a *App) renderOverlay(b *strings.Builder, w int) {
 			effortPills.WriteString(pill(lbl, cur.Effort == ef) + " ")
 		}
 
-		labelRow := func(cursorIdx int, label string) string {
-			return fmt.Sprintf("%-12s", label)
-		}
-		_ = labelRow
-
 		b.WriteString(boxTop(ansiPink+ansiBold+"Configure Role: "+a.RoleEditorRole+ansiReset, w))
 		// Row 0: Model
 		modelRow := fmt.Sprintf("%-12s  %s%s%s  %s(Enter to search & pick)%s", "Model", ansiCyan+ansiBold, model, ansiReset, ansiDim, ansiReset)

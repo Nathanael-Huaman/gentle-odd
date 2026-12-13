@@ -438,6 +438,17 @@ func isRetryableModelFailure(text string) bool {
 	return false
 }
 
+// countWriters reports how many specs are writer roles.
+func countWriters(specs []TaskSpec) int {
+	n := 0
+	for _, s := range specs {
+		if WriterRoles[s.Role] {
+			n++
+		}
+	}
+	return n
+}
+
 // ValidateParallelSpecs checks preflight invariants before spawning any parallel children,
 // including strict disjointness of Allowed edit surfaces across writer tasks
 // and the organic admission gates (a batch of >=2 disjoint writers is admitted
@@ -446,13 +457,7 @@ func ValidateParallelSpecs(specs []TaskSpec) error {
 	if len(specs) == 0 {
 		return fmt.Errorf("parallel spec list must not be empty")
 	}
-	writerCount := 0
-	for _, s := range specs {
-		if WriterRoles[s.Role] {
-			writerCount++
-		}
-	}
-	parallelBatch := writerCount >= 2
+	parallelBatch := countWriters(specs) >= 2
 	for i, s := range specs {
 		cwd := strings.TrimSpace(s.Cwd)
 		if cwd == "" {
@@ -464,9 +469,15 @@ func ValidateParallelSpecs(specs []TaskSpec) error {
 		// PromptFile tasks resolve their prompt before the gate, mirroring RunTask.
 		prompt := s.Prompt
 		if strings.TrimSpace(prompt) == "" && strings.TrimSpace(s.PromptFile) != "" {
-			if data, err := os.ReadFile(expandHomePath(s.PromptFile)); err == nil {
-				prompt = string(data)
+			data, err := os.ReadFile(expandHomePath(s.PromptFile))
+			if err != nil {
+				label := s.ID
+				if label == "" {
+					label = fmt.Sprintf("task-%d", i)
+				}
+				return fmt.Errorf("task %s (%s): read prompt file %q: %w", label, s.Role, s.PromptFile, err)
 			}
+			prompt = string(data)
 		}
 		gated := s
 		gated.Prompt = prompt
@@ -511,12 +522,7 @@ func RunParallel(ctx context.Context, specs []TaskSpec, maxConcurrency int) ([]R
 	if err := ValidateParallelSpecs(specs); err != nil {
 		return nil, err
 	}
-	writerCount := 0
-	for _, s := range specs {
-		if WriterRoles[s.Role] {
-			writerCount++
-		}
-	}
+	parallelBatch := countWriters(specs) >= 2
 	if maxConcurrency <= 0 {
 		maxConcurrency = 4
 	}
@@ -533,7 +539,6 @@ func RunParallel(ctx context.Context, specs []TaskSpec, maxConcurrency int) ([]R
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			parallelBatch := writerCount >= 2
 			res, err := runTask(ctx, task, parallelBatch)
 			results[idx] = res
 			if err != nil {

@@ -367,6 +367,7 @@ func (a *App) handleModesProfileKey(k Key) bool {
 			return true
 		}
 		if err := profiles.SaveProfiles(a.Profiles); err != nil {
+			a.Refresh()
 			a.setToast(err.Error(), true)
 			return true
 		}
@@ -390,12 +391,18 @@ func (a *App) handleModesProfileKey(k Key) bool {
 }
 
 func (a *App) suggestDuplicateName(base string) string {
-	cand := base + "-copy"
+	candidate := func(suffix string) string {
+		if len(base)+len(suffix) <= 64 {
+			return base + suffix
+		}
+		return base[:64-len(suffix)] + suffix
+	}
+	cand := candidate("-copy")
 	if _, ok := a.Profiles.Profiles[cand]; !ok {
 		return cand
 	}
 	for i := 2; ; i++ {
-		cand = fmt.Sprintf("%s-copy-%d", base, i)
+		cand = candidate(fmt.Sprintf("-copy-%d", i))
 		if _, ok := a.Profiles.Profiles[cand]; !ok {
 			return cand
 		}
@@ -428,6 +435,7 @@ func (a *App) handleModesKey(k Key) {
 		next := a.ProfileNames[(idx+delta+len(a.ProfileNames))%len(a.ProfileNames)]
 		a.Profiles.Active = next
 		if err := profiles.SaveProfiles(a.Profiles); err != nil {
+			a.Refresh()
 			a.setToast(err.Error(), true)
 			return
 		}
@@ -442,6 +450,7 @@ func (a *App) handleModesKey(k Key) {
 		}
 		a.Profiles.Workflow[a.ActiveProfile] = profiles.ProfileWorkflow{OrchestratorMode: next}
 		if err := profiles.SaveProfiles(a.Profiles); err != nil {
+			a.Refresh()
 			a.setToast(err.Error(), true)
 			return
 		}
@@ -544,6 +553,7 @@ func (a *App) handleOverlayKey(k Key) {
 				chosen := a.ProfileNames[a.PickerCursor]
 				a.Profiles.Active = chosen
 				if err := profiles.SaveProfiles(a.Profiles); err != nil {
+					a.Refresh()
 					a.setToast(err.Error(), true)
 				} else {
 					a.setToast("Active profile -> "+chosen, false)
@@ -594,6 +604,7 @@ func (a *App) handleOverlayKey(k Key) {
 			a.Profiles.Workflow[name] = profiles.ProfileWorkflow{OrchestratorMode: a.NewProfileMode}
 			a.Profiles.Active = name
 			if err := profiles.SaveProfiles(a.Profiles); err != nil {
+				a.Refresh()
 				a.setToast(err.Error(), true)
 			} else {
 				a.setToast(fmt.Sprintf("Created & activated %q (%s)", name, a.NewProfileMode), false)
@@ -620,16 +631,19 @@ func (a *App) handleOverlayKey(k Key) {
 				a.Overlay = OverlayNone
 				return
 			}
-			if err := profiles.RenameProfile(a.Profiles, a.ActiveProfile, to); err != nil {
+			oldName := a.ActiveProfile
+			if err := profiles.RenameProfile(a.Profiles, oldName, to); err != nil {
 				a.setToast(err.Error(), true)
 				a.Overlay = OverlayNone
 				return
 			}
 			if err := profiles.SaveProfiles(a.Profiles); err != nil {
+				a.Refresh()
 				a.setToast(err.Error(), true)
 				a.Overlay = OverlayNone
 				return
 			}
+			profiles.SyncRepoPinOnRename(a.Cwd, oldName, to)
 			a.setToast(fmt.Sprintf("Renamed profile -> %s", to), false)
 			a.Refresh()
 			a.Overlay = OverlayNone
@@ -651,10 +665,12 @@ func (a *App) handleOverlayKey(k Key) {
 				return
 			}
 			if err := profiles.SaveProfiles(a.Profiles); err != nil {
+				a.Refresh()
 				a.setToast(err.Error(), true)
 				a.Overlay = OverlayNone
 				return
 			}
+			profiles.SyncRepoPinOnDelete(a.Cwd, target)
 			a.setToast(fmt.Sprintf("Deleted profile %q", target), false)
 			a.Refresh()
 			a.Overlay = OverlayNone
@@ -707,6 +723,7 @@ func (a *App) handleOverlayKey(k Key) {
 				cur.Effort = effortOrder[(idx+delta+len(effortOrder))%len(effortOrder)]
 				a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole] = cur
 				if err := profiles.SaveProfiles(a.Profiles); err != nil {
+					a.Refresh()
 					a.setToast(err.Error(), true)
 				} else {
 					lbl := cur.Effort
@@ -729,6 +746,7 @@ func (a *App) handleOverlayKey(k Key) {
 				cur.Effort = effortOrder[(idx+1)%len(effortOrder)]
 				a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole] = cur
 				if err := profiles.SaveProfiles(a.Profiles); err != nil {
+					a.Refresh()
 					a.setToast(err.Error(), true)
 				} else {
 					lbl := cur.Effort
@@ -786,6 +804,7 @@ func (a *App) handleOverlayKey(k Key) {
 			}
 			a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole] = cur
 			if err := profiles.SaveProfiles(a.Profiles); err != nil {
+				a.Refresh()
 				a.setToast(err.Error(), true)
 			} else {
 				lbl := chosen
@@ -828,6 +847,7 @@ func (a *App) selectFallback(delta int) {
 func (a *App) saveRoleFallbacks(cur profiles.RoleRouting, msg string) {
 	a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole] = cur
 	if err := profiles.SaveProfiles(a.Profiles); err != nil {
+		a.Refresh()
 		a.setToast(err.Error(), true)
 	} else {
 		a.setToast(msg, false)

@@ -57,6 +57,24 @@ func TestBuildAgyArgsAndValidation(t *testing.T) {
 	}
 }
 
+func TestValidateParallelSpecsUnreadablePromptFile(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	missing := filepath.Join(t.TempDir(), "does-not-exist-prompt.md")
+	err := ValidateParallelSpecs([]TaskSpec{
+		{ID: "v1", Role: "gentle-ai-verify", PromptFile: missing},
+	})
+	if err == nil {
+		t.Fatal("expected error for nonexistent PromptFile, got nil")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "does-not-exist-prompt.md") {
+		t.Errorf("error must reference the unreadable prompt file, got: %v", err)
+	}
+	if strings.Contains(msg, "no supported `Spec:") || strings.Contains(msg, "Spec: odd/tasks/<existing>") || strings.Contains(msg, "Risk: item") {
+		t.Errorf("error must not be the misleading missing Spec/Risk error, got: %v", err)
+	}
+}
+
 func TestRunTaskFallbackAndChildEnv(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv(EnvChild, "")
