@@ -294,6 +294,12 @@ func ValidateCompactV2(expectedLens string, raw []byte) (LensResult, error) {
 // review-refuter, or review-validator. Native backend fails closed: role
 // slots only exist in gentle-ai authority.
 func RecordRole(cwd, lineageID, role string, raw []byte) (*Receipt, error) {
+	return RecordRoleWithRequestHash(cwd, lineageID, role, "", raw)
+}
+
+// RecordRoleWithRequestHash is RecordRole with an explicit targeted-validator
+// request hash (from CLI --request-hash or the provider collect binding).
+func RecordRoleWithRequestHash(cwd, lineageID, role, requestHash string, raw []byte) (*Receipt, error) {
 	cwd = resolveCWD(cwd)
 	canonical, err := normalizeRoleSlot(role)
 	if err != nil {
@@ -309,7 +315,7 @@ func RecordRole(cwd, lineageID, role string, raw []byte) (*Receipt, error) {
 	// The submission binding (target/revision/repository-context/request-hash)
 	// comes from fresh provider status — never invented. Fall back to the
 	// local session mirror only when status publishes no collect slot.
-	target, expectedRevision, repoCtx, requestHash := "", "", "", ""
+	target, expectedRevision, repoCtx := "", "", ""
 	if sess, _, sErr := loadGentleAISession(cwd, lineageID); sErr == nil {
 		target, expectedRevision, repoCtx = sess.TargetIdentity, sess.Revision, sess.RepositoryContext
 	}
@@ -328,7 +334,7 @@ func RecordRole(cwd, lineageID, role string, raw []byte) (*Receipt, error) {
 			if v := s.Binding["repository-context"]; strings.TrimSpace(v) != "" {
 				repoCtx = v
 			}
-			if v := s.Binding["request-hash"]; strings.TrimSpace(v) != "" {
+			if v := s.Binding["request-hash"]; strings.TrimSpace(v) != "" && strings.TrimSpace(requestHash) == "" {
 				requestHash = v
 			}
 			break
@@ -831,6 +837,7 @@ func RunCLI(args []string) error {
 		lineage := fs.String("lineage", "", "lineage id")
 		lens := fs.String("lens", "", "4R lens name (or role lens: review-refuter|review-validator)")
 		role := fs.String("role", "", "provider role slot: refuter|targeted-validator")
+		requestHash := fs.String("request-hash", "", "targeted-validator request hash (role slots)")
 		inputPath := fs.String("input", "", "path to compact-v2 JSON output file")
 		_ = fs.Bool("json", true, "json output")
 		if err := fs.Parse(rest); err != nil {
@@ -840,33 +847,22 @@ func RunCLI(args []string) error {
 		if err != nil && *inputPath != "" {
 			return err
 		}
-		if *role != "" {
+		if *role != "" || isRoleLens(*lens) {
+			roleVal := firstNonEmpty(*role, *lens)
 			if *lineage == "" || *inputPath == "" {
-				return fmt.Errorf("--lineage and --input are required with --role")
+				return fmt.Errorf("--lineage and --input are required with --role/--lens role slot")
 			}
-			normalized, nErr := normalizeRoleSlot(*role)
+			normalized, nErr := normalizeRoleSlot(roleVal)
 			if nErr != nil {
 				return nErr
 			}
-			rec, err := RecordRole(resolveCWD(*cwd), *lineage, normalized, raw)
+			rec, err := RecordRoleWithRequestHash(resolveCWD(*cwd), *lineage, normalized, *requestHash, raw)
 			if err != nil {
 				return err
 			}
 			return encodeJSON(rec)
 		}
 		if *lineage == "" || *lens == "" || *inputPath == "" {
-			// A role lens passed via --lens routes to the provider role verb.
-			if *lineage != "" && *inputPath != "" && isRoleLens(*lens) {
-				normalized, nErr := normalizeRoleSlot(*lens)
-				if nErr != nil {
-					return nErr
-				}
-				rec, err := RecordRole(resolveCWD(*cwd), *lineage, normalized, raw)
-				if err != nil {
-					return err
-				}
-				return encodeJSON(rec)
-			}
 			return fmt.Errorf("--lineage, --lens (or --role), and --input are required")
 		}
 		rec, err := RecordLens(resolveCWD(*cwd), *lineage, *lens, raw)
@@ -904,31 +900,52 @@ func runMaintenanceCLI(op string, rest []string) error {
 	actor := fs.String("actor", "", "maintenance actor")
 	reason := fs.String("reason", "", "maintenance reason")
 	confirm := fs.Bool("confirm", false, "explicit confirmation (required)")
-	successor := fs.String("successor-lineage", "", "successor lineage (recover only)")
-	expectedPredRev := fs.String("expected-predecessor-revision", "", "predecessor revision (recover only)")
-	disposition := fs.String("disposition", "", "scope_changed|invalidated|escalated (recover; defaults to provider disposition)")
-	expectedRev := fs.String("expected-revision", "", "current authority revision (abandon only)")
-	snapshotID := fs.String("snapshot-identity", "", "snapshot identity (abandon only)")
-	capturedCSV := fs.String("captured-lens-results", "", "comma-separated discarded captured lens results (abandon only)")
-	findingsPresent := fs.Bool("findings-present", false, "discarded work contains findings (abandon only)")
-	baseRef := fs.String("base-ref", "", "base ref (recover only, requires --committed-only)")
-	committedOnly := fs.Bool("committed-only", false, "acknowledge base-ref committed-only scope (recover only)")
 	_ = fs.Bool("json", true, "json output")
+	// Register ONLY flags applicable to this subcommand: inapplicable flags
+	// (e.g. --expected-revision on reset) fail closed at parse time instead
+	// of being silently ignored.
+	var successor, expectedPredRev, disposition, expectedRev, snapshotID, capturedCSV, baseRef *string
+	var findingsPresent, committedOnly *bool
+	switch op {
+	case "recover":
+		successor = fs.String("successor-lineage", "", "successor lineage (recover)")
+		expectedPredRev = fs.String("expected-predecessor-revision", "", "predecessor revision (recover)")
+		disposition = fs.String("disposition", "", "scope_changed|invalidated|escalated (recover; defaults to provider disposition)")
+		baseRef = fs.String("base-ref", "", "base ref (recover, requires --committed-only)")
+		committedOnly = fs.Bool("committed-only", false, "acknowledge base-ref committed-only scope (recover)")
+	case "abandon":
+		expectedRev = fs.String("expected-revision", "", "current authority revision (abandon)")
+		snapshotID = fs.String("snapshot-identity", "", "snapshot identity (abandon)")
+		capturedCSV = fs.String("captured-lens-results", "", "comma-separated discarded captured lens results (abandon)")
+		findingsPresent = fs.Bool("findings-present", false, "discarded work contains findings (abandon)")
+	case "reset":
+	default:
+		return fmt.Errorf("unknown rdd maintenance operation %q (use recover, reset, or abandon)", op)
+	}
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
+	strVal := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	boolVal := func(p *bool) bool {
+		return p != nil && *p
+	}
 	var captured []string
-	for _, item := range strings.Split(*capturedCSV, ",") {
+	for _, item := range strings.Split(strVal(capturedCSV), ",") {
 		if t := strings.TrimSpace(item); t != "" {
 			captured = append(captured, t)
 		}
 	}
 	opts := MaintenanceOptions{
 		Lineage: *lineage, Actor: *actor, Reason: *reason, Confirm: *confirm,
-		SuccessorLineage: *successor, ExpectedPredecessorRevision: *expectedPredRev,
-		Disposition: *disposition, ExpectedRevision: *expectedRev, SnapshotIdentity: *snapshotID,
-		CapturedLensResults: captured, FindingsPresent: *findingsPresent,
-		BaseRef: *baseRef, CommittedOnly: *committedOnly,
+		SuccessorLineage: strVal(successor), ExpectedPredecessorRevision: strVal(expectedPredRev),
+		Disposition: strVal(disposition), ExpectedRevision: strVal(expectedRev), SnapshotIdentity: strVal(snapshotID),
+		CapturedLensResults: captured, FindingsPresent: boolVal(findingsPresent),
+		BaseRef: strVal(baseRef), CommittedOnly: boolVal(committedOnly),
 	}
 	return RunMaintenanceCLI(resolveCWD(*cwd), op, opts)
 }

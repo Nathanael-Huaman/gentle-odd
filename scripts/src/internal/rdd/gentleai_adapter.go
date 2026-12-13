@@ -1920,7 +1920,16 @@ func gentleAIRecover(bin, cwd string, opts MaintenanceOptions) (json.RawMessage,
 		"--actor", opts.Actor,
 		"--reason", opts.Reason,
 	}
-	if strings.TrimSpace(opts.BaseRef) != "" {
+	// --base-ref and --committed-only are a strict pair: either without the
+	// other fails closed (never auto-added, never silently dropped).
+	hasBaseRef := strings.TrimSpace(opts.BaseRef) != ""
+	if hasBaseRef && !opts.CommittedOnly {
+		return nil, fmt.Errorf("rdd recover --base-ref requires explicit --committed-only")
+	}
+	if opts.CommittedOnly && !hasBaseRef {
+		return nil, fmt.Errorf("rdd recover --committed-only requires --base-ref")
+	}
+	if hasBaseRef {
 		if err := validateBaseRef(opts.BaseRef); err != nil {
 			return nil, err
 		}

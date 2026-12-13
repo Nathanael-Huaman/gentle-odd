@@ -1462,6 +1462,87 @@ func TestRDDRecordLensRoleFlagS3(t *testing.T) {
 	}
 }
 
+func TestRDDS3CorrectionFlagsetIsolationCommittedOnlyAndRoleLens(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+	const lineageID = "review-1122334455667788"
+	sess := &gentleAISession{LineageID: lineageID, TargetIdentity: "target-1", RepositoryContext: "rctx-1", Revision: "rev-1", Lenses: []string{"review-risk"}, Subjects: []gentleAIArtifactSubject{{Lens: "risk", SubjectHash: "sub-risk"}}, RecordedLenses: map[string]LensResult{}, Status: "frozen", CreatedAt: "2026-12-10T15:00:00Z"}
+	if _, err := saveGentleAISession(repo, sess); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "corr.log")
+	mockBin := filepath.Join(binDir, "gentle-ai")
+	script := "#!/bin/sh\nset -eu\n" +
+		"printf '%s\\n' \"$*\" >> " + shellSingleQuote(logFile) + "\n" +
+		"verb=\"${2:-}\"\n" +
+		"case \"$verb\" in\n" +
+		"  capabilities) printf '%s\\n' '{\"package\":{\"name\":\"gentle-ai\",\"version\":\"5.2.0\"},\"operations\":[\"review.start\"],\"features\":{\"mandatory\":[{\"name\":\"compact_v2_authority\",\"supported\":true}]}}' ;;\n" +
+		"  mode) printf '{\"status\":{\"effective\":\"on\",\"source\":\"default\"}}\\n' ;;\n" +
+		"  status) printf '%s\\n' '{\"schema\":\"gentle-ai.review-integration.status/v9\",\"action\":\"recover\",\"action_disposition\":\"scope_changed\",\"target_identity\":\"sha256:3d78d68db05c6c03e22358db64d44ff4a00471cc12b782d31e90812dea40c300\"}' ;;\n" +
+		"  recover) printf '%s\\n' '{\"schema\":\"recovered\"}' ;;\n" +
+		"  capture-refuter) cat >/dev/null; printf '%s\\n' '{\"schema\":\"gentle-ai.review-provider-role-capture/v1\",\"captured\":true}' ;;\n" +
+		"  capture-validation) cat >/dev/null; printf '%s\\n' '{\"schema\":\"gentle-ai.review-last-event-closure/v1\",\"operation\":\"review/capture-validation\",\"state\":\"approved\"}' ;;\n" +
+		"  capture-result) cat >/dev/null; printf '%s\\n' '{\"schema\":\"gentle-ai.review-result-artifact/v2\",\"recorded\":true}' ;;\n" +
+		"  *) printf '{\"status\":{\"effective\":\"on\",\"source\":\"default\"}}\\n' ;;\nesac\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", mockBin)
+	clearProbeCacheForTest()
+	if pr := ProbeGentleAI(); !pr.Available {
+		t.Fatalf("mock not available: %+v", pr)
+	}
+	// 1. Per-subcommand flag sets: inapplicable flags fail closed at parse time.
+	for _, args := range [][]string{
+		{"reset", "--cwd", repo, "--lineage", lineageID, "--actor", "op", "--reason", "r", "--confirm", "--expected-revision", "rev-1"},
+		{"reset", "--cwd", repo, "--lineage", lineageID, "--actor", "op", "--reason", "r", "--confirm", "--snapshot-identity", "snap"},
+		{"abandon", "--cwd", repo, "--lineage", lineageID, "--actor", "op", "--reason", "operator_disposition", "--confirm", "--base-ref", "HEAD"},
+		{"abandon", "--cwd", repo, "--lineage", lineageID, "--actor", "op", "--reason", "operator_disposition", "--confirm", "--committed-only"},
+		{"abandon", "--cwd", repo, "--lineage", lineageID, "--actor", "op", "--reason", "operator_disposition", "--confirm", "--disposition", "scope_changed"},
+		{"recover", "--cwd", repo, "--lineage", lineageID, "--actor", "op", "--reason", "r", "--confirm", "--captured-lens-results", "x"},
+	} {
+		if _, err := captureStdout(t, func() error { return RunCLI(args) }); err == nil {
+			t.Errorf("expected fail-closed inapplicable flag for %v", args)
+		}
+	}
+	// 2. recover --base-ref/--committed-only pairing (adapter-level, no binary).
+	base := MaintenanceOptions{Lineage: lineageID, ExpectedPredecessorRevision: "rev-1", SuccessorLineage: "review-aabbccddeeff0011", Actor: "op", Reason: "r", Confirm: true}
+	for name, mutate := range map[string]func(*MaintenanceOptions){"base-ref only": func(o *MaintenanceOptions) { o.BaseRef = "HEAD" }, "committed-only only": func(o *MaintenanceOptions) { o.CommittedOnly = true }} {
+		opts := base
+		mutate(&opts)
+		if _, err := gentleAIRecover(mockBin, repo, opts); err == nil {
+			t.Errorf("expected %s to fail closed", name)
+		}
+	}
+	good := base
+	good.BaseRef, good.CommittedOnly = "HEAD", true
+	if _, err := gentleAIRecover(mockBin, repo, good); err != nil {
+		t.Fatalf("expected base-ref+committed-only recover to succeed: %v", err)
+	}
+	// 3. record-lens --lens <role-lens> routes to the role capture verbs.
+	refuterPath := filepath.Join(t.TempDir(), "refuter.json")
+	_ = os.WriteFile(refuterPath, []byte(`{"refuter_request_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","results":[{"finding_id":"R1-001","outcome":"refuted","proof_refs":["changed-hunk:app.go:1"]}]}`), 0o600)
+	validatorPath := filepath.Join(t.TempDir(), "validator.json")
+	_ = os.WriteFile(validatorPath, []byte(`{"targeted_validation_request_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","correction_target_identity":"target-1","original_criteria":[],"correction_regression":{"passed":true,"evidence":["checked app.go:1"]},"follow_ups":[]}`), 0o600)
+	hash := "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	for lensName, path := range map[string]string{"review-refuter": refuterPath, "review-validator": validatorPath} {
+		if _, err := captureStdout(t, func() error {
+			return RunCLI([]string{"record-lens", "--cwd", repo, "--lineage", lineageID, "--lens", lensName, "--input", path, "--request-hash", hash})
+		}); err != nil {
+			t.Fatalf("%s --lens routing failed: %v", lensName, err)
+		}
+	}
+	logRaw, _ := os.ReadFile(logFile)
+	if !strings.Contains(string(logRaw), "capture-refuter") || !strings.Contains(string(logRaw), "capture-validation") {
+		t.Fatalf("expected role verbs via --lens routing:\n%s", logRaw)
+	}
+}
+
 func runRawGentleAI(t *testing.T, bin string, stdin []byte, args ...string) []byte {
 	t.Helper()
 	cmd := exec.Command(bin, args...)
