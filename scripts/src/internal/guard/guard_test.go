@@ -20,6 +20,8 @@ func TestScratchPolicyGuardBoundaries(t *testing.T) {
 		{"rm -rf "+filepath.Join(scratch,"escape","tmp"), false},
 		{"rm -rf "+scratch+"/../other", false},
 		{"rm -rf "+scratch+"/*", false},
+		{"rm -rf /tmp/{,foo}", false},
+		{"rm -rf /tmp/{a,..}/etc", false},
 		{"rm -rf "+scratch+"/$(echo x)", false},
 		{"rm -rf "+scratch+"/`echo x`", false},
 		{"rm -rf "+scratch+"/[ab]", false},
@@ -31,6 +33,9 @@ func TestScratchPolicyGuardBoundaries(t *testing.T) {
 	} { t.Run(tc.cmd,func(t *testing.T) { if got:=IsSafeTempCleanup(tc.cmd); got!=tc.safe { t.Errorf("got %v want %v",got,tc.safe) } }) }
 	for _, tc := range []struct{cmd, role, cwd, root string; blocked bool}{
 		{"node auth.js --print --user x", "gentle-ai-verify", scratch, "/regular-project", false},
+		{"node {-e,auth.js}", "gentle-ai-verify", scratch, "/regular-project", true},
+		{"node {auth.js,../evil.js}", "gentle-ai-verify", scratch, "/regular-project", true},
+		{"node '{-e,auth.js}'", "gentle-ai-verify", scratch, "/regular-project", true},
 		{"node --no-warnings ./bin/cli.mjs --help", "gentle-ai-verify", scratch, "/regular-project", false},
 		{"node escape/etc/x.js", "gentle-ai-verify", scratch, "/regular-project", true},
 		{"node dangling/x.js", "gentle-ai-verify", scratch, "/regular-project", true},
@@ -94,6 +99,7 @@ func TestRecognizeDestructiveCommands(t *testing.T) {
 	safe := []string{
 		"git status",
 		"git diff --stat",
+		"echo {alpha,beta}",
 		`echo "rm -rf / && git push --force && DROP TABLE users"`,
 		`grep -rn "DROP TABLE" ./src`,
 		"cat <<'EOF'\nrm -rf /\ngit reset --hard\nEOF",

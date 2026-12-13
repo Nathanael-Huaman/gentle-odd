@@ -445,6 +445,9 @@ func expandWordBraces(w *syntax.Word) []parsedWord {
 	if w == nil {
 		return nil
 	}
+	if len(w.Parts) == 0 {
+		return []parsedWord{{}}
+	}
 	raw := printNode(w)
 	variants := []parsedWord{{raw: raw}}
 
@@ -3279,14 +3282,15 @@ func tempDescendant(target string) bool {
 }
 
 func literalSafePath(w parsedWord) bool {
-	if w.hasDynamic || w.hasDollarQuote || w.hasGlob || w.hasTilde || strings.ContainsAny(w.value, "$`*?[") { return false }
+	if w.hasDynamic || w.hasDollarQuote || w.hasGlob || w.hasTilde || strings.ContainsAny(w.value, "$`*?[{}") || strings.ContainsAny(w.raw, "{}") { return false }
 	for _, part := range strings.Split(filepath.ToSlash(w.value), "/") { if part == ".." { return false } }
 	return true
 }
 
 // IsSafeTempCleanup only exempts an isolated, literal recursive forced rm.
 func IsSafeTempCleanup(command string) bool {
-	file, err := parseShellAST(command)
+	// Keep brace syntax intact for literalSafePath instead of expanding it.
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 	if err != nil || len(file.Stmts) != 1 { return false }
 	stmt := file.Stmts[0]
 	if stmt.Background || stmt.Coprocess || stmt.Disown || len(stmt.Redirs) != 0 { return false }
