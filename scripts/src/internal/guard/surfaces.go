@@ -49,11 +49,16 @@ func validateSurfaceEntry(entry string, backticked bool) error {
 	if !backticked && strings.ContainsAny(entry, " \t") {
 		return fmt.Errorf("surface %q contains whitespace; wrap the whole entry in backticks for a path with spaces", entry)
 	}
-	if strings.HasPrefix(entry, "/") || strings.HasPrefix(entry, `\\`) || strings.HasPrefix(entry, "~") || (len(entry) >= 2 && entry[1] == ':') {
+	if strings.HasPrefix(entry, "/") || strings.HasPrefix(entry, `\`) || strings.HasPrefix(entry, "~") || (len(entry) >= 2 && entry[1] == ':') {
 		return fmt.Errorf("surface %q must be repository-relative, not absolute", entry)
 	}
 	norm := strings.ReplaceAll(entry, `\`, "/")
-	norm = strings.TrimPrefix(norm, "./")
+	for strings.HasPrefix(norm, "./") {
+		norm = strings.TrimPrefix(norm, "./")
+	}
+	if strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "~") || (len(norm) >= 2 && norm[1] == ':') {
+		return fmt.Errorf("surface %q must be repository-relative, not absolute", entry)
+	}
 	isDirPrefix := strings.HasSuffix(norm, "/")
 	normClean := path.Clean(strings.TrimSuffix(norm, "/"))
 	if normClean == "." || normClean == "" || normClean == "/" || normClean == "*" || normClean == "**" || normClean == "**/*" {

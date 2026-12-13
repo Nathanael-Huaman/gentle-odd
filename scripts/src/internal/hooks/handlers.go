@@ -359,8 +359,9 @@ func resolveTargetAbs(cwd, targetPath string) string {
 	var tail []string
 	for {
 		if eval, err := filepath.EvalSymlinks(cur); err == nil {
+			cur = eval
 			for i := len(tail) - 1; i >= 0; i-- {
-				cur = filepath.Join(eval, tail[i])
+				cur = filepath.Join(cur, tail[i])
 			}
 			return filepath.Clean(cur)
 		}

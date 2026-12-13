@@ -1504,7 +1504,8 @@ func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Genuinely outside repo and outside OS temp (t.TempDir() is under $TMPDIR on macOS).
-	outsideFile := filepath.Join(os.TempDir(), "..", "..", "gentle-odd-outside-scratch.go")
+	outsideDir := filepath.Join(os.TempDir(), "..", "..", "gentle-odd-outside-dir")
+	outsideFile := filepath.Join(outsideDir, "scratch.go")
 	outsideFile = filepath.Clean(outsideFile)
 	if eval, err := filepath.EvalSymlinks(filepath.Dir(outsideFile)); err == nil {
 		// Keep lexical path; handler resolves ancestors for the reason string.
@@ -1560,6 +1561,48 @@ func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
 	})
 	if relInside.Decision != "allow" {
 		t.Errorf("expected allow for relative inside write, got %+v", relInside)
+	}
+
+	// Symlink inside temp pointing outside repo/temp -> ask with real target.
+	tempLinkDir := t.TempDir()
+	realOutside := filepath.Join(outsideDir, "real.go")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realOutside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tempLink := filepath.Join(tempLinkDir, "link.go")
+	if err := os.Symlink(realOutside, tempLink); err != nil {
+		t.Fatal(err)
+	}
+	linkOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": tempLink}},
+	})
+	if linkOut.Decision != "ask" || !strings.Contains(linkOut.Reason, "real.go") {
+		t.Errorf("expected ask naming real outside target for temp symlink, got %+v", linkOut)
+	}
+	// File under symlinked temp dir pointing outside -> ask.
+	symDir := filepath.Join(tempLinkDir, "dirlink")
+	if err := os.Symlink(outsideDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	dirLinkOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": filepath.Join(symDir, "new.go")}},
+	})
+	if dirLinkOut.Decision != "ask" || !strings.Contains(dirLinkOut.Reason, "new.go") {
+		t.Errorf("expected ask for file under symlinked temp dir, got %+v", dirLinkOut)
+	}
+	// Multi-level non-existent outside path (.../tmp) preserves all components.
+	deepOutside := filepath.Join(outsideDir, "a", "b", "tmp")
+	deepOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": deepOutside}},
+	})
+	if deepOut.Decision != "ask" || !strings.Contains(deepOut.Reason, filepath.Join("a", "b", "tmp")) {
+		t.Errorf("expected ask preserving deep outside path, got %+v", deepOut)
 	}
 
 	// Sensitive path still force_ask (preserve stronger guard) even inside repo.
