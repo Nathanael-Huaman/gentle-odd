@@ -1919,6 +1919,9 @@ func gentleAIRecover(bin, cwd string, opts MaintenanceOptions) (json.RawMessage,
 	if err := validateNoOptionInjection("expected-predecessor-revision", opts.ExpectedPredecessorRevision); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(opts.ExpectedPredecessorRevision) == "" {
+		return nil, fmt.Errorf("rdd recover requires --expected-predecessor-revision (must be non-empty)")
+	}
 	if err := validateNoOptionInjection("successor-lineage", opts.SuccessorLineage); err != nil {
 		return nil, err
 	}

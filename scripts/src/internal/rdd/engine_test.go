@@ -1094,7 +1094,7 @@ func TestRDDS7CLIMaintenanceRejectsLeadingTrailingCRLF(t *testing.T) {
 		}
 	}
 	// Blocker #2: recover --expected-predecessor-revision raw value.
-	for _, rev := range []string{"\nrev-1", "rev-1\n", "rev-1\r"} {
+	for _, rev := range []string{"", "   ", "\nrev-1", "rev-1\n", "rev-1\r"} {
 		err := RunCLI([]string{"recover", "--cwd", repo, "--lineage", "review-1122334455667788", "--actor", "op", "--reason", "r", "--confirm", "--successor-lineage", "review-aabbccddeeff0011", "--expected-predecessor-revision", rev})
 		if err == nil {
 			t.Errorf("recover --expected-predecessor-revision %q: expected fail-closed, got nil error", rev)
