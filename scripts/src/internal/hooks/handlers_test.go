@@ -1614,3 +1614,42 @@ func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
 		t.Errorf("expected force_ask for sensitive path, got %+v", sens)
 	}
 }
+
+func TestOrganicOutsideWorkspaceGuardDanglingSymlinkInTemp(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+	setRDDBackendNative(t)
+
+	repo := initRepoWithCommit(t, "README.md")
+	if err := profiles.RunCLI([]string{"mode", "set", profiles.ModeOrganic, "--scope", "repo", "--cwd", repo}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dangling target strictly outside both repo and os.TempDir(), so
+	// isTempPath(resolved) is false once the symlink hop is followed.
+	outsideTarget := filepath.Clean(filepath.Join("/nonexistent-gentle-odd-outside", "sub", "evil.txt"))
+	if _, err := os.Stat(outsideTarget); err == nil {
+		t.Skipf("outside target %s unexpectedly exists; dangling-symlink scenario not applicable", outsideTarget)
+	}
+	if isTempPath(outsideTarget) {
+		t.Fatalf("outside target %s must not be a temp path", outsideTarget)
+	}
+
+	link := filepath.Join(os.TempDir(), "gentle-odd-dangling-"+strconv.Itoa(os.Getpid()))
+	_ = os.Remove(link)
+	if err := os.Symlink(outsideTarget, link); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(link)
+
+	out := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": link}},
+	})
+	if out.Decision != "ask" {
+		t.Fatalf("expected ask for dangling symlink in temp pointing outside workspace, got %+v", out)
+	}
+	if !strings.Contains(out.Reason, outsideTarget) {
+		t.Errorf("expected reason naming resolved outside path %q, got %q", outsideTarget, out.Reason)
+	}
+}

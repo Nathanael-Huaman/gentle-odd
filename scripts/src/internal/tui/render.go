@@ -438,7 +438,7 @@ func (a *App) renderOverlay(b *strings.Builder, w int) {
 			b.WriteString(boxLine("  "+effortRow, w))
 		}
 		// Row 2: Fallbacks (all ordered entries; Enter appends via picker)
-		fbHeaderRow := fmt.Sprintf("%-12s  %s(%d — Enter to add, K/J reorder, x remove, X clear)%s", "Fallbacks", ansiDim, len(cur.Fallbacks), ansiReset)
+		fbHeaderRow := fmt.Sprintf("%-12s  %s(%d — Enter to add, [/] select, K/J reorder, x remove, X clear)%s", "Fallbacks", ansiDim, len(cur.Fallbacks), ansiReset)
 		if a.RoleEditorCursor == 2 {
 			b.WriteString(boxSelectedLine(ansiPink+"▸ "+ansiReset+fbHeaderRow, w))
 		} else {
@@ -552,7 +552,7 @@ func (a *App) renderFooter(b *strings.Builder, w int) {
 	case OverlayProfilePicker:
 		hint = "↑/↓ Move   ·   Enter Select   ·   Esc Back"
 	case OverlayRoleEditor:
-		hint = "↑/↓ Move   ·   Enter Pick/add   ·   K/J Reorder fallback   ·   x Remove fallback   ·   X Clear fallbacks   ·   Esc Back"
+		hint = "↑/↓ Move   ·   Enter Pick/add   ·   [/] or h/l Select fallback   ·   K/J Reorder fallback   ·   x Remove fallback   ·   X Clear fallbacks   ·   Esc Back"
 	case OverlayRenameProfile:
 		hint = "Type name   ·   Enter Rename   ·   Backspace Delete   ·   Esc Cancel"
 	case OverlayConfirmDeleteProfile:

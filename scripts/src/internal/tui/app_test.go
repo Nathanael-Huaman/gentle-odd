@@ -216,9 +216,10 @@ func TestTUIMultiFallbackEditor(t *testing.T) {
 		t.Errorf("role editor must label the multi-fallback chain:\n%s", rendered)
 	}
 
-	// Navigate to the fallbacks row; Enter opens the picker in add mode
-	if app.FallbackCursor() != -1 {
-		t.Fatalf("expected no selected fallback initially, got %d", app.FallbackCursor())
+	// Navigate to the fallbacks row; Enter opens the picker in add mode.
+	// Opening the editor preselects the first pre-existing fallback.
+	if app.FallbackCursor() != 0 {
+		t.Fatalf("expected first pre-existing fallback selected on open, got %d", app.FallbackCursor())
 	}
 	app.HandleKey(KeyDown) // effort
 	app.HandleKey(KeyDown) // fallbacks row
@@ -371,5 +372,127 @@ func TestTUIProfileManagement(t *testing.T) {
 	app.HandleKey(KeyBackspace)
 	if app.Overlay == OverlayConfirmDeleteProfile {
 		t.Fatal("Backspace on sole profile must also be refused")
+	}
+}
+
+func TestTUIMultiFallbackPreexistingSelectRemoveReorder(t *testing.T) {
+	catalog := []string{"model-a", "model-b", "model-c", "model-d"}
+	app, _ := newTUIApp(t, catalog)
+	role := "gentle-ai-worker" // ValidRoles[1]
+	setRoleFallbacks(t, app, "default", role, []string{"model-b", "model-c", "model-d"})
+	app.Refresh()
+
+	openRoleEditor(t, app, 1)
+	// Pre-existing fallbacks are selectable immediately on open.
+	if app.FallbackCursor() != 0 {
+		t.Fatalf("expected first fallback selected on open, got %d", app.FallbackCursor())
+	}
+	app.HandleKey(KeyDown) // effort
+	app.HandleKey(KeyDown) // fallbacks row
+
+	// '[' / ']' move the fallback selection (h/l aliases too).
+	app.HandleKey("[")
+	if app.FallbackCursor() != 0 {
+		t.Fatalf("'[' at first fallback must stay at 0, got %d", app.FallbackCursor())
+	}
+	app.HandleKey("]")
+	if app.FallbackCursor() != 1 {
+		t.Fatalf("']' must select next fallback, got %d", app.FallbackCursor())
+	}
+	app.HandleKey("l")
+	if app.FallbackCursor() != 2 {
+		t.Fatalf("'l' must select next fallback, got %d", app.FallbackCursor())
+	}
+	app.HandleKey("h")
+	if app.FallbackCursor() != 1 {
+		t.Fatalf("'h' must select previous fallback, got %d", app.FallbackCursor())
+	}
+
+	// 'x' removes the selected pre-existing fallback without adding one first.
+	app.HandleKey("x")
+	if got := roleFallbacks(app, "default", role); len(got) != 2 || got[0] != "model-b" || got[1] != "model-d" {
+		t.Fatalf("remove must drop selected fallback model-c, got %v", got)
+	}
+	if app.FallbackCursor() != 1 {
+		t.Fatalf("cursor must clamp after remove, got %d", app.FallbackCursor())
+	}
+
+	// 'K'/'J' reorder the selected pre-existing fallback immediately.
+	app.HandleKey("K")
+	if got := roleFallbacks(app, "default", role); len(got) != 2 || got[0] != "model-d" || got[1] != "model-b" {
+		t.Fatalf("move-up must reorder pre-existing fallback, got %v", got)
+	}
+	app.HandleKey("J")
+	if got := roleFallbacks(app, "default", role); len(got) != 2 || got[1] != "model-d" {
+		t.Fatalf("move-down must reorder pre-existing fallback, got %v", got)
+	}
+
+	// Refresh keeps a valid selection; removing down to empty clamps to -1.
+	app.Refresh()
+	if app.FallbackCursor() < 0 || app.FallbackCursor() > 1 {
+		t.Fatalf("Refresh must keep a valid fallback selection, got %d", app.FallbackCursor())
+	}
+	app.HandleKey("x")
+	app.HandleKey("x")
+	if got := roleFallbacks(app, "default", role); len(got) != 0 {
+		t.Fatalf("expected all fallbacks removed, got %v", got)
+	}
+	if app.FallbackCursor() != -1 {
+		t.Fatalf("empty fallbacks must report -1, got %d", app.FallbackCursor())
+	}
+
+	// A role with no fallbacks opens with no selection. Close the worker
+	// editor first (cursor still on role index 1), then move up to explore.
+	app.HandleKey(KeyEsc)
+	if app.Overlay != OverlayNone {
+		t.Fatalf("expected editor closed before reopening empty role, got %v", app.Overlay)
+	}
+	setRoleFallbacks(t, app, "default", "gentle-ai-explore", nil)
+	app.Refresh()
+	app.HandleKey(KeyUp)
+	app.HandleKey(KeyEnter)
+	if app.Overlay != OverlayRoleEditor || app.RoleEditorRole != "gentle-ai-explore" {
+		t.Fatalf("expected RoleEditor for gentle-ai-explore, got overlay=%v role=%q", app.Overlay, app.RoleEditorRole)
+	}
+	if app.FallbackCursor() != -1 {
+		t.Fatalf("empty role must open with no fallback selection, got %d", app.FallbackCursor())
+	}
+	if !strings.Contains(app.Render(), "[/]") {
+		t.Error("role editor footer/render must document [ / ] fallback selection")
+	}
+}
+
+func TestTUINewProfileRejectsInvalidName(t *testing.T) {
+	catalog := []string{"model-a"}
+	app, _ := newTUIApp(t, catalog)
+	if app.Tab != TabModes {
+		t.Fatalf("expected Modes tab, got %d", app.Tab)
+	}
+	// Open the New Profile overlay via the create row.
+	for i := 0; i < 6; i++ {
+		app.HandleKey(KeyDown)
+	}
+	app.HandleKey(KeyEnter)
+	if app.Overlay != OverlayNewProfile {
+		t.Fatalf("expected OverlayNewProfile, got %v", app.Overlay)
+	}
+	for _, ch := range []string{"-", "b", "a", "d"} {
+		app.HandleKey(Key(ch))
+	}
+	if app.NewProfileInput != "-bad" {
+		t.Fatalf("expected typed input -bad, got %q", app.NewProfileInput)
+	}
+	app.HandleKey(KeyEnter)
+	if app.Overlay != OverlayNone {
+		t.Fatalf("invalid name must close overlay with error toast, got %v", app.Overlay)
+	}
+	if !app.ToastIsError || !strings.Contains(app.StatusToast, "invalid profile name") {
+		t.Fatalf("expected invalid-name error toast, got %q err=%v", app.StatusToast, app.ToastIsError)
+	}
+	if _, ok := app.Profiles.Profiles["-bad"]; ok {
+		t.Fatal("invalid profile must not be created")
+	}
+	if app.ActiveProfile != "default" {
+		t.Fatalf("active profile must stay default, got %q", app.ActiveProfile)
 	}
 }

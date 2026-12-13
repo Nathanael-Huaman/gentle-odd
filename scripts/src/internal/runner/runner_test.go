@@ -262,6 +262,47 @@ func TestOrganicAdmissionVerifierGate(t *testing.T) {
 	}
 }
 
+func TestOrganicVerifierAdmitsMultilineRiskItem(t *testing.T) {
+	writeStubAgy(t)
+	dir := organicWorkspace(t, "")
+	verifier := TaskSpec{Role: "gentle-ai-verify", Cwd: dir}
+
+	admitted := map[string]string{
+		"risk on new line after prose":     "Verify auth changes\nRisk: item 2",
+		"risk on new line after sentence":  "Verify auth changes.\nRisk: item 2",
+		"indented bullet risk on new line": "Verify changes.\n  - Risk: item 6",
+		"risk after sentence on same line": "Verify changes. Risk: item 1 (migration)\nverify",
+		"bullet risk at start of prompt":   "- Risk: item 3 (reason)\nverify",
+	}
+	for name, prompt := range admitted {
+		t.Run("admitted/"+name, func(t *testing.T) {
+			spec := verifier
+			spec.Prompt = prompt
+			if _, err := RunTask(context.Background(), spec); err != nil {
+				t.Fatalf("expected admission for %q, got %v", prompt, err)
+			}
+		})
+	}
+
+	rejected := map[string]string{
+		"risk item 7 out of range":  "Verify auth changes\nRisk: item 7",
+		"risk item 12 out of range": "Verify auth changes\nRisk: item 12",
+		"risk none on new line":     "Verify auth changes\nRisk: none",
+		"mid-sentence prose":        "Do not write Risk: item 3 in the prompt",
+		"prose mention before risk": "Consider the Risk: item 2 note while verifying",
+	}
+	for name, prompt := range rejected {
+		t.Run("rejected/"+name, func(t *testing.T) {
+			spec := verifier
+			spec.Prompt = prompt
+			_, err := RunTask(context.Background(), spec)
+			if err == nil || !strings.Contains(err.Error(), "Risk: item") {
+				t.Fatalf("expected rejection for %q, got %v", prompt, err)
+			}
+		})
+	}
+}
+
 func TestOrganicAdmissionFullDelegationExempt(t *testing.T) {
 	writeStubAgy(t)
 	dir := organicWorkspace(t, profiles.ModeFullDelegation)

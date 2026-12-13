@@ -1681,3 +1681,52 @@ func TestParseAllowedEditSurfaces_S1(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateSurfacesUnifiesSurfaceEntry_S1(t *testing.T) {
+	// Entries rejected by ParseAllowedEditSurfaces must be rejected identically
+	// by ValidateSurfaces (CLI --surface path).
+	invalid := []struct {
+		name  string
+		entry string
+	}{
+		{"backslash absolute", `\foo/bar`},
+		{"dot-slash absolute", ".//foo/bar"},
+		{"home relative", "~/x.go"},
+		{"first segment glob", "*.go"},
+		{"dotdot escape", "src/../../evil.go"},
+		{"unbackticked whitespace", "My Dir/file.go"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := ValidateSurfaces([]string{tc.entry}); err == nil {
+				t.Errorf("expected ValidateSurfaces error for %q, got %v", tc.entry, got)
+			}
+			text := "## Allowed edit surfaces\n- " + tc.entry + "\n"
+			if got, err := ParseAllowedEditSurfaces(text); err == nil {
+				t.Errorf("expected ParseAllowedEditSurfaces error for %q, got %v", tc.entry, got)
+			}
+		})
+	}
+
+	valid := []struct {
+		name  string
+		entry string
+		want  string
+	}{
+		{"dot-slash prefix normalized", "./src/auth/**", "src/auth/**"},
+		{"backticked whitespace path", "- `My Dir/file.go`", "My Dir/file.go"},
+		{"directory prefix preserved", "src/auth/", "src/auth/"},
+		{"plain file", "tests/auth_test.go", "tests/auth_test.go"},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateSurfaces([]string{tc.entry})
+			if err != nil {
+				t.Fatalf("ValidateSurfaces(%q) error: %v", tc.entry, err)
+			}
+			if len(got) != 1 || got[0] != tc.want {
+				t.Errorf("ValidateSurfaces(%q) = %v, want [%q]", tc.entry, got, tc.want)
+			}
+		})
+	}
+}

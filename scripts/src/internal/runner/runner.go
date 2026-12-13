@@ -180,9 +180,12 @@ func BuildAgyArgs(spec TaskSpec, model, effort string) []string {
 var featureDocumentTaskRe = regexp.MustCompile("(?m)^[ \t]*(?:[-*+][ \t]+)?Spec:[ \t]*`?(odd/tasks/[^\\s,`()]+\\.md)`?[^\\n]*?\\bT\\d+\\b")
 
 // A `Risk:` declaration that starts a line (optionally as a list item) or a
-// sentence, whose first entry is `item N` with N in 1-6. RE2 has no negative
-// lookahead, so the trailing digit guard is checked after the match.
-var highRiskItemRe = regexp.MustCompile("(?:^[ \t]*(?:[-*+][ \t]+)?|[.!?][ \t]+)Risk:[ \t]*item[ \t]+([1-6])")
+// sentence, whose first entry is `item N` with N in 1-6. The `(?m)` flag makes
+// `^` match at every line start, so a declaration on its own line (optionally
+// indented or bulleted) after prose is admitted just like one at the prompt
+// start or right after sentence punctuation. RE2 has no negative lookahead,
+// so the trailing digit guard is checked after the match.
+var highRiskItemRe = regexp.MustCompile("(?m)(?:^|[.!?][ \t]+)[ \t]*(?:[-*+][ \t]+)?Risk:[ \t]*item[ \t]+([1-6])")
 
 func hasHighRiskItem(prompt string) bool {
 	for _, loc := range highRiskItemRe.FindAllStringIndex(prompt, -1) {

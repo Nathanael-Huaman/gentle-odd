@@ -127,6 +127,7 @@ func (a *App) SetSize(width, height int) {
 
 // Refresh reloads profile, RDD, Engram, tasks, and git assessment state.
 func (a *App) Refresh() {
+	defer a.clampFallbackSelection()
 	_, gitErr := rdd.RepoGitDir(a.Cwd)
 	a.IsGitRepo = gitErr == nil
 
@@ -207,6 +208,25 @@ func scanODDTasks(cwd string) []string {
 func (a *App) setToast(msg string, isErr bool) {
 	a.StatusToast = msg
 	a.ToastIsError = isErr
+}
+
+// clampFallbackSelection keeps FallbackSel valid across Refresh/remove/clear:
+// -1 when the role has no fallbacks, otherwise clamped into [0, len-1].
+func (a *App) clampFallbackSelection() {
+	if a.Profiles == nil || a.RoleEditorRole == "" || a.ActiveProfile == "" {
+		return
+	}
+	n := len(a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole].Fallbacks)
+	if n == 0 {
+		a.FallbackSel = -1
+		return
+	}
+	if a.FallbackSel < 0 {
+		a.FallbackSel = 0
+	}
+	if a.FallbackSel >= n {
+		a.FallbackSel = n - 1
+	}
 }
 
 // FallbackCursor returns the selected fallback index in the role editor, or
@@ -315,7 +335,13 @@ func (a *App) HandleKey(k Key) {
 		if k == KeyEnter || k == KeySpace || k == KeyRight {
 			a.RoleEditorRole = profiles.ValidRoles[a.Cursor[TabRoles]]
 			a.RoleEditorCursor = 0
-			a.FallbackSel = -1
+			// Preselect the first pre-existing fallback so K/J/x work
+			// immediately; -1 when the role has none.
+			if cur := a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole]; len(cur.Fallbacks) > 0 {
+				a.FallbackSel = 0
+			} else {
+				a.FallbackSel = -1
+			}
 			a.Overlay = OverlayRoleEditor
 		}
 	case TabRDD:
@@ -546,6 +572,11 @@ func (a *App) handleOverlayKey(k Key) {
 			if name == "" {
 				name = a.suggestProfileName()
 			}
+			if err := profiles.ValidateProfileName(name); err != nil {
+				a.setToast(err.Error(), true)
+				a.Overlay = OverlayNone
+				return
+			}
 			if _, exists := a.Profiles.Profiles[name]; exists {
 				a.setToast(fmt.Sprintf("Profile %q already exists", name), true)
 				a.Overlay = OverlayNone
@@ -649,6 +680,14 @@ func (a *App) handleOverlayKey(k Key) {
 			}
 			if a.RoleEditorCursor < 2 {
 				a.RoleEditorCursor++
+			}
+		case "[", "h":
+			if a.RoleEditorCursor == 2 {
+				a.selectFallback(-1)
+			}
+		case "]", "l":
+			if a.RoleEditorCursor == 2 {
+				a.selectFallback(1)
 			}
 		case "x":
 			if a.RoleEditorCursor == 2 {
@@ -768,6 +807,22 @@ func (a *App) handleOverlayKey(k Key) {
 			}
 		}
 	}
+}
+
+// selectFallback moves the fallback selection by delta, clamped to the chain.
+func (a *App) selectFallback(delta int) {
+	sel := a.FallbackCursor()
+	if sel < 0 {
+		return
+	}
+	next := sel + delta
+	if next < 0 {
+		next = 0
+	}
+	if n := len(a.Profiles.Profiles[a.ActiveProfile][a.RoleEditorRole].Fallbacks); next >= n {
+		next = n - 1
+	}
+	a.FallbackSel = next
 }
 
 func (a *App) saveRoleFallbacks(cur profiles.RoleRouting, msg string) {

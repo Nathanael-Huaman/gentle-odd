@@ -354,9 +354,12 @@ func resolveTargetAbs(cwd, targetPath string) string {
 	} else {
 		abs = filepath.Join(cwd, targetPath)
 	}
-	// Resolve deepest existing ancestor symlinks (handles /var -> /private/var).
+	// Resolve symlink hops even for dangling targets (mirrors
+	// guard.resolveDeepestSymlink), then resolve existing ancestors
+	// (handles /var -> /private/var) and append remaining components.
 	cur := abs
 	var tail []string
+	hops := 0
 	for {
 		if eval, err := filepath.EvalSymlinks(cur); err == nil {
 			cur = eval
@@ -364,6 +367,25 @@ func resolveTargetAbs(cwd, targetPath string) string {
 				cur = filepath.Join(cur, tail[i])
 			}
 			return filepath.Clean(cur)
+		}
+		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > 40 {
+				return filepath.Clean(abs)
+			}
+			linkTarget, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return filepath.Clean(abs)
+			}
+			if !filepath.IsAbs(linkTarget) {
+				baseDir := filepath.Dir(cur)
+				if evalDir, dErr := filepath.EvalSymlinks(baseDir); dErr == nil {
+					baseDir = evalDir
+				}
+				linkTarget = filepath.Join(baseDir, linkTarget)
+			}
+			cur = filepath.Clean(linkTarget)
+			continue
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

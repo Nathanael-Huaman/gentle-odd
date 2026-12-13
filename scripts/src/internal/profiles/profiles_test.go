@@ -293,6 +293,50 @@ func TestProfileRenameDeleteUpdatesRepoPin(t *testing.T) {
 	}
 }
 
+func TestProfileDuplicateRejectsUnknownFlagsAndPreservesStore(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	must := func(err error, what string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	must(RunCLI([]string{"create", "alpha"}), "create alpha")
+	storePath := filepath.Join(stateDir, "profiles.json")
+	before, err := os.ReadFile(storePath)
+	must(err, "read store before bad duplicate")
+
+	cases := []struct {
+		name  string
+		yargs []string
+	}{
+		{"duplicate unknown flag", []string{"duplicate", "alpha", "beta", "--bogus"}},
+		{"duplicate unexpected extra arg", []string{"duplicate", "alpha", "beta", "extra"}},
+		{"rename unknown flag", []string{"rename", "alpha", "beta", "--bogus"}},
+		{"rename unexpected extra arg", []string{"rename", "alpha", "beta", "extra"}},
+		{"delete unknown flag", []string{"delete", "alpha", "--bogus"}},
+		{"delete unexpected extra arg", []string{"delete", "alpha", "extra"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := RunCLI(tc.yargs); err == nil {
+				t.Fatalf("expected error for args %v, got nil", tc.yargs)
+			}
+			after, err := os.ReadFile(storePath)
+			must(err, "read store after rejected command")
+			if string(before) != string(after) {
+				t.Fatalf("rejected command %v must leave profiles.json byte-identical", tc.yargs)
+			}
+		})
+	}
+
+	// Happy paths still work: duplicate with no trailing args, rename/delete with --cwd.
+	must(RunCLI([]string{"duplicate", "alpha", "beta"}), "duplicate alpha->beta")
+	must(RunCLI([]string{"rename", "beta", "gamma"}), "rename beta->gamma")
+	must(RunCLI([]string{"delete", "gamma"}), "delete gamma")
+}
+
 func TestGlobalStateDirIgnoresPluginData(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", "")
 	t.Setenv("PLUGIN_DATA", filepath.Join(t.TempDir(), "plugin-data-isolated"))

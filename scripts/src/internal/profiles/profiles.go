@@ -777,6 +777,15 @@ func RunCLI(args []string) error {
 		if len(rest) < 2 {
 			return fmt.Errorf("usage: gentle-odd profile duplicate <from> <to>")
 		}
+		// Strict parsing BEFORE any mutation: no flags are defined for
+		// duplicate, so any trailing arg (flag or positional) is an error.
+		fs := flag.NewFlagSet("profile duplicate", flag.ContinueOnError)
+		if err := fs.Parse(rest[2:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("usage: gentle-odd profile duplicate <from> <to>: unexpected arguments %v", fs.Args())
+		}
 		pf, _, err := LoadProfiles()
 		if err != nil {
 			return err
@@ -798,6 +807,9 @@ func RunCLI(args []string) error {
 		cwd := fs.String("cwd", "", "repository directory (syncs its profile pin)")
 		if err := fs.Parse(rest[2:]); err != nil {
 			return err
+		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("usage: gentle-odd profile rename <from> <to> [--cwd <dir>]: unexpected arguments %v", fs.Args())
 		}
 		pf, _, err := LoadProfiles()
 		if err != nil {
@@ -821,6 +833,9 @@ func RunCLI(args []string) error {
 		cwd := fs.String("cwd", "", "repository directory (clears its pin if it names the profile)")
 		if err := fs.Parse(rest[1:]); err != nil {
 			return err
+		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("usage: gentle-odd profile delete <name> [--cwd <dir>]: unexpected arguments %v", fs.Args())
 		}
 		pf, _, err := LoadProfiles()
 		if err != nil {

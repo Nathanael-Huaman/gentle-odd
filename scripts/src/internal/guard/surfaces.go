@@ -140,26 +140,26 @@ func ValidateSurfaces(surfaces []string) ([]string, error) {
 	}
 	cleaned := make([]string, 0, len(surfaces))
 	for _, raw := range surfaces {
-		s := strings.TrimSpace(raw)
-		s = strings.TrimPrefix(s, "- ")
-		s = strings.Trim(s, "`")
-		s = strings.TrimSpace(s)
-		if s == "" {
+		entry, backticked := surfaceEntryPath(strings.TrimSpace(raw))
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
 			continue
 		}
-		if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\\`) || (len(s) >= 2 && s[1] == ':') {
-			return nil, fmt.Errorf("surface %q must be repository-relative, not absolute", raw)
+		if entry == "-" || entry == "*" || entry == "+" {
+			return nil, fmt.Errorf("allowed edit surfaces entry is a list marker with no path")
 		}
-		norm := strings.ReplaceAll(s, `\`, "/")
-		norm = strings.TrimPrefix(norm, "./")
+		if strings.Contains(entry, "`") && !backticked {
+			return nil, fmt.Errorf("surface %q has stray backticks or text outside its backticked path", raw)
+		}
+		if err := validateSurfaceEntry(entry, backticked); err != nil {
+			return nil, err
+		}
+		norm := strings.ReplaceAll(entry, `\`, "/")
+		for strings.HasPrefix(norm, "./") {
+			norm = strings.TrimPrefix(norm, "./")
+		}
 		isDirPrefix := strings.HasSuffix(norm, "/")
 		normClean := path.Clean(strings.TrimSuffix(norm, "/"))
-		if normClean == "." || normClean == "" || normClean == "/" || normClean == "*" || normClean == "**" || normClean == "**/*" {
-			return nil, fmt.Errorf("surface %q is too broad (never '.' or repository root)", raw)
-		}
-		if normClean == ".." || strings.HasPrefix(normClean, "../") {
-			return nil, fmt.Errorf("surface %q escapes repository root", raw)
-		}
 		if isDirPrefix {
 			normClean += "/"
 		}
