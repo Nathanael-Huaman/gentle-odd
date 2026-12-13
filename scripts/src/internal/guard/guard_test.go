@@ -1543,3 +1543,137 @@ func TestEnvSplitStringHashCommentAndQuadraticFix_RISK003_RISK004(t *testing.T) 
 		}
 	}
 }
+
+func TestRecognizeDeliveryCommands_S1(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+		want []string
+	}{
+		{"git push", "git push origin main", []string{"git push"}},
+		{"git -C push", "git -C /repo push origin main", []string{"git push"}},
+		{"git -C attached and no-pager", "git --no-pager -C /repo push", []string{"git push"}},
+		{"git --git-dir push", "git --git-dir=/repo/.git push origin main", []string{"git push"}},
+		{"git -c push", "git -c core.fsmonitor=false push", []string{"git push"}},
+		{"assignment prefix", "FOO=1 git push origin main", []string{"git push"}},
+		{"env wrapper", "env FOO=1 git push origin main", []string{"git push"}},
+		{"sudo wrapper", "sudo git push origin main", []string{"git push"}},
+		{"env -S payload", "env -S 'git push origin main'", []string{"git push"}},
+		{"sh -c payload", "sh -c 'git push origin main'", []string{"git push"}},
+		{"compound &&", "go test ./... && git push origin main", []string{"git push"}},
+		{"compound semicolon", "git status; git -C /repo push", []string{"git push"}},
+		{"compound pipe", "echo ok | git push origin main", []string{"git push"}},
+		{"git merge", "git merge feature", []string{"git merge"}},
+		{"git -C merge", "git -C /repo merge feature", []string{"git merge"}},
+		{"gh pr create", "gh pr create --title x", []string{"gh pr create"}},
+		{"gh pr merge", "gh pr merge 12", []string{"gh pr merge"}},
+		{"gh global repo flag", "gh --repo owner/repo pr create --title x", []string{"gh pr create"}},
+		{"two deliveries", "git push origin main && gh pr merge 3", []string{"git push", "gh pr merge"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RecognizeDeliveryCommands(tc.cmd)
+			if len(got) != len(tc.want) {
+				t.Fatalf("RecognizeDeliveryCommands(%q) = %+v, want commands %v", tc.cmd, got, tc.want)
+			}
+			for i, want := range tc.want {
+				if got[i].Command != want {
+					t.Errorf("match %d = %q, want %q", i, got[i].Command, want)
+				}
+			}
+		})
+	}
+
+	safe := []string{
+		"# git push origin main",
+		`echo "git push origin main"`,
+		"echo git push origin main",
+		"printf '%s' 'gh pr merge 3'",
+		"git status",
+		"git -C /repo status",
+		"git pull origin main",
+		"git merge-base HEAD main",
+		"git log --grep=push -n 5",
+		"gh pr view 12",
+		"gh pr list",
+		"gh issue create --title x",
+		"cat <<EOF\ngit push origin main\nEOF",
+		"git pushd /tmp",
+	}
+	for _, cmd := range safe {
+		if got := RecognizeDeliveryCommands(cmd); len(got) > 0 {
+			t.Errorf("expected no delivery match for %q, got %+v", cmd, got)
+		}
+	}
+}
+
+func TestParseAllowedEditSurfaces_S1(t *testing.T) {
+	valid := []struct {
+		name string
+		text string
+		want []string
+	}{
+		{
+			"backticked whitespace path and heading termination",
+			"## Allowed edit surfaces\n- `My Dir/file.go`\n- src/auth/**\n## Task\n- evil/outside.go\n",
+			[]string{"My Dir/file.go", "src/auth/**"},
+		},
+		{
+			"three-space heading terminates",
+			"## Allowed edit surfaces\n- src/auth/**\n   ### Next section\n- evil/outside.go\n",
+			[]string{"src/auth/**"},
+		},
+		{
+			"plain entries with star and plus markers",
+			"## Allowed edit surfaces\n* src/auth/**\n+ tests/auth_test.go\n",
+			[]string{"src/auth/**", "tests/auth_test.go"},
+		},
+		{
+			"system message close terminates",
+			"## Allowed edit surfaces\n- src/auth/**\n</SYSTEM_MESSAGE>\n- evil/outside.go\n",
+			[]string{"src/auth/**"},
+		},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseAllowedEditSurfaces(tc.text)
+			if err != nil {
+				t.Fatalf("ParseAllowedEditSurfaces error: %v", err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("entry %d = %q, want %q (all=%v)", i, got[i], tc.want[i], got)
+				}
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		text string
+	}{
+		{"no heading", "- src/auth/**\n"},
+		{"empty section", "## Allowed edit surfaces\n## Task\n- src/auth/**\n"},
+		{"unbackticked whitespace", "## Allowed edit surfaces\n- My Dir/file.go\n"},
+		{"text outside backticks", "## Allowed edit surfaces\n- `My Dir/file.go` extra\n"},
+		{"absolute", "## Allowed edit surfaces\n- /etc/passwd\n"},
+		{"home relative", "## Allowed edit surfaces\n- ~/x.go\n"},
+		{"bare dot", "## Allowed edit surfaces\n- .\n"},
+		{"bare root glob", "## Allowed edit surfaces\n- *\n"},
+		{"first segment glob", "## Allowed edit surfaces\n- *.go\n"},
+		{"dotdot escape", "## Allowed edit surfaces\n- ../outside.go\n"},
+		{"marker only", "## Allowed edit surfaces\n-\n"},
+		{"seven hashes is not a heading", "## Allowed edit surfaces\n- src/auth/**\n####### not a heading\n"},
+		{"four-space indented heading does not terminate", "## Allowed edit surfaces\n- src/auth/**\n    # indented code\n"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := ParseAllowedEditSurfaces(tc.text); err == nil {
+				t.Errorf("expected error, got surfaces %v", got)
+			}
+		})
+	}
+}

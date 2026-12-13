@@ -105,28 +105,9 @@ func extractMessageSender(content string) (string, bool) {
 }
 
 func extractAllowedSurfacesFromPrompt(content string) []string {
-	var surfaces []string
-	inSection := false
-	for _, rawLine := range strings.Split(content, "\n") {
-		line := strings.TrimSpace(rawLine)
-		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "## allowed edit surfaces") {
-			inSection = true
-			continue
-		}
-		if !inSection {
-			continue
-		}
-		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "</SYSTEM_MESSAGE>") {
-			break
-		}
-		if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") {
-			item := strings.TrimSpace(line[2:])
-			item = strings.Trim(item, "`\"'")
-			if item != "" {
-				surfaces = append(surfaces, item)
-			}
-		}
+	surfaces, err := guard.ParseAllowedEditSurfaces(content)
+	if err != nil {
+		return nil
 	}
 	return surfaces
 }
@@ -298,6 +279,100 @@ func isODDTaskFile(repoRoot, targetPath string) bool {
 	return strings.HasPrefix(rel, "odd/tasks/") && strings.HasSuffix(rel, ".md")
 }
 
+const unreviewedDeliveryNotice = "RDD: this repository has an unreviewed candidate; review it before delivery."
+
+// rddDeliveryAdvisory returns a non-blocking advisory when a delivery command
+// runs while RDD is on and the committed candidate is review-due (or assessment
+// fails open). It never blocks delivery.
+func rddDeliveryAdvisory(cwd, cmdLine string) string {
+	if len(guard.RecognizeDeliveryCommands(cmdLine)) == 0 {
+		return ""
+	}
+	if rdd.ResolveMode(cwd).Mode != "on" {
+		return ""
+	}
+	assess, err := rdd.Assess(rdd.AssessOptions{Cwd: cwd, CommittedOnly: true})
+	if err != nil {
+		return unreviewedDeliveryNotice + " (assessment unavailable: " + err.Error() + ")"
+	}
+	if assess.ReviewDue {
+		msg := unreviewedDeliveryNotice
+		if assess.ReviewDueReason != "" && assess.ReviewDueReason != "high_risk" {
+			msg += " Reason: " + assess.ReviewDueReason + "."
+		}
+		if len(assess.MatchedRiskItems) > 0 {
+			msg += " Matched: " + strings.Join(assess.MatchedRiskItems, "; ") + "."
+		}
+		return msg
+	}
+	return ""
+}
+
+func isTempPath(resolved string) bool {
+	candidates := []string{}
+	if d := strings.TrimSpace(os.Getenv("TMPDIR")); d != "" {
+		candidates = append(candidates, d)
+	}
+	candidates = append(candidates, os.TempDir(), "/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp")
+	seen := map[string]bool{}
+	for _, c := range candidates {
+		c = filepath.Clean(c)
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		roots := []string{c}
+		if eval, err := filepath.EvalSymlinks(c); err == nil {
+			roots = append(roots, eval)
+		}
+		// macOS: /tmp -> /private/tmp and /var/tmp -> /private/var/tmp (and reverse).
+		if c == "/tmp" {
+			roots = append(roots, "/private/tmp")
+		}
+		if c == "/private/tmp" {
+			roots = append(roots, "/tmp")
+		}
+		if c == "/var/tmp" {
+			roots = append(roots, "/private/var/tmp")
+		}
+		if c == "/private/var/tmp" {
+			roots = append(roots, "/var/tmp")
+		}
+		for _, root := range roots {
+			if resolved == root || strings.HasPrefix(resolved, root+string(filepath.Separator)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveTargetAbs(cwd, targetPath string) string {
+	var abs string
+	if filepath.IsAbs(targetPath) {
+		abs = filepath.Clean(targetPath)
+	} else {
+		abs = filepath.Join(cwd, targetPath)
+	}
+	// Resolve deepest existing ancestor symlinks (handles /var -> /private/var).
+	cur := abs
+	var tail []string
+	for {
+		if eval, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				cur = filepath.Join(eval, tail[i])
+			}
+			return filepath.Clean(cur)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 func isBypassSandboxArg(args map[string]any) bool {
 	for _, key := range []string{"BypassSandbox", "bypassSandbox", "bypass_sandbox"} {
 		if v, ok := args[key]; ok {
@@ -329,6 +404,10 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 		if cmdLine == "" {
 			return PreToolUseOutput{Decision: "allow"}
 		}
+		advisory := ""
+		if !anyChild {
+			advisory = rddDeliveryAdvisory(cwd, cmdLine)
+		}
 		if matches := guard.RecognizeDestructiveCommands(cmdLine); len(matches) > 0 {
 			m := matches[0]
 			if anyChild {
@@ -337,10 +416,15 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 					Reason:   fmt.Sprintf("Gentle ODD child safety blocked destructive command (%s: %s). Return an explicit safer plan to the parent.", m.Kind, m.Reason),
 				}
 			}
-			return PreToolUseOutput{
+			out := PreToolUseOutput{
 				Decision: "force_ask",
 				Reason:   fmt.Sprintf("Gentle ODD safety guard (%s): %s requires fresh explicit confirmation.", m.Kind, m.Reason),
 			}
+			if advisory != "" {
+				out.SystemMessage = advisory
+				out.AdditionalContext = advisory
+			}
+			return out
 		}
 		if sensPath, ok := guard.FindSensitivePathInCommand(cmdLine); ok {
 			if anyChild {
@@ -349,10 +433,15 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 					Reason:   fmt.Sprintf("Gentle ODD child safety blocked sensitive path access (%s).", sensPath),
 				}
 			}
-			return PreToolUseOutput{
+			out := PreToolUseOutput{
 				Decision: "force_ask",
 				Reason:   fmt.Sprintf("Gentle ODD sensitive-path guard: explicit confirmation required to access %s.", sensPath),
 			}
+			if advisory != "" {
+				out.SystemMessage = advisory
+				out.AdditionalContext = advisory
+			}
+			return out
 		}
 		if anyChild {
 			repoRoot := cwd
@@ -384,10 +473,18 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 			}
 		}
 		if isBypassSandboxArg(in.ToolCall.Args) {
-			return PreToolUseOutput{
+			out := PreToolUseOutput{
 				Decision: "ask",
 				Reason:   "Unsandboxed command requires standard Antigravity permission check.",
 			}
+			if advisory != "" {
+				out.SystemMessage = advisory
+				out.AdditionalContext = advisory
+			}
+			return out
+		}
+		if advisory != "" {
+			return PreToolUseOutput{Decision: "allow", SystemMessage: advisory, AdditionalContext: advisory}
 		}
 		return PreToolUseOutput{Decision: "allow"}
 	}
@@ -457,8 +554,20 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 			return PreToolUseOutput{Decision: "allow"}
 		}
 
-		// Parent session in full-delegation mode: block direct repo edits outside odd/tasks/*.md (and outside TMPDIR)
+		// Parent session: organic outside-workspace writes require confirmation;
+		// full-delegation keeps its stronger deny for in-repo edits.
 		mode := profiles.ResolveEffectiveMode(cwd)
+		if mode.Mode == profiles.ModeOrganic {
+			if _, err := guard.ResolveRepoRelative(cwd, targetPath); err != nil {
+				resolved := resolveTargetAbs(cwd, targetPath)
+				if !isTempPath(resolved) && !isODDTaskFile(cwd, targetPath) {
+					return PreToolUseOutput{
+						Decision: "ask",
+						Reason:   fmt.Sprintf("Gentle ODD outside-workspace guard: write outside the active repository requires explicit confirmation for %s.", resolved),
+					}
+				}
+			}
+		}
 		if mode.Mode == profiles.ModeFullDelegation {
 			rel, err := guard.ResolveRepoRelative(cwd, targetPath)
 			// Only gate files inside the active repository (allow artifacts/TMPDIR outside repo)

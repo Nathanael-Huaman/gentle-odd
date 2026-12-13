@@ -5,10 +5,127 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
 // Ported from Gentleman-Programming/gentle-shell lib/writer-surfaces.ts and orchestrator-full-delegation-card.md.
+
+var markdownHeadingLineRe = regexp.MustCompile(`^ {0,3}#{1,6} `)
+var allowedSurfacesHeadingRe = regexp.MustCompile(`(?mi)^## Allowed edit surfaces[ \t]*$`)
+var listMarkerRe = regexp.MustCompile(`^(?:[-*+]|\d+[.)]) +`)
+
+// IsMarkdownHeadingLine reports whether line terminates a surfaces section:
+// 0-3 leading ASCII spaces, 1-6 '#', then an ASCII space (gentle-pi parity).
+func IsMarkdownHeadingLine(line string) bool {
+	return markdownHeadingLineRe.MatchString(line)
+}
+
+func surfaceEntryPath(rawLine string) (string, bool) {
+	line := rawLine
+	n := 0
+	for n < len(line) && n < 3 && line[n] == ' ' {
+		n++
+	}
+	line = line[n:]
+	line = strings.TrimRight(line, " \t")
+	unlisted := listMarkerRe.ReplaceAllString(line, "")
+	if len(unlisted) >= 2 && strings.HasPrefix(unlisted, "`") && strings.HasSuffix(unlisted, "`") && strings.Count(unlisted, "`") == 2 {
+		inner := unlisted[1 : len(unlisted)-1]
+		if inner != "" && !strings.ContainsAny(inner, "`\n\r") {
+			return inner, true
+		}
+	}
+	return unlisted, false
+}
+
+func validateSurfaceEntry(entry string, backticked bool) error {
+	if entry == "" {
+		return fmt.Errorf("empty surface entry")
+	}
+	if strings.ContainsAny(entry, "\n\r") {
+		return fmt.Errorf("surface %q contains control characters", entry)
+	}
+	if !backticked && strings.ContainsAny(entry, " \t") {
+		return fmt.Errorf("surface %q contains whitespace; wrap the whole entry in backticks for a path with spaces", entry)
+	}
+	if strings.HasPrefix(entry, "/") || strings.HasPrefix(entry, `\\`) || strings.HasPrefix(entry, "~") || (len(entry) >= 2 && entry[1] == ':') {
+		return fmt.Errorf("surface %q must be repository-relative, not absolute", entry)
+	}
+	norm := strings.ReplaceAll(entry, `\`, "/")
+	norm = strings.TrimPrefix(norm, "./")
+	isDirPrefix := strings.HasSuffix(norm, "/")
+	normClean := path.Clean(strings.TrimSuffix(norm, "/"))
+	if normClean == "." || normClean == "" || normClean == "/" || normClean == "*" || normClean == "**" || normClean == "**/*" {
+		return fmt.Errorf("surface %q is too broad (never '.' or bare repository root)", entry)
+	}
+	if normClean == ".." || strings.HasPrefix(normClean, "../") || strings.Contains(normClean, "/../") || strings.HasSuffix(normClean, "/..") {
+		return fmt.Errorf("surface %q escapes repository root", entry)
+	}
+	firstSeg := strings.Split(normClean, "/")[0]
+	if strings.ContainsAny(firstSeg, "*?[") {
+		return fmt.Errorf("surface %q starts with a glob, so it spans the whole repository", entry)
+	}
+	_ = isDirPrefix
+	return nil
+}
+
+// ParseAllowedEditSurfaces extracts and validates the `## Allowed edit surfaces`
+// section from prompt text. Entries run until the next Markdown heading
+// (0-3 spaces + 1-6 '#' + space), a SYSTEM_MESSAGE close, or end of text.
+// Whole-entry backticked paths may contain whitespace.
+func ParseAllowedEditSurfaces(text string) ([]string, error) {
+	loc := allowedSurfacesHeadingRe.FindStringIndex(text)
+	if loc == nil {
+		return nil, fmt.Errorf("no `## Allowed edit surfaces` heading found")
+	}
+	rest := text[loc[1]:]
+	if strings.HasPrefix(rest, "\r\n") {
+		rest = rest[2:]
+	} else if strings.HasPrefix(rest, "\n") {
+		rest = rest[1:]
+	}
+	var entries []string
+	for _, rawLine := range strings.Split(rest, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if IsMarkdownHeadingLine(line) {
+			break
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "</SYSTEM_MESSAGE>") {
+			break
+		}
+		if trimmed == "-" || trimmed == "*" || trimmed == "+" {
+			return nil, fmt.Errorf("allowed edit surfaces entry is a list marker with no path")
+		}
+		entry, backticked := surfaceEntryPath(line)
+		entry = strings.TrimSpace(entry)
+		if entry == "" || entry == "-" || entry == "*" || entry == "+" {
+			return nil, fmt.Errorf("allowed edit surfaces entry is a list marker with no path")
+		}
+		if strings.Contains(entry, "`") && !backticked {
+			return nil, fmt.Errorf("surface %q has stray backticks or text outside its backticked path", line)
+		}
+		if err := validateSurfaceEntry(entry, backticked); err != nil {
+			return nil, err
+		}
+		norm := strings.ReplaceAll(entry, `\`, "/")
+		norm = strings.TrimPrefix(norm, "./")
+		isDir := strings.HasSuffix(norm, "/")
+		normClean := path.Clean(strings.TrimSuffix(norm, "/"))
+		if isDir {
+			normClean += "/"
+		}
+		entries = append(entries, normClean)
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("allowed edit surfaces section has no entries")
+	}
+	return entries, nil
+}
 
 // ValidateSurfaces checks that every surface entry is a narrow repository-relative path or glob
 // (never empty, never ".", never bare repo root, never absolute, never escaping via "..").

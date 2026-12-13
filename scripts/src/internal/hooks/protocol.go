@@ -26,8 +26,10 @@ type PreToolUseInput struct {
 }
 
 type PreToolUseOutput struct {
-	Decision string `json:"decision,omitempty"`
-	Reason   string `json:"reason,omitempty"`
+	Decision          string `json:"decision,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+	SystemMessage     string `json:"systemMessage,omitempty"`
+	AdditionalContext string `json:"additionalContext,omitempty"`
 }
 
 type PostToolUseInput struct {

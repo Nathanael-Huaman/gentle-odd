@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"gentle-odd/internal/profiles"
+	"gentle-odd/internal/rdd"
 	"gentle-odd/internal/runner"
 )
 
@@ -1356,5 +1357,217 @@ exit 1
 	msgEperm := outEperm.InjectSteps[0].SystemMessage.SystemMessage
 	if !strings.Contains(msgEperm, "Receipt-driven development: on (gentle-ai-unavailable, backend: gentle-ai)") {
 		t.Fatalf("expected gentle-ai-unavailable header on EPERM, got: %s", msgEperm)
+	}
+}
+
+func setRDDBackendNative(t *testing.T) {
+	t.Helper()
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	rdd.SetProbeHookForTest(nil)
+}
+
+func initRepoWithCommit(t *testing.T, paths ...string) string {
+	t.Helper()
+	repo := initHookRepo(t)
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, string(out))
+		}
+	}
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	for _, p := range paths {
+		full := filepath.Join(repo, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("package x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	return repo
+}
+
+func TestPreDeliveryRDDAdvisory_S1(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+	setRDDBackendNative(t)
+
+	// High-risk committed candidate: prod code under guard/sensitive path without tests.
+	repo := initRepoWithCommit(t, "README.md")
+	guardDir := filepath.Join(repo, "internal", "guard")
+	if err := os.MkdirAll(guardDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(guardDir, "new.go"), []byte("package guard\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "."}, {"commit", "-m", "risky"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, string(out))
+		}
+	}
+
+	// RDD on (default): advisory warning, decision stays allow.
+	out := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git push origin main"}},
+	})
+	if out.Decision != "allow" {
+		t.Errorf("expected allow (advisory only), got %+v", out)
+	}
+	if !strings.Contains(out.SystemMessage+" "+out.AdditionalContext, "unreviewed") && !strings.Contains(out.SystemMessage+" "+out.AdditionalContext, "review") {
+		t.Errorf("expected advisory warning fields populated, got %+v", out)
+	}
+
+	// git -C form and compound form also trigger.
+	for _, cmd := range []string{"git -C " + repo + " push origin main", "go test ./... && git push origin main"} {
+		o := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if o.Decision != "allow" || (o.SystemMessage == "" && o.AdditionalContext == "") {
+			t.Errorf("expected advisory allow for %q, got %+v", cmd, o)
+		}
+	}
+
+	// Stronger destructive guard preserved: --force still asks, advisory may be appended.
+	forced := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git push --force origin main"}},
+	})
+	if forced.Decision != "force_ask" || !strings.Contains(forced.Reason, "safety guard") {
+		t.Errorf("expected force_ask destructive preserved, got %+v", forced)
+	}
+
+	// RDD off: no advisory.
+	if _, err := rdd.SetMode(repo, "repo", "off"); err != nil {
+		t.Fatal(err)
+	}
+	offOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git push origin main"}},
+	})
+	if offOut.Decision != "allow" || offOut.SystemMessage != "" || offOut.AdditionalContext != "" {
+		t.Errorf("expected silent allow when RDD off, got %+v", offOut)
+	}
+
+	// Re-enable; non-delivery command stays silent.
+	if _, err := rdd.SetMode(repo, "repo", "on"); err != nil {
+		// Native repo enable clears the local off override; tolerate either path.
+		t.Logf("rdd mode on: %v", err)
+	}
+	statusOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git status"}},
+	})
+	if statusOut.Decision != "allow" || statusOut.SystemMessage != "" || statusOut.AdditionalContext != "" {
+		t.Errorf("expected silent allow for non-delivery, got %+v", statusOut)
+	}
+}
+
+func TestPreDeliveryRDDAdvisoryFailOpen_S1(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+	setRDDBackendNative(t)
+	// Non-git directory: Assess errors; gate must fail open with allow + advisory.
+	dir := t.TempDir()
+	out := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: dir},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git push origin main"}},
+	})
+	if out.Decision != "allow" {
+		t.Errorf("expected fail-open allow on assess error, got %+v", out)
+	}
+	if out.SystemMessage == "" && out.AdditionalContext == "" {
+		t.Errorf("expected advisory on assess error, got %+v", out)
+	}
+}
+
+func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+	setRDDBackendNative(t)
+
+	repo := initRepoWithCommit(t, "README.md")
+	// Explicitly set organic repo mode so global profile state cannot leak full-delegation in.
+	if err := profiles.RunCLI([]string{"mode", "set", profiles.ModeOrganic, "--scope", "repo", "--cwd", repo}); err != nil {
+		t.Fatal(err)
+	}
+	// Genuinely outside repo and outside OS temp (t.TempDir() is under $TMPDIR on macOS).
+	outsideFile := filepath.Join(os.TempDir(), "..", "..", "gentle-odd-outside-scratch.go")
+	outsideFile = filepath.Clean(outsideFile)
+	if eval, err := filepath.EvalSymlinks(filepath.Dir(outsideFile)); err == nil {
+		// Keep lexical path; handler resolves ancestors for the reason string.
+		_ = eval
+	}
+
+	out := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": outsideFile}},
+	})
+	if out.Decision != "ask" {
+		t.Fatalf("expected ask for organic parent write outside repo, got %+v", out)
+	}
+	if !strings.Contains(out.Reason, outsideFile) && !strings.Contains(out.Reason, filepath.Clean(outsideFile)) {
+		// On macOS /var -> /private/var; accept resolved form too.
+		if eval, err := filepath.EvalSymlinks(outsideFile); err != nil || !strings.Contains(out.Reason, eval) {
+			t.Errorf("expected reason naming resolved absolute path %q, got %q", outsideFile, out.Reason)
+		}
+	}
+
+	// OS temp write allowed.
+	tmpFile := filepath.Join(os.TempDir(), "gentle-odd-scratch-test.go")
+	tmpOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": tmpFile}},
+	})
+	if tmpOut.Decision != "allow" {
+		t.Errorf("expected allow for temp write, got %+v", tmpOut)
+	}
+
+	// Outside read exempt.
+	readOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": outsideFile}},
+	})
+	if readOut.Decision != "allow" {
+		t.Errorf("expected allow for outside read, got %+v", readOut)
+	}
+
+	// Inside-repo write allowed.
+	inside := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, "src", "app.go")}},
+	})
+	if inside.Decision != "allow" {
+		t.Errorf("expected allow for inside write, got %+v", inside)
+	}
+
+	// Relative inside path allowed.
+	relInside := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": "src/app.go"}},
+	})
+	if relInside.Decision != "allow" {
+		t.Errorf("expected allow for relative inside write, got %+v", relInside)
+	}
+
+	// Sensitive path still force_ask (preserve stronger guard) even inside repo.
+	sens := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, ".env")}},
+	})
+	if sens.Decision != "force_ask" {
+		t.Errorf("expected force_ask for sensitive path, got %+v", sens)
 	}
 }

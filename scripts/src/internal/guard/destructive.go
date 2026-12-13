@@ -3606,3 +3606,183 @@ func checkChildAgyCommand(args []parsedWord) (string, bool) {
 	}
 	return "Gentle ODD child safety blocked disallowed agy subcommand (only plugin validate, models, version, --version allowed).", true
 }
+
+// DeliveryMatch represents a detected delivery command segment.
+type DeliveryMatch struct {
+	Command string `json:"command"`
+	Index   int    `json:"index"`
+}
+
+// RecognizeDeliveryCommands parses shell syntax and detects delivery commands:
+// git push, git merge, gh pr create, gh pr merge — including git -C <dir> forms,
+// wrapper/env prefixes, sh -c / eval nesting, and compound commands.
+// Comments and quoted strings are ignored (AST-based).
+func RecognizeDeliveryCommands(command string) []DeliveryMatch {
+	if strings.TrimSpace(command) == "" {
+		return nil
+	}
+	file, err := parseShellAST(command)
+	if err != nil {
+		return fallbackRecognizeDeliveryCommands(command)
+	}
+	var matches []DeliveryMatch
+	syntax.Walk(file, func(node syntax.Node) bool {
+		stmt, isStmt := node.(*syntax.Stmt)
+		if !isStmt {
+			return true
+		}
+		call, ok := stmt.Cmd.(*syntax.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		perArg := expandCallArgsPerPos(call.Args)
+		if !hasMultiVariantArg(perArg) {
+			args := make([]parsedWord, len(perArg))
+			for i, vs := range perArg {
+				args[i] = vs[0]
+			}
+			matches = append(matches, inspectDeliveryCall(call, args)...)
+			return true
+		}
+		matches = append(matches, inspectDeliveryCall(call, flattenUnionArgs(perArg, false))...)
+		return true
+	})
+	return matches
+}
+
+func inspectDeliveryCall(call *syntax.CallExpr, args []parsedWord) []DeliveryMatch {
+	var matches []DeliveryMatch
+	for _, payload := range envSplitStringPayloads(args) {
+		matches = append(matches, RecognizeDeliveryCommands(payload)...)
+	}
+	c := headCursor(args)
+	if c >= len(args) {
+		return matches
+	}
+	head := executableName(args[c].value)
+	argPosIdx := args[c].argIdx
+	if argPosIdx < 0 || argPosIdx >= len(call.Args) {
+		argPosIdx = 0
+	}
+	headIdx := int(call.Args[argPosIdx].Pos().Offset())
+	rest := args[c+1:]
+	if head == "git" {
+		if cmd, ok := gitDeliverySubcommand(rest); ok {
+			matches = append(matches, DeliveryMatch{Command: cmd, Index: headIdx})
+			return matches
+		}
+	}
+	if head == "gh" {
+		if cmd, ok := ghDeliverySubcommand(rest); ok {
+			matches = append(matches, DeliveryMatch{Command: cmd, Index: headIdx})
+			return matches
+		}
+	}
+	if shellWrappers[head] {
+		if payload, ok := shellDashCPayload(rest); ok {
+			matches = append(matches, RecognizeDeliveryCommands(payload)...)
+		}
+	}
+	if head == "eval" && len(rest) > 0 {
+		joined := make([]string, len(rest))
+		for i, a := range rest {
+			joined[i] = a.value
+		}
+		matches = append(matches, RecognizeDeliveryCommands(strings.Join(joined, " "))...)
+	}
+	return matches
+}
+
+func gitDeliverySubcommand(rest []parsedWord) (string, bool) {
+	i := 0
+subcommand:
+	for i < len(rest) {
+		v := rest[i].value
+		switch {
+		case v == "--no-pager" || v == "-P" || v == "--literal-pathspecs" || v == "--no-optional-locks" || v == "--bare":
+			i++
+		case v == "-C" || v == "-c" || v == "--git-dir" || v == "--work-tree" || v == "--namespace" || v == "--super-prefix":
+			i += 2
+		case strings.HasPrefix(v, "--git-dir=") || strings.HasPrefix(v, "--work-tree=") || strings.HasPrefix(v, "--namespace=") || strings.HasPrefix(v, "--super-prefix="):
+			i++
+		case strings.HasPrefix(v, "-C") && len(v) > 2:
+			i++
+		case strings.HasPrefix(v, "-c") && len(v) > 2:
+			i++
+		default:
+			break subcommand
+		}
+	}
+	if i >= len(rest) {
+		return "", false
+	}
+	switch rest[i].value {
+	case "push":
+		return "git push", true
+	case "merge":
+		return "git merge", true
+	}
+	return "", false
+}
+
+func ghDeliverySubcommand(rest []parsedWord) (string, bool) {
+	i := 0
+sub:
+	for i < len(rest) {
+		v := rest[i].value
+		switch {
+		case v == "--repo" || v == "-R":
+			i += 2
+		case strings.HasPrefix(v, "--repo=") || (strings.HasPrefix(v, "-R") && len(v) > 2):
+			i++
+		case v == "--hostname":
+			i += 2
+		case strings.HasPrefix(v, "--hostname="):
+			i++
+		default:
+			break sub
+		}
+	}
+	if i+1 >= len(rest) || rest[i].value != "pr" {
+		return "", false
+	}
+	switch rest[i+1].value {
+	case "create":
+		return "gh pr create", true
+	case "merge":
+		return "gh pr merge", true
+	}
+	return "", false
+}
+
+func fallbackRecognizeDeliveryCommands(command string) []DeliveryMatch {
+	var matches []DeliveryMatch
+	replacer := strings.NewReplacer(";", "\n", "&&", "\n", "||", "\n", "|", "\n", "$(", "\n", "`", "\n")
+	for _, line := range strings.Split(replacer.Replace(command), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		words := make([]parsedWord, len(fields))
+		for i, f := range fields {
+			words[i] = parsedWord{value: strings.Trim(f, `'"`)}
+		}
+		c := headCursor(words)
+		if c >= len(words) {
+			continue
+		}
+		head := executableName(words[c].value)
+		rest := words[c+1:]
+		if head == "git" {
+			if cmd, ok := gitDeliverySubcommand(rest); ok {
+				matches = append(matches, DeliveryMatch{Command: cmd})
+			}
+		} else if head == "gh" {
+			if cmd, ok := ghDeliverySubcommand(rest); ok {
+				matches = append(matches, DeliveryMatch{Command: cmd})
+			}
+		}
+	}
+	return matches
+}
