@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -171,8 +172,123 @@ func BuildAgyArgs(spec TaskSpec, model, effort string) []string {
 	return args
 }
 
+// --- Organic admission gates (gentle-pi bounded-writer-admission / verifier-admission parity) ---
+//
+// A line that starts with `Spec:` (optionally as a list item), names an
+// `odd/tasks/<doc>.md` document, and names a task `T<n>` later on the same
+// line. A mention inside prose does not start the line.
+var featureDocumentTaskRe = regexp.MustCompile("(?m)^[ \t]*(?:[-*+][ \t]+)?Spec:[ \t]*`?(odd/tasks/[^\\s,`()]+\\.md)`?[^\\n]*?\\bT\\d+\\b")
+
+// A `Risk:` declaration that starts a line (optionally as a list item) or a
+// sentence, whose first entry is `item N` with N in 1-6. RE2 has no negative
+// lookahead, so the trailing digit guard is checked after the match.
+var highRiskItemRe = regexp.MustCompile("(?:^[ \t]*(?:[-*+][ \t]+)?|[.!?][ \t]+)Risk:[ \t]*item[ \t]+([1-6])")
+
+func hasHighRiskItem(prompt string) bool {
+	for _, loc := range highRiskItemRe.FindAllStringIndex(prompt, -1) {
+		if loc[1] >= len(prompt) || prompt[loc[1]] < '0' || prompt[loc[1]] > '9' {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	writerSpecRejection         = "organic mode: writers run only for a task of an existing ODD feature document — add a `Spec: odd/tasks/<existing>.md, T<n>` line to the prompt (the file must exist under odd/tasks/), or launch 2+ disjoint writers together via `agent run-parallel`"
+	verifierSpecOrRiskRejection = "organic mode: an independent verifier runs only for a task of an existing ODD feature document (`Spec: odd/tasks/<existing>.md, T<n>`) or a declared high-risk item (`Risk: item N`, N=1-6, at the start of a line or sentence) — add one of those lines to the prompt and relaunch"
+)
+
+// featureDocumentExists reports whether rel resolves (symlink-safe) to a
+// regular file under <cwd>/odd/tasks/. Any `..` escape or symlink out of the
+// tasks directory fails closed.
+func featureDocumentExists(cwd, rel string) bool {
+	normalized := strings.ReplaceAll(rel, "\\", "/")
+	if normalized == "" || strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "~") {
+		return false
+	}
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	if !strings.HasPrefix(normalized, "odd/tasks/") {
+		return false
+	}
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return false
+	}
+	realRoot, err := filepath.EvalSymlinks(absCwd)
+	if err != nil {
+		return false
+	}
+	realTasks, err := filepath.EvalSymlinks(filepath.Join(realRoot, "odd", "tasks"))
+	if err != nil {
+		return false
+	}
+	target := filepath.Join(realRoot, filepath.FromSlash(normalized))
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return false
+	}
+	relToTasks, err := filepath.Rel(realTasks, realTarget)
+	if err != nil || relToTasks == ".." || strings.HasPrefix(relToTasks, ".."+string(filepath.Separator)) || filepath.IsAbs(relToTasks) {
+		return false
+	}
+	info, err := os.Stat(realTarget)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// specAdmissionError checks the organic Spec gate against prompt. It returns
+// nil when a line names an existing feature document; when a Spec line names
+// a nonexistent document the error says so explicitly.
+func specAdmissionError(cwd, prompt string) error {
+	matches := featureDocumentTaskRe.FindAllStringSubmatch(prompt, -1)
+	if len(matches) == 0 {
+		return fmt.Errorf("%s: no supported `Spec: odd/tasks/<existing>.md, T<n>` line was found in the prompt", writerSpecRejection)
+	}
+	for _, m := range matches {
+		if featureDocumentExists(cwd, m[1]) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s: the named feature document %s does not exist under odd/tasks/", writerSpecRejection, matches[0][1])
+}
+
+// checkOrganicAdmission enforces the organic gates for one task. parallelBatch
+// is true when the task belongs to a run-parallel batch of >=2 disjoint
+// writers (which admits writers without Spec:). In full-delegation mode every
+// gate is exempt; verifier launches always need Spec: or Risk: in organic.
+func checkOrganicAdmission(cwd string, spec TaskSpec, parallelBatch bool) error {
+	isWriter := WriterRoles[spec.Role]
+	isVerifier := spec.Role == "gentle-ai-verify"
+	if !isWriter && !isVerifier {
+		return nil
+	}
+	if profiles.ResolveEffectiveMode(cwd).Mode == profiles.ModeFullDelegation {
+		return nil
+	}
+	if isVerifier {
+		if hasHighRiskItem(spec.Prompt) {
+			return nil
+		}
+		if specAdmissionError(cwd, spec.Prompt) == nil {
+			return nil
+		}
+		return fmt.Errorf("%s: no supported `Spec: odd/tasks/<existing>.md, T<n>` or `Risk: item N` declaration was recognized in the prompt", verifierSpecOrRiskRejection)
+	}
+	if parallelBatch {
+		return nil
+	}
+	return specAdmissionError(cwd, spec.Prompt)
+}
+
 // RunTask executes a single bounded child agent with fallback chain support.
 func RunTask(ctx context.Context, spec TaskSpec) (RunResult, error) {
+	return runTask(ctx, spec, false)
+}
+
+func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult, error) {
 	if currentDepth() >= 1 {
 		return RunResult{ID: spec.ID, Role: spec.Role, ExitCode: 1, Error: "child subagents cannot spawn nested subagents (max depth 1)"},
 			fmt.Errorf("child subagents cannot spawn nested subagents")
@@ -195,6 +311,10 @@ func RunTask(ctx context.Context, spec TaskSpec) (RunResult, error) {
 	absCwd, err := filepath.Abs(cwd)
 	if err == nil {
 		cwd = absCwd
+	}
+
+	if err := checkOrganicAdmission(cwd, spec, parallelBatch); err != nil {
+		return RunResult{ID: spec.ID, Role: spec.Role, ExitCode: 1, Error: err.Error()}, err
 	}
 
 	var validatedSurfaces []string
@@ -316,10 +436,44 @@ func isRetryableModelFailure(text string) bool {
 }
 
 // ValidateParallelSpecs checks preflight invariants before spawning any parallel children,
-// including strict disjointness of Allowed edit surfaces across writer tasks.
+// including strict disjointness of Allowed edit surfaces across writer tasks
+// and the organic admission gates (a batch of >=2 disjoint writers is admitted
+// without Spec:; a single writer or a verifier still needs Spec:/Risk:).
 func ValidateParallelSpecs(specs []TaskSpec) error {
 	if len(specs) == 0 {
 		return fmt.Errorf("parallel spec list must not be empty")
+	}
+	writerCount := 0
+	for _, s := range specs {
+		if WriterRoles[s.Role] {
+			writerCount++
+		}
+	}
+	parallelBatch := writerCount >= 2
+	for i, s := range specs {
+		cwd := strings.TrimSpace(s.Cwd)
+		if cwd == "" {
+			cwd, _ = os.Getwd()
+		}
+		if absCwd, err := filepath.Abs(cwd); err == nil {
+			cwd = absCwd
+		}
+		// PromptFile tasks resolve their prompt before the gate, mirroring RunTask.
+		prompt := s.Prompt
+		if strings.TrimSpace(prompt) == "" && strings.TrimSpace(s.PromptFile) != "" {
+			if data, err := os.ReadFile(expandHomePath(s.PromptFile)); err == nil {
+				prompt = string(data)
+			}
+		}
+		gated := s
+		gated.Prompt = prompt
+		if err := checkOrganicAdmission(cwd, gated, parallelBatch); err != nil {
+			label := s.ID
+			if label == "" {
+				label = fmt.Sprintf("task-%d", i)
+			}
+			return fmt.Errorf("task %s (%s): %w", label, s.Role, err)
+		}
 	}
 	type writerInfo struct {
 		label    string
@@ -354,6 +508,12 @@ func RunParallel(ctx context.Context, specs []TaskSpec, maxConcurrency int) ([]R
 	if err := ValidateParallelSpecs(specs); err != nil {
 		return nil, err
 	}
+	writerCount := 0
+	for _, s := range specs {
+		if WriterRoles[s.Role] {
+			writerCount++
+		}
+	}
 	if maxConcurrency <= 0 {
 		maxConcurrency = 4
 	}
@@ -370,7 +530,8 @@ func RunParallel(ctx context.Context, specs []TaskSpec, maxConcurrency int) ([]R
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			res, err := RunTask(ctx, task)
+			parallelBatch := writerCount >= 2
+			res, err := runTask(ctx, task, parallelBatch)
 			results[idx] = res
 			if err != nil {
 				mu.Lock()

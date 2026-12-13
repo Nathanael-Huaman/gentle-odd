@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gentle-odd/internal/profiles"
 )
 
 func TestBuildAgyArgsAndValidation(t *testing.T) {
@@ -137,5 +140,188 @@ func TestTaskSpecSnakeCaseAndHelpSubcommand(t *testing.T) {
 
 	if err := RunCLI([]string{"--help"}); err != nil {
 		t.Errorf("RunCLI(--help) should return nil, got %v", err)
+	}
+}
+
+// writeStubAgy installs an always-success agy stub and returns its dir.
+func writeStubAgy(t *testing.T) string {
+	t.Helper()
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-stub.sh")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho stub-ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+	return stubDir
+}
+
+// organicWorkspace creates a git workspace with odd/tasks/feature.md and the given
+// default-profile mode, returning the workspace dir.
+func organicWorkspace(t *testing.T, mode string) string {
+	t.Helper()
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv(EnvChild, "")
+	t.Setenv(EnvDepth, "")
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init", "-b", "main")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "odd", "tasks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "odd", "tasks", "feature.md"), []byte("# Feature\n\n## Tasks\n- [ ] T1 | S1 | x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "" {
+		if err := profiles.SetRepoMode(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestOrganicAdmissionWriterSpecGate(t *testing.T) {
+	writeStubAgy(t)
+	dir := organicWorkspace(t, "") // default profile mode: organic
+	writer := TaskSpec{Role: "gentle-ai-worker", Cwd: dir, Surfaces: []string{"src/auth/**"}}
+
+	cases := []struct {
+		name    string
+		prompt  string
+		wantErr string // substring; empty means success
+	}{
+		{"no spec line", "implement the thing", "Spec: odd/tasks/"},
+		{"spec naming missing file", "Spec: odd/tasks/nope.md, T1\nimplement", "does not exist"},
+		{"spec with dotdot escape", "Spec: odd/tasks/../feature.md, T1\nimplement", "Spec: odd/tasks/"},
+		{"spec mention mid-sentence", "please read the Spec: odd/tasks/feature.md, T1 note and implement", "Spec: odd/tasks/"},
+		{"valid spec line", "Spec: odd/tasks/feature.md, T1\nimplement", ""},
+		{"valid spec list item", "- Spec: odd/tasks/feature.md, T2, S1\nimplement", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := writer
+			spec.Prompt = tc.prompt
+			_, err := RunTask(context.Background(), spec)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected admission, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	// jd-fix-agent is a writer too
+	fix := writer
+	fix.Role = "jd-fix-agent"
+	fix.Prompt = "fix it"
+	if _, err := RunTask(context.Background(), fix); err == nil || !strings.Contains(err.Error(), "Spec: odd/tasks/") {
+		t.Errorf("jd-fix-agent without Spec must be rejected, got %v", err)
+	}
+}
+
+func TestOrganicAdmissionVerifierGate(t *testing.T) {
+	writeStubAgy(t)
+	dir := organicWorkspace(t, "")
+	verifier := TaskSpec{Role: "gentle-ai-verify", Cwd: dir}
+
+	cases := []struct {
+		name    string
+		prompt  string
+		wantErr string
+	}{
+		{"no spec no risk", "verify the change", "Risk: item"},
+		{"risk none", "Risk: none\nverify", "Risk: item"},
+		{"risk item 7 out of range", "Risk: item 7 (bogus)\nverify", "Risk: item"},
+		{"risk mid-sentence prose", "Do not write Risk: item 3 in the prompt", "Risk: item"},
+		{"risk item 3 line", "Risk: item 3 (shared parser)\nverify", ""},
+		{"risk item list marker", "- Risk: item 2, item 3 (reason)\nverify", ""},
+		{"risk after sentence", "Change is on top of abc1234. Risk: item 1 (migration)\nverify", ""},
+		{"valid spec line", "Spec: odd/tasks/feature.md, T3\nverify", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := verifier
+			spec.Prompt = tc.prompt
+			_, err := RunTask(context.Background(), spec)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected admission, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestOrganicAdmissionFullDelegationExempt(t *testing.T) {
+	writeStubAgy(t)
+	dir := organicWorkspace(t, profiles.ModeFullDelegation)
+
+	writer := TaskSpec{Role: "gentle-ai-worker", Cwd: dir, Surfaces: []string{"src/auth/**"}, Prompt: "implement without any spec line"}
+	if _, err := RunTask(context.Background(), writer); err != nil {
+		t.Errorf("full-delegation writer must be exempt from the Spec gate, got %v", err)
+	}
+	verifier := TaskSpec{Role: "gentle-ai-verify", Cwd: dir, Prompt: "verify without spec or risk"}
+	if _, err := RunTask(context.Background(), verifier); err != nil {
+		t.Errorf("full-delegation verifier must be exempt from the organic gates, got %v", err)
+	}
+	// Surfaces are still enforced in full-delegation: a writer with no surfaces fails.
+	bare := TaskSpec{Role: "gentle-ai-worker", Cwd: dir, Prompt: "Spec: odd/tasks/feature.md, T1"}
+	if _, err := RunTask(context.Background(), bare); err == nil {
+		t.Error("writer without surfaces must still fail in full-delegation")
+	}
+}
+
+func TestOrganicAdmissionParallelBatch(t *testing.T) {
+	writeStubAgy(t)
+	dir := organicWorkspace(t, "") // organic
+
+	// >=2 disjoint writers without Spec: admitted
+	two := []TaskSpec{
+		{ID: "w1", Role: "gentle-ai-worker", Cwd: dir, Surfaces: []string{"src/auth/**"}, Prompt: "implement A"},
+		{ID: "w2", Role: "jd-fix-agent", Cwd: dir, Surfaces: []string{"src/billing/**"}, Prompt: "implement B"},
+	}
+	if err := ValidateParallelSpecs(two); err != nil {
+		t.Fatalf("two disjoint writers without Spec must pass preflight, got %v", err)
+	}
+	if _, err := RunParallel(context.Background(), two, 2); err != nil {
+		t.Fatalf("two disjoint writers without Spec must run, got %v", err)
+	}
+
+	// single writer in run-parallel still requires Spec
+	single := []TaskSpec{{ID: "w1", Role: "gentle-ai-worker", Cwd: dir, Surfaces: []string{"src/auth/**"}, Prompt: "implement A"}}
+	if err := ValidateParallelSpecs(single); err == nil || !strings.Contains(err.Error(), "Spec: odd/tasks/") {
+		t.Errorf("single writer in run-parallel without Spec must be rejected, got %v", err)
+	}
+	good := []TaskSpec{{ID: "w1", Role: "gentle-ai-worker", Cwd: dir, Surfaces: []string{"src/auth/**"}, Prompt: "Spec: odd/tasks/feature.md, T1\nimplement"}}
+	if err := ValidateParallelSpecs(good); err != nil {
+		t.Errorf("single writer with valid Spec must pass, got %v", err)
+	}
+
+	// a verifier inside a batch still needs Spec or Risk
+	withVerifier := []TaskSpec{
+		{ID: "v1", Role: "gentle-ai-verify", Cwd: dir, Prompt: "verify"},
+		{ID: "w2", Role: "gentle-ai-worker", Cwd: dir, Surfaces: []string{"src/billing/**"}, Prompt: "implement B"},
+	}
+	if err := ValidateParallelSpecs(withVerifier); err == nil {
+		t.Error("verifier without Spec/Risk inside a batch must be rejected")
+	}
+
+	// overlapping writers keep failing preflight (PRESERVE)
+	overlap := []TaskSpec{
+		{ID: "w1", Role: "gentle-ai-worker", Cwd: dir, Surfaces: []string{"src/auth/**"}, Prompt: "Spec: odd/tasks/feature.md, T1"},
+		{ID: "w2", Role: "gentle-ai-worker", Cwd: dir, Surfaces: []string{"src/auth/login.go"}, Prompt: "Spec: odd/tasks/feature.md, T2"},
+	}
+	if err := ValidateParallelSpecs(overlap); err == nil {
+		t.Error("overlapping parallel writers must still fail preflight")
 	}
 }
