@@ -906,6 +906,66 @@ func TestNativeOverrideBeatsInstalledGentleAI(t *testing.T) {
 	}
 }
 
+// S7 review-2 findings: record-lens --role/--lens mutual exclusion and
+// lineage validation before any provider session/status lookup.
+func TestRDDS7RecordLensRoleLensMutuallyExclusiveAndLineage(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "s7role.log")
+	mockBin := filepath.Join(binDir, "gentle-ai")
+	script := "#!/bin/sh\nset -eu\n" +
+		"printf '%s\\n' \"$*\" >> " + shellSingleQuote(logFile) + "\n" +
+		"verb=\"${2:-}\"\n" +
+		"case \"$verb\" in\n" +
+		"  capabilities) printf '%s\\n' '{\"package\":{\"name\":\"gentle-ai\",\"version\":\"5.2.0\"},\"operations\":[\"review.start\"],\"features\":{\"mandatory\":[{\"name\":\"compact_v2_authority\",\"supported\":true}]}}' ;;\n" +
+		"  mode) printf '{\"status\":{\"effective\":\"on\",\"source\":\"default\"}}\\n' ;;\n" +
+		"  status) printf '%s\\n' '{\"schema\":\"gentle-ai.review-integration.status/v9\",\"action\":\"collect\"}' ;;\n" +
+		"  capture-refuter) cat >/dev/null; printf '%s\\n' '{\"schema\":\"gentle-ai.review-provider-role-capture/v1\",\"captured\":true}' ;;\n" +
+		"  *) printf '{\"status\":{\"effective\":\"on\",\"source\":\"default\"}}\\n' ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", mockBin)
+	clearProbeCacheForTest()
+	if pr := ProbeGentleAI(); !pr.Available {
+		t.Fatalf("mock gentle-ai not probed available: %+v", pr)
+	}
+	refuterPath := filepath.Join(t.TempDir(), "refuter.json")
+	_ = os.WriteFile(refuterPath, []byte(`{"refuter_request_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","results":[]}`), 0o600)
+
+	// R1-RECORD-LENS-MUTUALLY-EXCLUSIVE-ROLE: --role and --lens together fail closed.
+	if err := RunCLI([]string{"record-lens", "--cwd", repo, "--lineage", "review-1122334455667788", "--role", "refuter", "--lens", "review-risk", "--input", refuterPath}); err == nil {
+		t.Fatal("expected record-lens with both --role and --lens to fail closed")
+	}
+	if err := RunCLI([]string{"record-lens", "--cwd", repo, "--lineage", "review-1122334455667788", "--role", "refuter", "--lens", "review-refuter", "--input", refuterPath}); err == nil {
+		t.Fatal("expected record-lens with --role and role --lens to fail closed")
+	}
+
+	// R1-RECORD-ROLE-UNVALIDATED-LINEAGE: invalid lineages fail closed before
+	// any session/status/provider lookup.
+	payload := []byte(`{"refuter_request_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","results":[]}`)
+	for _, bad := range []string{"-evil", "foo/bar", "review-XYZ", "review-1122334455667788\nlineage=inject"} {
+		if _, err := RecordRole(repo, bad, "refuter", payload); err == nil {
+			t.Fatalf("expected RecordRole lineage %q to fail closed", bad)
+		}
+		if err := RunCLI([]string{"record-lens", "--cwd", repo, "--lineage", bad, "--role", "refuter", "--input", refuterPath}); err == nil {
+			t.Fatalf("expected RunCLI record-lens lineage %q to fail closed", bad)
+		}
+		if _, err := gentleAIRecordRole(mockBin, repo, bad, "refuter", "target-1", "rev-1", "rctx-1", "", payload); err == nil {
+			t.Fatalf("expected gentleAIRecordRole lineage %q to fail closed", bad)
+		}
+	}
+	if logRaw, _ := os.ReadFile(logFile); strings.Contains(string(logRaw), "capture-refuter") || strings.Contains(string(logRaw), "--lineage -evil") || strings.Contains(string(logRaw), "foo/bar") {
+		t.Fatalf("gentle-ai must not be invoked for rejected record-role inputs:\n%s", logRaw)
+	}
+}
+
 func TestExplicitGentleAIFailsClosedWhenMissing(t *testing.T) {
 	clearProbeCacheForTest()
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())

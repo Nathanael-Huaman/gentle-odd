@@ -1181,7 +1181,11 @@ func statusSurface(resp *gentleAIStatusResponse) (fc *Forecast, stopReason strin
 	}
 	isStop := resp.Action == "stop" || resp.NextTransition.Kind == "stop" || (resp.NextTransition.Action == "stop" && resp.NextTransition.Kind == "")
 	if isStop {
-		stopReason = firstNonEmpty(resp.NextTransition.ReasonCode, resp.Forecast.ReasonCode, resp.Forecast.Action)
+		fcReason, fcAction := "", ""
+		if fc != nil {
+			fcReason, fcAction = fc.ReasonCode, fc.Action
+		}
+		stopReason = firstNonEmpty(resp.NextTransition.ReasonCode, fcReason, fcAction)
 		if resp.NextTransition.Continuation != nil {
 			cont = resp.NextTransition.Continuation
 		}
@@ -1705,14 +1709,23 @@ func isRoleLens(lens string) bool {
 }
 
 func validateNoOptionInjection(field, value string) error {
+	// Check the raw value BEFORE trimming: a leading/trailing CR/LF/NUL would
+	// otherwise be stripped by TrimSpace and slip into newline-delimited
+	// authorization envelopes as an injected extra line.
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return fmt.Errorf("invalid %s %q: must be non-empty and must not start with '-' or contain newlines", field, value)
+	}
 	v := strings.TrimSpace(value)
-	if v == "" || strings.HasPrefix(v, "-") || strings.ContainsAny(v, "\x00\n\r") {
+	if v == "" || strings.HasPrefix(v, "-") {
 		return fmt.Errorf("invalid %s %q: must be non-empty and must not start with '-' or contain newlines", field, value)
 	}
 	return nil
 }
 
 func gentleAIRecordRole(bin, cwd, lineageID, role, target, expectedRevision, repositoryContext, requestHash string, payload []byte) (*Receipt, error) {
+	if err := validateGentleAILineageID(lineageID); err != nil {
+		return nil, err
+	}
 	canonical, err := normalizeRoleSlot(role)
 	if err != nil {
 		return nil, err
@@ -1778,12 +1791,15 @@ func gentleAIRecordRole(bin, cwd, lineageID, role, target, expectedRevision, rep
 	// and, when this capture closed the lineage, capture ack tokens.
 	sess, _, sErr := loadGentleAISession(cwd, lineageID)
 	if sErr != nil {
-		return &Receipt{Backend: BackendGentleAI, LineageID: lineageID, Status: firstNonEmpty(resp.State, "frozen"), CandidateSHA256: target, CostForecast: nil}, nil
+		rec := &Receipt{Backend: BackendGentleAI, LineageID: lineageID, Status: firstNonEmpty(resp.State, "frozen"), CandidateSHA256: target, CostForecast: nil}
+		attachStatusSurfaceToReceipt(bin, cwd, lineageID, rec)
+		return rec, nil
 	}
 	updated, uErr := applyRoleCaptureToSession(cwd, sess, canonical, resp)
 	if uErr != nil {
 		return nil, uErr
 	}
+	attachStatusSurfaceToReceipt(bin, cwd, lineageID, updated)
 	return updated, nil
 }
 
@@ -1993,9 +2009,21 @@ func gentleAIAbandon(bin, cwd string, opts MaintenanceOptions) (json.RawMessage,
 	if err := validateNoOptionInjection("snapshot-identity", opts.SnapshotIdentity); err != nil {
 		return nil, err
 	}
+	// Every captured lens result is interpolated into the newline-delimited
+	// authorization envelope: reject empty, option-like, or CR/LF/NUL-bearing
+	// entries fail-closed so they cannot inject extra envelope lines.
+	for _, item := range opts.CapturedLensResults {
+		if err := validateNoOptionInjection("captured-lens-result", item); err != nil {
+			return nil, err
+		}
+	}
+	// Validate-then-trim the envelope fields so no stray whitespace survives
+	// into the authorization payload or the verb arguments.
+	expectedRevision := strings.TrimSpace(opts.ExpectedRevision)
+	snapshotIdentity := strings.TrimSpace(opts.SnapshotIdentity)
 	captured := append([]string(nil), opts.CapturedLensResults...)
-	auth := nativeReviewAbandonAuthorization(opts.Lineage, opts.ExpectedRevision, opts.SnapshotIdentity, opts.Reason, captured, opts.FindingsPresent, opts.Actor)
-	out, err := runGentleAI(bin, cwd, nil, "review", "abandon", "--cwd", cwd, "--lineage", opts.Lineage, "--expected-revision", opts.ExpectedRevision, "--actor", opts.Actor, "--reason", opts.Reason, "--maintainer-authorization", auth)
+	auth := nativeReviewAbandonAuthorization(opts.Lineage, expectedRevision, snapshotIdentity, opts.Reason, captured, opts.FindingsPresent, opts.Actor)
+	out, err := runGentleAI(bin, cwd, nil, "review", "abandon", "--cwd", cwd, "--lineage", opts.Lineage, "--expected-revision", expectedRevision, "--actor", opts.Actor, "--reason", opts.Reason, "--maintainer-authorization", auth)
 	if err != nil {
 		return nil, err
 	}
@@ -2003,13 +2031,17 @@ func gentleAIAbandon(bin, cwd string, opts MaintenanceOptions) (json.RawMessage,
 }
 
 func nativeReviewAbandonAuthorization(lineage, expectedRevision, snapshotIdentity, reason string, capturedLensResults []string, findingsPresent bool, actor string) string {
+	trimmed := make([]string, 0, len(capturedLensResults))
+	for _, item := range capturedLensResults {
+		trimmed = append(trimmed, strings.TrimSpace(item))
+	}
 	return strings.Join([]string{
 		"gentle-ai.review-abandon-authorization/v2",
-		"lineage=" + lineage,
-		"revision=" + expectedRevision,
-		"snapshot_identity=" + snapshotIdentity,
-		"reason=" + reason,
-		"captured_lens_results=" + strings.Join(capturedLensResults, ","),
+		"lineage=" + strings.TrimSpace(lineage),
+		"revision=" + strings.TrimSpace(expectedRevision),
+		"snapshot_identity=" + strings.TrimSpace(snapshotIdentity),
+		"reason=" + strings.TrimSpace(reason),
+		"captured_lens_results=" + strings.Join(trimmed, ","),
 		fmt.Sprintf("findings_present=%v", findingsPresent),
 		"actor=" + strings.TrimSpace(actor),
 	}, "\n")

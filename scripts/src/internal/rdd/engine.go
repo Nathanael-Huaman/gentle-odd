@@ -301,6 +301,11 @@ func RecordRole(cwd, lineageID, role string, raw []byte) (*Receipt, error) {
 // request hash (from CLI --request-hash or the provider collect binding).
 func RecordRoleWithRequestHash(cwd, lineageID, role, requestHash string, raw []byte) (*Receipt, error) {
 	cwd = resolveCWD(cwd)
+	// Validate the lineage before any session/status/provider lookup so an
+	// option-like or path-bearing ID can never reach gentle-ai.
+	if err := validateGentleAILineageID(lineageID); err != nil {
+		return nil, err
+	}
 	canonical, err := normalizeRoleSlot(role)
 	if err != nil {
 		return nil, err
@@ -846,6 +851,9 @@ func RunCLI(args []string) error {
 		raw, err := os.ReadFile(*inputPath)
 		if err != nil && *inputPath != "" {
 			return err
+		}
+		if *role != "" && *lens != "" {
+			return fmt.Errorf("--role and --lens are mutually exclusive: pass only one of them to record a role slot")
 		}
 		if *role != "" || isRoleLens(*lens) {
 			roleVal := firstNonEmpty(*role, *lens)

@@ -1543,6 +1543,123 @@ func TestRDDS3CorrectionFlagsetIsolationCommittedOnlyAndRoleLens(t *testing.T) {
 	}
 }
 
+// R1-AUTH-ENVELOPE-NEWLINE-INJECTION: raw CR/LF/NUL anywhere in a validated
+// value (including leading/trailing, which TrimSpace would silently strip)
+// must fail closed, and abandon must validate/trim every field interpolated
+// into the newline-delimited maintainer-authorization payload.
+func TestRDDS7AuthEnvelopeNewlineInjection(t *testing.T) {
+	for _, tc := range []struct{ name, field, value string }{
+		{"leading newline actor", "actor", "\nop"},
+		{"trailing CR reason", "reason", "operator_disposition\r"},
+		{"leading CR expected-revision", "expected-revision", "\rrev-1"},
+		{"trailing LF snapshot-identity", "snapshot-identity", "snap-1\n"},
+		{"embedded NUL target", "target", "ta\x00rget"},
+		{"embedded LF reason", "reason", "a\nb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateNoOptionInjection(tc.field, tc.value); err == nil {
+				t.Fatalf("expected %s=%q to fail closed", tc.field, tc.value)
+			}
+		})
+	}
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "s7abandon.log")
+	mockBin := filepath.Join(binDir, "gentle-ai")
+	script := "#!/bin/sh\nset -eu\n" +
+		"printf '%s\\n' \"$*\" >> " + shellSingleQuote(logFile) + "\n" +
+		"verb=\"${2:-}\"\n" +
+		"case \"$verb\" in\n" +
+		"  abandon) printf '%s\\n' '{\"schema\":\"abandoned\"}' ;;\n" +
+		"  *) printf '%s\\n' '{}' ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	base := MaintenanceOptions{Lineage: "review-1122334455667788", Actor: "op", Reason: "operator_disposition", Confirm: true, ExpectedRevision: "rev-1", SnapshotIdentity: "snap-1"}
+	for name, mutate := range map[string]func(*MaintenanceOptions){
+		"embedded newline captured lens result": func(o *MaintenanceOptions) { o.CapturedLensResults = []string{"ok", "bad\ninjected=1"} },
+		"empty captured lens result":             func(o *MaintenanceOptions) { o.CapturedLensResults = []string{""} },
+		"option-like captured lens result":       func(o *MaintenanceOptions) { o.CapturedLensResults = []string{"--evil"} },
+		"leading newline expected-revision":      func(o *MaintenanceOptions) { o.ExpectedRevision = "\nrev-1" },
+		"trailing CR snapshot-identity":          func(o *MaintenanceOptions) { o.SnapshotIdentity = "snap-1\r" },
+		"embedded NUL snapshot-identity":         func(o *MaintenanceOptions) { o.SnapshotIdentity = "snap\x001" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := base
+			mutate(&opts)
+			if _, err := gentleAIAbandon(mockBin, repo, opts); err == nil {
+				t.Fatalf("expected abandon with %s to fail closed", name)
+			}
+		})
+	}
+	if logRaw, _ := os.ReadFile(logFile); len(logRaw) > 0 {
+		t.Fatalf("gentle-ai must not be invoked for rejected abandon inputs:\n%s", logRaw)
+	}
+	// PRESERVE: clean abandon still succeeds.
+	if _, err := gentleAIAbandon(mockBin, repo, base); err != nil {
+		t.Fatalf("clean abandon should succeed: %v", err)
+	}
+}
+
+// R3-STATUS-SURFACE-V9-STOP-REASON: a v9 stop payload that leaves
+// next_transition.reason_code empty but carries forecast.steps[0].reason_code
+// must still surface StopReason via the Visible() fallback.
+func TestRDDS7StatusSurfaceV9StopReason(t *testing.T) {
+	var resp gentleAIStatusResponse
+	wire := `{"schema":"gentle-ai.review-integration.status/v9","action":"stop","forecast":{"horizon":"1 step","steps":[{"step":1,"kind":"stop","reason_code":"managed_assets_outdated","description":"sync assets"}]},"next_transition":{"kind":"stop","action":"stop","reason_code":""}}`
+	if err := json.Unmarshal([]byte(wire), &resp); err != nil {
+		t.Fatal(err)
+	}
+	_, stopReason, _, _ := statusSurface(&resp)
+	if stopReason != "managed_assets_outdated" {
+		t.Fatalf("expected stop_reason surfaced from forecast steps, got %q", stopReason)
+	}
+}
+
+// R3-ROLE-RECEIPT-MISSING-SURFACE: gentleAIRecordRole must attach the refreshed
+// status surface (forecast, pending slots) to the returned receipt, exactly
+// like gentleAIRecordLens does.
+func TestRDDS7RoleReceiptSurfacesForecastAndPendingSlots(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+	const lineageID = "review-1122334455667788"
+	sess := &gentleAISession{LineageID: lineageID, TargetIdentity: "target-1", RepositoryContext: "rctx-1", Revision: "rev-1", HeadSHA: "abc123", Lenses: []string{"review-risk"}, ChangedPaths: []string{"app.go"}, Subjects: []gentleAIArtifactSubject{{Lens: "risk", SelectedOrder: 0, SubjectHash: "sub-risk"}}, RecordedLenses: map[string]LensResult{}, Status: "frozen", CreatedAt: "2026-12-10T15:00:00Z"}
+	if _, err := saveGentleAISession(repo, sess); err != nil {
+		t.Fatal(err)
+	}
+	mockBin := filepath.Join(t.TempDir(), "gentle-ai")
+	script := "#!/bin/sh\nset -eu\n" +
+		"verb=\"${2:-}\"\n" +
+		"case \"$verb\" in\n" +
+		"  capture-refuter) cat >/dev/null; printf '%s\\n' '{\"schema\":\"gentle-ai.review-provider-role-capture/v1\",\"captured\":true}' ;;\n" +
+		"  status) printf '%s\\n' '{\"schema\":\"gentle-ai.review-integration.status/v9\",\"action\":\"collect\",\"forecast\":{\"horizon\":\"2 steps\",\"steps\":[{\"step\":1,\"kind\":\"capture\",\"reason_code\":\"await_validator\"}]},\"cost_forecast\":{\"transport\":\"host\",\"model_runs\":2},\"next_transition\":{\"kind\":\"collect\",\"collect\":{\"inputs\":[{\"name\":\"targeted-validator\",\"capture_operation\":\"review.capture-validation\",\"arguments\":[{\"name\":\"target\",\"value\":\"target-1\"}]}]}}}' ;;\n" +
+		"  *) exit 1 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"refuter_request_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","results":[]}`)
+	rec, err := gentleAIRecordRole(mockBin, repo, lineageID, "refuter", "target-1", "rev-1", "rctx-1", "", payload)
+	if err != nil {
+		t.Fatalf("refuter capture failed: %v", err)
+	}
+	if rec.Forecast == nil || rec.Forecast.Horizon != "2 steps" {
+		t.Fatalf("expected refreshed forecast on role receipt, got %+v", rec.Forecast)
+	}
+	if rec.CostForecast == nil || rec.CostForecast.ModelRuns != 2 {
+		t.Fatalf("expected cost_forecast on role receipt, got %+v", rec.CostForecast)
+	}
+	if len(rec.PendingSlots) != 1 || rec.PendingSlots[0].Role != "targeted-validator" {
+		t.Fatalf("expected targeted-validator pending slot on role receipt, got %+v", rec.PendingSlots)
+	}
+}
+
 func runRawGentleAI(t *testing.T, bin string, stdin []byte, args ...string) []byte {
 	t.Helper()
 	cmd := exec.Command(bin, args...)
