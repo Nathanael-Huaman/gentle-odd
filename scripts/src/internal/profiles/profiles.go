@@ -860,6 +860,18 @@ func RunCLI(args []string) error {
 		if err := fs.Parse(rest[1:]); err != nil {
 			return err
 		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("unexpected profile export arguments: %v", fs.Args())
+		}
+		outSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "out" {
+				outSet = true
+			}
+		})
+		if outSet && strings.TrimSpace(*outFile) == "" {
+			return fmt.Errorf("profile export --out must not be empty")
+		}
 		pf, _, err := LoadProfiles()
 		if err != nil {
 			return err
@@ -894,6 +906,15 @@ func RunCLI(args []string) error {
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("unexpected profile import arguments: %v", fs.Args())
+		}
+		nameSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "name" {
+				nameSet = true
+			}
+		})
 		if strings.TrimSpace(*inFile) == "" {
 			return fmt.Errorf("usage: gentle-odd profile import --in <file> [--name <override>] [--force]")
 		}
@@ -906,8 +927,8 @@ func RunCLI(args []string) error {
 			return err
 		}
 		target := payload.Name
-		if strings.TrimSpace(*nameOverride) != "" {
-			target = strings.TrimSpace(*nameOverride)
+		if nameSet {
+			target = *nameOverride
 		}
 		if err := ValidateProfileName(target); err != nil {
 			return err

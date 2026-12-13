@@ -337,6 +337,66 @@ func TestProfileDuplicateRejectsUnknownFlagsAndPreservesStore(t *testing.T) {
 	must(RunCLI([]string{"delete", "gamma"}), "delete gamma")
 }
 
+func TestProfileExportRejectsIgnoredArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args func(string) []string
+	}{
+		{"positional before flag", func(p string) []string { return []string{"export", "default", "extra", "--out", p} }},
+		{"empty output", func(string) []string { return []string{"export", "default", "--out", ""} }},
+		{"whitespace output", func(string) []string { return []string{"export", "default", "--out", "   "} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+			out := filepath.Join(t.TempDir(), "export.json")
+			if err := RunCLI(tc.args(out)); err == nil {
+				t.Error("expected export to reject arguments")
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Errorf("output file must not exist: %v", err)
+			}
+		})
+	}
+}
+
+func TestProfileImportRejectsIgnoredArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args func(string) []string
+	}{
+		{"positional before flag", func(p string) []string { return []string{"import", "--in", p, "extra", "--name", "alt"} }},
+		{"empty name", func(p string) []string { return []string{"import", "--in", p, "--name", ""} }},
+		{"whitespace name", func(p string) []string { return []string{"import", "--in", p, "--name", "   "} }},
+		{"padded name", func(p string) []string { return []string{"import", "--in", p, "--name", " alt "} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			t.Setenv("GENTLE_ODD_STATE_DIR", state)
+			in := filepath.Join(t.TempDir(), "export.json")
+			for _, args := range [][]string{{"create", "seed"}, {"export", "seed", "--out", in}, {"delete", "seed"}} {
+				if err := RunCLI(args); err != nil {
+					t.Fatalf("setup %v: %v", args, err)
+				}
+			}
+			store := filepath.Join(state, "profiles.json")
+			before, err := os.ReadFile(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := RunCLI(tc.args(in)); err == nil {
+				t.Error("expected import to reject arguments")
+			}
+			after, err := os.ReadFile(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(before) != string(after) {
+				t.Error("rejected import must leave profiles.json byte-identical")
+			}
+		})
+	}
+}
+
 func TestGlobalStateDirIgnoresPluginData(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", "")
 	t.Setenv("PLUGIN_DATA", filepath.Join(t.TempDir(), "plugin-data-isolated"))
