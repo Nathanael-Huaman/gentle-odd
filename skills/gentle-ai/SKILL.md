@@ -40,5 +40,5 @@ high-risk item (1-6)        -> independent gentle-ai-verify + RDD assess/4R revi
 ## Detailed References
 
 Load only what the current task needs:
-- [references/memory-and-tracking.md](./references/memory-and-tracking.md) — Exact `odd/tasks/<feature>.md` schema, Engram mirror cadence (without redundant readbacks), and recovery protocol.
-- [references/focused-agents.md](./references/focused-agents.md) — Exact handoff contracts, `## Allowed edit surfaces`, shared-state invariants, `full-delegation` rules, and isolated scratch verification (`mktemp -d` + `env -i`).
+- [references/memory-and-tracking.md](./references/memory-and-tracking.md) — Exact `odd/tasks/<feature>.md` schema, Engram mirror cadence (without redundant readbacks), recovery protocol, memory lifecycle (`needs_review` = stale/unverified, never auto-`mark_reviewed`), and the skill registry handoff (`## Skills to load before work`, `skill_resolution`).
+- [references/focused-agents.md](./references/focused-agents.md) — Exact handoff contracts, `## Allowed edit surfaces` (termination/backticks/replacement rules), language domain contract (reply language, technical artifacts, neutral professional Spanish), deterministic worker return schema + `## Known environmental failures`, verifier spec-derived probes/boundary/invariant/interaction checks/baseline reproduction/preparation-failure protocol, explorer fact-vs-inference and capability-gap reporting, `jd-fix-agent` exact dispatch/SHA-256 verification, worker exhaustion/partial handling, and authorized work continuity.
