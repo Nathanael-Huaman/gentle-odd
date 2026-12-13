@@ -59,6 +59,11 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
    - **Primary (honors your TUI `profiles.json` per-lens models/effort/fallbacks)**: write a parallel spec JSON setting `"jsonSchema": "~/.gemini/config/plugins/gentle-odd/skills/rdd-4r-review/references/compact-v2.schema.json"` (`"json_schema"` and `"prompt_file"` snake_case aliases are also accepted and `~/` is auto-expanded) on each lens task so the model returns valid `compact-v2` fields (`location`, `claim`, `proof_refs`) on the first pass, then run `gentle-odd agent run-parallel --spec <spec.json>` (use `BypassSandbox: true` if `agy -p` needs network access).
    - **Fallback (native tier routing only if `gentle-odd agent run-parallel` is unavailable or declined)**: launch parallel `invoke_subagent` calls using `review-risk`, `review-readability`, `review-reliability`, `review-resilience` and state the fallback explicitly.
 
+   **`gentle-ai` admission format for every lens**:
+   - `location` MUST be a single `<repo-relative-path>:<line>` or `<repo-relative-path>:<start>-<end>` with integer line numbers only. NEVER use comma-separated multi-ranges (such as `auth.js:146-157,216-223`), prose, or paths outside the frozen candidate.
+   - Every `proof_refs` entry MUST be `<repo-relative-path>:<line>` or `<repo-relative-path>:<start>-<end>`; for newly created files it may instead be `candidate-created-path:<repo-relative-path>:<line[-end]>`. NEVER include prose, spaces within an entry, or paths outside the frozen repository candidate.
+   - Base all findings strictly on frozen candidate files. Lenses are read-only and must never attempt shell execution: `run_command` is not available to `review-*` lenses.
+
 6. **Record & validate each lens output**:
    Save each lens's raw JSON output to a scratch file in `mktemp -d` and run:
    ```bash

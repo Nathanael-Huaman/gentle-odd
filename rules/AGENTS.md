@@ -54,7 +54,7 @@ A task is **small** when all three hold:
 2. **Contained risk**: touches none of the 6 high-risk items below.
 3. **Resumable from the diff**: if the session stopped now, someone could finish from the original request and `git diff` alone.
 
-A task is **large** only when the resume test fails (multi-session work, external waits, separate deliverables requested apart, or specs too long to survive compaction). Small path (`organic` mode): work inline, observe RED inline, run focused test + suite inline; no explorer, writer, verifier, feature doc, mirror, or commits unless requested.
+A task is **large** if any of the three small-task conditions fails. In particular, ANY high-risk item 1–6 (e.g. auth/security/credentials, destructive data, shared contracts, concurrency, or delivery) makes it large: never treat a `Risk: item 1–6` task as small. For large authorized implementation, create `odd/tasks/<feature>.md`, an Engram mirror, a feature branch, and work-unit commits. A failed resume test includes multi-session work, external waits, separate deliverables requested apart, or specs too long to survive compaction. Small path (`organic` mode): work inline, observe RED inline, run focused test + suite inline; no explorer, writer, verifier, feature doc, mirror, or commits unless requested.
 
 ## High-Risk Items (1–6)
 
