@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"gentle-odd/internal/cliout"
 	"gentle-odd/internal/gitutil"
 )
 
@@ -814,15 +815,23 @@ func RunCLI(args []string) error {
 		if len(rest) == 0 || rest[0] == "status" {
 			fs := flag.NewFlagSet("rdd mode status", flag.ContinueOnError)
 			cwd := fs.String("cwd", "", "repository directory")
-			_ = fs.Bool("json", true, "json output")
+			prettyFlag := cliout.RegisterOutputFlags(fs)
 			if len(rest) > 0 {
 				if err := fs.Parse(rest[1:]); err != nil {
 					return err
 				}
 			}
+			pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+			if err != nil {
+				return err
+			}
 			state, err := ResolveModeChecked(resolveCWD(*cwd))
 			if err != nil {
 				return err
+			}
+			if pretty {
+				printRDDMode(state)
+				return nil
 			}
 			return encodeJSON(state)
 		}
@@ -830,8 +839,12 @@ func RunCLI(args []string) error {
 			fs := flag.NewFlagSet("rdd mode "+rest[0], flag.ContinueOnError)
 			scope := fs.String("scope", "repo", "scope: global or repo")
 			cwd := fs.String("cwd", "", "repository directory")
-			_ = fs.Bool("json", true, "json output")
+			prettyFlag := cliout.RegisterOutputFlags(fs)
 			if err := fs.Parse(rest[1:]); err != nil {
+				return err
+			}
+			pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+			if err != nil {
 				return err
 			}
 			mode := "on"
@@ -842,21 +855,33 @@ func RunCLI(args []string) error {
 			if err != nil {
 				return err
 			}
+			if pretty {
+				printRDDMode(state)
+				return nil
+			}
 			return encodeJSON(state)
 		}
-		return fmt.Errorf("usage: gentle-odd rdd mode <status|enable|disable> [--scope global|repo] [--cwd <dir>]")
+		return fmt.Errorf("usage: gentle-odd rdd mode <status|enable|disable> [--scope global|repo] [--cwd <dir>] [--pretty|--json]")
 
 	case "status":
 		fs := flag.NewFlagSet("rdd status", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory")
 		lineage := fs.String("lineage", "", "optional lineage id")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		rep, err := Status(resolveCWD(*cwd), *lineage)
 		if err != nil {
 			return err
+		}
+		if pretty {
+			printRDDStatus(rep)
+			return nil
 		}
 		return encodeJSON(rep)
 
@@ -867,8 +892,12 @@ func RunCLI(args []string) error {
 		committedOnly := fs.Bool("committed-only", false, "assess committed range only")
 		escItem := fs.Int("escalate-item", 0, "high-risk item 1-6 to escalate")
 		escReason := fs.String("escalate-reason", "", "one-line escalation reason")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		res, err := Assess(AssessOptions{
@@ -881,6 +910,10 @@ func RunCLI(args []string) error {
 		if err != nil {
 			return err
 		}
+		if pretty {
+			printRDDAssess(res)
+			return nil
+		}
 		return encodeJSON(res)
 
 	case "freeze":
@@ -892,8 +925,12 @@ func RunCLI(args []string) error {
 		reason := fs.String("lenses-reason", "", "reason for selected lenses")
 		escItem := fs.Int("escalate-item", 0, "high-risk item 1-6 to escalate")
 		escReason := fs.String("escalate-reason", "", "one-line escalation reason")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		var lenses []string
@@ -906,6 +943,10 @@ func RunCLI(args []string) error {
 		if err != nil {
 			return err
 		}
+		if pretty {
+			printRDDReceipt("Freeze", rec)
+			return nil
+		}
 		return encodeJSON(rec)
 
 	case "record-lens":
@@ -916,8 +957,12 @@ func RunCLI(args []string) error {
 		role := fs.String("role", "", "provider role slot: refuter|targeted-validator")
 		requestHash := fs.String("request-hash", "", "targeted-validator request hash (role slots)")
 		inputPath := fs.String("input", "", "path to compact-v2 JSON output file")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		raw, err := os.ReadFile(*inputPath)
@@ -940,6 +985,10 @@ func RunCLI(args []string) error {
 			if err != nil {
 				return err
 			}
+			if pretty {
+				printRDDReceipt("Record Lens", rec)
+				return nil
+			}
 			return encodeJSON(rec)
 		}
 		if *lineage == "" || *lens == "" || *inputPath == "" {
@@ -949,14 +998,22 @@ func RunCLI(args []string) error {
 		if err != nil {
 			return err
 		}
+		if pretty {
+			printRDDReceipt("Record Lens", rec)
+			return nil
+		}
 		return encodeJSON(rec)
 
 	case "ack":
 		fs := flag.NewFlagSet("rdd ack", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory")
 		lineage := fs.String("lineage", "", "lineage id")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		if *lineage == "" {
@@ -965,6 +1022,10 @@ func RunCLI(args []string) error {
 		rec, err := Acknowledge(resolveCWD(*cwd), *lineage)
 		if err != nil {
 			return err
+		}
+		if pretty {
+			printRDDReceipt("Ack", rec)
+			return nil
 		}
 		return encodeJSON(rec)
 
@@ -980,7 +1041,7 @@ func runMaintenanceCLI(op string, rest []string) error {
 	actor := fs.String("actor", "", "maintenance actor")
 	reason := fs.String("reason", "", "maintenance reason")
 	confirm := fs.Bool("confirm", false, "explicit confirmation (required)")
-	_ = fs.Bool("json", true, "json output")
+	prettyFlag := cliout.RegisterOutputFlags(fs)
 	// Register ONLY flags applicable to this subcommand: inapplicable flags
 	// (e.g. --expected-revision on reset) fail closed at parse time instead
 	// of being silently ignored.
@@ -1003,6 +1064,10 @@ func runMaintenanceCLI(op string, rest []string) error {
 		return fmt.Errorf("unknown rdd maintenance operation %q (use recover, reset, or abandon)", op)
 	}
 	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+	if err != nil {
 		return err
 	}
 	strVal := func(p *string) string {
@@ -1033,20 +1098,36 @@ func runMaintenanceCLI(op string, rest []string) error {
 		CapturedLensResults: captured, FindingsPresent: boolVal(findingsPresent),
 		BaseRef: strVal(baseRef), CommittedOnly: boolVal(committedOnly),
 	}
-	return RunMaintenanceCLI(resolveCWD(*cwd), op, opts)
+	raw, err := runMaintenanceExec(resolveCWD(*cwd), op, opts)
+	if err != nil {
+		return err
+	}
+	if pretty {
+		printRDDMaintenance(op, opts, raw)
+		return nil
+	}
+	return encodeJSON(raw)
 }
 
 // RunMaintenanceCLI executes an explicit RDD maintenance operation
 // (recover|reset|abandon) against the effective backend. It is never invoked
 // automatically and fails closed without --confirm or required arguments.
 func RunMaintenanceCLI(cwd, op string, opts MaintenanceOptions) error {
-	cwd = resolveCWD(cwd)
-	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	raw, err := runMaintenanceExec(cwd, op, opts)
 	if err != nil {
 		return err
 	}
+	return encodeJSON(raw)
+}
+
+func runMaintenanceExec(cwd, op string, opts MaintenanceOptions) (json.RawMessage, error) {
+	cwd = resolveCWD(cwd)
+	be, useGentleAI, err := resolveEffectiveBackend(cwd)
+	if err != nil {
+		return nil, err
+	}
 	if !useGentleAI {
-		return fmt.Errorf("rdd %s is only supported by the gentle-ai backend (effective backend: %s); native backend (%s) has no gentle-ai maintenance authority — refusing to invent one", op, be.Effective, be.Effective)
+		return nil, fmt.Errorf("rdd %s is only supported by the gentle-ai backend (effective backend: %s); native backend (%s) has no gentle-ai maintenance authority — refusing to invent one", op, be.Effective, be.Effective)
 	}
 	var raw json.RawMessage
 	switch op {
@@ -1057,27 +1138,27 @@ func RunMaintenanceCLI(cwd, op string, opts MaintenanceOptions) error {
 	case "abandon":
 		raw, err = gentleAIAbandon(be.Binary, cwd, opts)
 	default:
-		return fmt.Errorf("unknown rdd maintenance operation %q (use recover, reset, or abandon)", op)
+		return nil, fmt.Errorf("unknown rdd maintenance operation %q (use recover, reset, or abandon)", op)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
 	}
-	return encodeJSON(raw)
+	return raw, nil
 }
 
 func runBackendCLI(rest []string) error {
 	if len(rest) == 0 || rest[0] == "status" || strings.HasPrefix(rest[0], "-") {
 		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
-			fmt.Println("usage: gentle-odd rdd backend [status] [--cwd <dir>] [--json]")
-			fmt.Println("       gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--json]")
+			fmt.Println("usage: gentle-odd rdd backend [status] [--cwd <dir>] [--pretty|--json]")
+			fmt.Println("       gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--pretty|--json]")
 			return nil
 		}
 		fs := flag.NewFlagSet("rdd backend status", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		parseArgs := rest
 		if len(rest) > 0 && rest[0] == "status" {
 			parseArgs = rest[1:]
@@ -1086,40 +1167,82 @@ func runBackendCLI(rest []string) error {
 			return err
 		}
 		if fs.NArg() > 0 {
-			return fmt.Errorf("usage: gentle-odd rdd backend [status] [--cwd <dir>] [--json]")
+			return fmt.Errorf("usage: gentle-odd rdd backend [status] [--cwd <dir>] [--pretty|--json]")
 		}
-		return encodeJSON(ResolveBackend(resolveCWD(*cwd)))
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
+		}
+		st := ResolveBackend(resolveCWD(*cwd))
+		if pretty {
+			printRDDBackend(st)
+			return nil
+		}
+		return encodeJSON(st)
 	}
 	if rest[0] == "set" {
 		if len(rest) < 2 {
-			return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--json]")
+			return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--pretty|--json]")
 		}
 		fs := flag.NewFlagSet("rdd backend set", flag.ContinueOnError)
 		scope := fs.String("scope", "repo", "scope: repo or global")
 		cwd := fs.String("cwd", "", "repository directory")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() == 0 {
-			return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--json]")
+			return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--pretty|--json]")
 		}
+		// Preserve flags visited before the positional argument as well as tail flags.
+		pretty1, err1 := cliout.ResolveMode(fs, *prettyFlag)
+		if err1 != nil {
+			return err1
+		}
+		var jsonBeforeTail, jsonBeforeTailVal bool
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "json" {
+				jsonBeforeTail = true
+				jsonBeforeTailVal = strings.EqualFold(strings.TrimSpace(f.Value.String()), "true")
+			}
+		})
 		backendVal := fs.Arg(0)
+		pretty := pretty1
 		if restTail := fs.Args()[1:]; len(restTail) > 0 {
 			if err := fs.Parse(restTail); err != nil {
 				return err
 			}
 			if fs.NArg() > 0 {
-				return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--json]")
+				return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--pretty|--json]")
+			}
+			pretty2, err2 := cliout.ResolveMode(fs, *prettyFlag)
+			if err2 != nil {
+				return err2
+			}
+			if jsonBeforeTail && jsonBeforeTailVal && *prettyFlag {
+				return fmt.Errorf("cannot combine --json and --pretty")
+			}
+			jsonTail := false
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "json" {
+					jsonTail = true
+				}
+			})
+			if jsonTail || *prettyFlag {
+				pretty = pretty2
 			}
 		}
 		st, err := SetBackend(resolveCWD(*cwd), *scope, backendVal)
 		if err != nil {
 			return err
 		}
+		if pretty {
+			printRDDBackend(st)
+			return nil
+		}
 		return encodeJSON(st)
 	}
-	return fmt.Errorf("usage: gentle-odd rdd backend <status|set> [--scope repo|global] [--cwd <dir>] [--json]")
+	return fmt.Errorf("usage: gentle-odd rdd backend <status|set> [--scope repo|global] [--cwd <dir>] [--pretty|--json]")
 }
 
 func resolveCWD(cwd string) string {
@@ -1134,4 +1257,277 @@ func encodeJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func shortRef(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 12 {
+		return s[:12]
+	}
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func scopeLabel(committedOnly bool) string {
+	if committedOnly {
+		return "committed-only"
+	}
+	return "working-tree"
+}
+
+func appendForecastRows(rows []cliout.Row, fc *Forecast, cf *CostForecast, stopReason string, stopCont *StopContinuation, stopDetail string, slots []PendingSlot, color bool) []cliout.Row {
+	if vf := fc.Visible(); vf != nil && !vf.IsEmpty() {
+		var parts []string
+		if vf.Action != "" {
+			parts = append(parts, vf.Action)
+		}
+		if vf.ReasonCode != "" {
+			parts = append(parts, "("+vf.ReasonCode+")")
+		}
+		if vf.Horizon != "" {
+			parts = append(parts, "horizon="+vf.Horizon)
+		}
+		if len(vf.Steps) > 0 {
+			parts = append(parts, fmt.Sprintf("%d steps", len(vf.Steps)))
+		}
+		rows = append(rows, cliout.Row{Label: "Forecast", Value: strings.Join(parts, " ")})
+	}
+	if cf != nil && !cf.IsEmpty() {
+		var parts []string
+		if cf.Transport != "" {
+			parts = append(parts, cf.Transport)
+		}
+		if cf.ModelRuns > 0 {
+			parts = append(parts, fmt.Sprintf("%d runs", cf.ModelRuns))
+		}
+		if len(cf.Lenses) > 0 {
+			parts = append(parts, strings.Join(cf.Lenses, ", "))
+		}
+		rows = append(rows, cliout.Row{Label: "Cost", Value: strings.Join(parts, " · ")})
+	}
+	if stopReason != "" {
+		val := cliout.StatusBadge(stopReason, color)
+		if stopDetail != "" {
+			val += " — " + stopDetail
+		}
+		if stopCont != nil && stopCont.Command != "" {
+			val += "\nnext: " + cliout.Style(stopCont.Command, cliout.Cyan, color)
+		}
+		rows = append(rows, cliout.Row{Label: "Stop", Value: val})
+	}
+	if len(slots) > 0 {
+		names := make([]string, 0, len(slots))
+		for _, s := range slots {
+			names = append(names, firstNonEmpty(s.Role, s.Lens, s.Name))
+		}
+		rows = append(rows, cliout.Row{Label: "Pending Slots", Value: cliout.Style(strings.Join(names, ", "), cliout.Amber, color)})
+	}
+	return rows
+}
+
+func printRDDMode(st RDDModeState) {
+	color := cliout.ColorEnabled(os.Stdout)
+	rows := []cliout.Row{
+		{Label: "Mode", Value: cliout.StatusBadge(st.Mode, color)},
+		{Label: "Source", Value: cliout.Style(st.Source, cliout.Cyan, color)},
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · RDD Mode", [][]cliout.Row{rows}, color))
+}
+
+func printRDDBackend(st RDDBackendState) {
+	color := cliout.ColorEnabled(os.Stdout)
+	avail := "unavailable"
+	if st.Available {
+		avail = "available"
+	} else if st.SandboxBlocked {
+		avail = "blocked"
+	}
+	sec := []cliout.Row{
+		{Label: "Effective", Value: cliout.Style(st.Effective, cliout.Cyan, color) + " " + cliout.Style("(configured: "+st.Configured+", "+st.Source+")", cliout.Dim, color)},
+		{Label: "Status", Value: cliout.StatusBadge(avail, color)},
+	}
+	if st.Binary != "" {
+		binVal := cliout.Style(st.Binary, cliout.Cyan, color)
+		if st.GentleAIVersion != "" {
+			binVal += " " + cliout.Style("v"+st.GentleAIVersion, cliout.Dim, color)
+		}
+		sec = append(sec, cliout.Row{Label: "Binary", Value: binVal})
+	}
+	if st.Reason != "" {
+		sec = append(sec, cliout.Row{Label: "Reason", Value: st.Reason})
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · RDD Backend", [][]cliout.Row{sec}, color))
+}
+
+func printRDDStatus(rep *StatusReport) {
+	color := cliout.ColorEnabled(os.Stdout)
+	branch := rep.Branch
+	if branch == "" {
+		branch = "(detached)"
+	}
+	branchVal := cliout.Style(branch, cliout.Cyan, color)
+	if rep.ReviewedBoundary != "" {
+		branchVal += " " + cliout.Style("(reviewed: "+shortRef(rep.ReviewedBoundary)+")", cliout.Dim, color)
+	}
+	backendName := rep.Backend
+	if rep.BackendState != nil && rep.BackendState.Effective != "" {
+		backendName = rep.BackendState.Effective
+	}
+	if backendName == "" {
+		backendName = BackendNative
+	}
+	sec1 := []cliout.Row{
+		{Label: "Branch", Value: branchVal},
+		{Label: "Mode", Value: cliout.StatusBadge(rep.Mode.Mode, color) + " " + cliout.Style("("+rep.Mode.Source+")", cliout.Dim, color) + " · backend: " + cliout.Style(backendName, cliout.Cyan, color)},
+	}
+
+	var sections [][]cliout.Row
+	sections = append(sections, sec1)
+
+	if rep.LatestReceipt != nil {
+		r := rep.LatestReceipt
+		sec2 := []cliout.Row{
+			{Label: "Latest", Value: cliout.Style(r.LineageID, cliout.Cyan, color) + " · " + cliout.StatusBadge(r.Status, color)},
+			{Label: "Scope", Value: cliout.Style(shortRef(r.BaseRef)+".."+shortRef(r.HeadSHA), cliout.Cyan, color) + " " + cliout.Style("("+scopeLabel(r.CommittedOnly)+")", cliout.Dim, color)},
+			{Label: "Lenses", Value: formatReceiptLenses(r, color)},
+		}
+		sections = append(sections, sec2)
+	} else {
+		sections = append(sections, []cliout.Row{{Label: "Latest", Value: cliout.Style("none", cliout.Dim, color)}})
+	}
+
+	var extra []cliout.Row
+	var slots []PendingSlot
+	if rep.LatestReceipt != nil {
+		slots = rep.LatestReceipt.PendingSlots
+	}
+	if len(rep.PendingSlots) > 0 {
+		slots = rep.PendingSlots
+	}
+	extra = appendForecastRows(extra, rep.Forecast, rep.CostForecast, rep.StopReason, rep.StopContinuation, rep.StopDetail, slots, color)
+	if len(extra) > 0 {
+		sections = append(sections, extra)
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · RDD Status", sections, color))
+}
+
+func printRDDAssess(res *Assessment) {
+	color := cliout.ColorEnabled(os.Stdout)
+	statusText := cliout.StatusBadge("ok", color)
+	if res.ReviewDue {
+		statusText = cliout.StatusBadge("review_due", color)
+	}
+	statusText += " (" + cliout.StatusBadge(res.ReviewDueReason, color) + ", tier: " + cliout.StatusBadge(res.Tier, color) + ")"
+
+	scopeVal := cliout.Style(shortRef(res.BaseRef)+".."+shortRef(res.HeadSHA), cliout.Cyan, color) +
+		fmt.Sprintf(" · %d lines · %d files ", res.AuthoredLines, len(res.TouchedFiles)) +
+		cliout.Style("("+scopeLabel(res.CommittedOnly)+")", cliout.Dim, color)
+
+	backend := firstNonEmpty(res.Backend, BackendNative)
+	sec1 := []cliout.Row{
+		{Label: "Status", Value: statusText},
+		{Label: "Scope", Value: scopeVal},
+		{Label: "Engine", Value: cliout.StatusBadge(res.RDDMode, color) + " " + cliout.Style("("+res.RDDSource+")", cliout.Dim, color) + " · backend: " + cliout.Style(backend, cliout.Cyan, color)},
+	}
+	sections := [][]cliout.Row{sec1}
+
+	var sec2 []cliout.Row
+	if len(res.MatchedRiskItems) > 0 {
+		sec2 = append(sec2, cliout.Row{Label: "Triggers", Value: strings.Join(res.MatchedRiskItems, "\n")})
+	} else {
+		sec2 = append(sec2, cliout.Row{Label: "Triggers", Value: cliout.Style("none", cliout.Dim, color)})
+	}
+	if len(res.RecommendedLenses) > 0 {
+		sec2 = append(sec2, cliout.Row{Label: "Lenses", Value: cliout.Style(strings.Join(res.RecommendedLenses, ", "), cliout.Cyan, color)})
+	}
+	if res.LensesReason != "" {
+		sec2 = append(sec2, cliout.Row{Label: "Reason", Value: res.LensesReason})
+	}
+	sections = append(sections, sec2)
+
+	extra := appendForecastRows(nil, res.Forecast, res.CostForecast, res.StopReason, res.StopContinuation, res.StopDetail, nil, color)
+	if len(extra) > 0 {
+		sections = append(sections, extra)
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · RDD Assess", sections, color))
+}
+
+func formatReceiptLenses(rec *Receipt, color bool) string {
+	if len(rec.Lenses) == 0 {
+		return cliout.Style("none", cliout.Dim, color)
+	}
+	parts := make([]string, 0, len(rec.Lenses))
+	for _, l := range rec.Lenses {
+		if lr, ok := rec.RecordedLenses[l]; ok {
+			parts = append(parts, cliout.Style(l, cliout.Cyan, color)+fmt.Sprintf(" (%d findings)", len(lr.Findings)))
+		} else {
+			parts = append(parts, cliout.Style(l, cliout.Dim, color)+" (pending)")
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func formatFindingSummary(rec *Receipt, color bool) string {
+	counts := map[string]int{}
+	order := []string{"BLOCKER", "CRITICAL", "WARNING", "SUGGESTION"}
+	for _, lr := range rec.RecordedLenses {
+		for _, f := range lr.Findings {
+			counts[f.Severity]++
+		}
+	}
+	var parts []string
+	for _, sev := range order {
+		if n := counts[sev]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, cliout.StatusBadge(sev, color)))
+		}
+	}
+	if len(parts) == 0 {
+		return cliout.StatusBadge("PASS", color) + " " + cliout.Style("(0 findings)", cliout.Dim, color)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func printRDDReceipt(action string, rec *Receipt) {
+	color := cliout.ColorEnabled(os.Stdout)
+	sec1 := []cliout.Row{
+		{Label: "Lineage", Value: cliout.Style(rec.LineageID, cliout.Cyan, color)},
+		{Label: "Status", Value: cliout.StatusBadge(rec.Status, color)},
+		{Label: "Scope", Value: cliout.Style(shortRef(rec.BaseRef)+".."+shortRef(rec.HeadSHA), cliout.Cyan, color) + " " + cliout.Style("("+scopeLabel(rec.CommittedOnly)+")", cliout.Dim, color)},
+	}
+	sec2 := []cliout.Row{
+		{Label: "Lenses", Value: formatReceiptLenses(rec, color)},
+	}
+	if len(rec.RecordedLenses) > 0 {
+		sec2 = append(sec2, cliout.Row{Label: "Findings", Value: formatFindingSummary(rec, color)})
+	}
+	sections := [][]cliout.Row{sec1, sec2}
+	extra := appendForecastRows(nil, rec.Forecast, rec.CostForecast, rec.StopReason, rec.StopContinuation, rec.StopDetail, rec.PendingSlots, color)
+	if len(extra) > 0 {
+		sections = append(sections, extra)
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · RDD "+action, sections, color))
+}
+
+func printRDDMaintenance(op string, opts MaintenanceOptions, raw json.RawMessage) {
+	color := cliout.ColorEnabled(os.Stdout)
+	action := strings.ToUpper(op[:1]) + op[1:]
+	rows := []cliout.Row{
+		{Label: "Op", Value: cliout.StatusBadge("ok", color) + " · " + op},
+		{Label: "Lineage", Value: cliout.Style(opts.Lineage, cliout.Cyan, color)},
+	}
+	if opts.SuccessorLineage != "" {
+		rows = append(rows, cliout.Row{Label: "Successor", Value: cliout.Style(opts.SuccessorLineage, cliout.Cyan, color)})
+	}
+	if opts.Reason != "" {
+		rows = append(rows, cliout.Row{Label: "Reason", Value: opts.Reason})
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		if schema, ok := obj["schema"].(string); ok && schema != "" {
+			rows = append(rows, cliout.Row{Label: "Schema", Value: cliout.Style(schema, cliout.Dim, color)})
+		}
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · RDD "+action, [][]cliout.Row{rows}, color))
 }

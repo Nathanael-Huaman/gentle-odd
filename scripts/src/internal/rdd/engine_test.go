@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gentle-odd/internal/cliout"
 )
 
 func gitExec(t *testing.T, dir string, args ...string) {
@@ -1236,5 +1238,164 @@ func TestValidateCompactV2ProofRefs(t *testing.T) {
 				t.Fatalf("expected invalid proof_ref %q to be rejected", tc.ref)
 			}
 		})
+	}
+}
+
+func captureStdoutRDD(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+
+	runErr := fn()
+	_ = w.Close()
+	var buf [64 * 1024]byte
+	var out strings.Builder
+	for {
+		n, rErr := r.Read(buf[:])
+		if n > 0 {
+			out.Write(buf[:n])
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	_ = r.Close()
+	return out.String(), runErr
+}
+
+func TestRDDCLIOutputFormatting(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_OUTPUT", "")
+	t.Setenv("GENTLE_ODD_COLOR", "")
+	t.Setenv("NO_COLOR", "1")
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("# init\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	gitExec(t, repo, "checkout", "-b", "feat/cli-pretty")
+	_ = os.MkdirAll(filepath.Join(repo, "src", "auth"), 0o755)
+	_ = os.WriteFile(filepath.Join(repo, "src", "auth", "guard.go"), []byte("package auth\nfunc Check() bool { return true }\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "feat(auth): add guard")
+
+	// Default piped `rdd status` emits valid JSON.
+	rawStatus, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"status", "--cwd", repo})
+	})
+	if err != nil {
+		t.Fatalf("rdd status json failed: %v", err)
+	}
+	var stRep StatusReport
+	if err := json.Unmarshal([]byte(rawStatus), &stRep); err != nil {
+		t.Fatalf("expected valid JSON StatusReport, got %v\n%s", err, rawStatus)
+	}
+
+	// `rdd status --pretty` renders Design-B box.
+	prettyStatus, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"status", "--cwd", repo, "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("rdd status --pretty failed: %v", err)
+	}
+	for _, want := range []string{"╭─ Gentle ODD · RDD Status", "feat/cli-pretty", "native"} {
+		if !strings.Contains(prettyStatus, want) {
+			t.Fatalf("rdd status --pretty missing %q:\n%s", want, prettyStatus)
+		}
+	}
+
+	// `rdd assess --committed-only --pretty` renders Design-B box.
+	prettyAssess, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"assess", "--cwd", repo, "--committed-only", "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("rdd assess --pretty failed: %v", err)
+	}
+	for _, want := range []string{"╭─ Gentle ODD · RDD Assess", "review_due", "high_risk", "review-risk"} {
+		if !strings.Contains(prettyAssess, want) {
+			t.Fatalf("rdd assess --pretty missing %q:\n%s", want, prettyAssess)
+		}
+	}
+
+	// `rdd freeze --pretty`, `rdd record-lens --pretty`, `rdd ack --pretty`.
+	prettyFreeze, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"freeze", "--cwd", repo, "--committed-only", "--lenses", "review-risk", "--lenses-reason", "auth guard", "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyFreeze, "╭─ Gentle ODD · RDD Freeze") || !strings.Contains(prettyFreeze, "frozen") {
+		t.Fatalf("rdd freeze --pretty unexpected: err=%v\n%s", err, prettyFreeze)
+	}
+
+	stAfterFreeze, err := Status(repo, "")
+	if err != nil || stAfterFreeze.LatestReceipt == nil {
+		t.Fatalf("Status after freeze failed: err=%v rep=%+v", err, stAfterFreeze)
+	}
+	lid := stAfterFreeze.LatestReceipt.LineageID
+
+	lensFile := filepath.Join(t.TempDir(), "risk.json")
+	_ = os.WriteFile(lensFile, []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Checked src/auth/guard.go:1-2"]}]}}`), 0o600)
+
+	prettyRecord, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"record-lens", "--cwd", repo, "--lineage", lid, "--lens", "review-risk", "--input", lensFile, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyRecord, "╭─ Gentle ODD · RDD Record Lens") || !strings.Contains(prettyRecord, "approved") {
+		t.Fatalf("rdd record-lens --pretty unexpected: err=%v\n%s", err, prettyRecord)
+	}
+
+	prettyAck, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"ack", "--cwd", repo, "--lineage", lid, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyAck, "╭─ Gentle ODD · RDD Ack") || !strings.Contains(prettyAck, "acknowledged") {
+		t.Fatalf("rdd ack --pretty unexpected: err=%v\n%s", err, prettyAck)
+	}
+
+	// `rdd mode status --pretty` and `rdd backend status --pretty`.
+	prettyMode, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"mode", "status", "--cwd", repo, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyMode, "╭─ Gentle ODD · RDD Mode") {
+		t.Fatalf("rdd mode status --pretty unexpected: err=%v\n%s", err, prettyMode)
+	}
+	prettyBackend, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"backend", "status", "--cwd", repo, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyBackend, "╭─ Gentle ODD · RDD Backend") {
+		t.Fatalf("rdd backend status --pretty unexpected: err=%v\n%s", err, prettyBackend)
+	}
+
+	// Conflict `--json --pretty` fails closed.
+	if err := RunCLI([]string{"status", "--cwd", repo, "--json", "--pretty"}); err == nil || !strings.Contains(err.Error(), "cannot combine --json and --pretty") {
+		t.Fatalf("expected conflict error on rdd status --json --pretty, got %v", err)
+	}
+
+	// Color mode emits ANSI sequences and strips identically to plain output.
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("GENTLE_ODD_COLOR", "always")
+	coloredStatus, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"status", "--cwd", repo, "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("colored rdd status --pretty failed: %v", err)
+	}
+	if !strings.Contains(coloredStatus, cliout.Pink) || !strings.Contains(coloredStatus, cliout.Cyan) {
+		t.Fatalf("expected ANSI palette escapes in colored output: %q", coloredStatus)
+	}
+	plainStatusAfterAck, err := captureStdoutRDD(t, func() error {
+		t.Setenv("NO_COLOR", "1")
+		return RunCLI([]string{"status", "--cwd", repo, "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("plain rdd status --pretty failed: %v", err)
+	}
+	if cliout.StripANSI(coloredStatus) != plainStatusAfterAck {
+		t.Fatalf("StripANSI(coloredStatus) != plainStatusAfterAck\nCOLORED STRIPPED:\n%s\nPLAIN:\n%s", cliout.StripANSI(coloredStatus), plainStatusAfterAck)
 	}
 }
