@@ -696,6 +696,27 @@ func TestGentleAIBidirectionalE2E(t *testing.T) {
 		t.Fatalf("Dir1 expected correction_required, got %+v", recCorr)
 	}
 
+	// Test real gentle-ai non-blocking WARNING finding with bare <path>:<line[-end]> proof_refs -> approved + ack
+	_ = os.WriteFile(filepath.Join(repo1, "auth_v3.go"), []byte("package main\nfunc CheckSession(id string) bool { return len(id) > 0 }\n"), 0o644)
+	gitExec(t, repo1, "add", "auth_v3.go")
+	gitExec(t, repo1, "commit", "-m", "feat(auth): add session check")
+	recWarn, err := gentleAIFreeze(bin, repo1, "HEAD~1", true, []string{"review-risk"}, "E2E bare proof_refs warning check", 0, "")
+	if err != nil {
+		t.Fatalf("Dir1 warning freeze failed: %v", err)
+	}
+	warnBareProof := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[{"id":"R1-001","lens":"review-risk","location":"auth_v3.go:2","severity":"WARNING","claim":"CheckSession accepts any non-empty session identifier without length or format bounds","evidence_class":"inferential","causal_disposition":"introduced","proof_refs":["auth_v3.go:2","auth_v3.go:1-2"]}],"evidence":["Inspected auth_v3.go:1-2 directly."]}]}}`)
+	recWarn, err = gentleAIRecordLens(bin, repo1, recWarn.LineageID, "review-risk", warnBareProof)
+	if err != nil {
+		t.Fatalf("Dir1 gentleAIRecordLens(WARNING with bare proof_refs) failed: %v", err)
+	}
+	if recWarn.Status != "approved" {
+		t.Fatalf("Dir1 expected approved for non-blocking WARNING with bare proof_refs, got %+v", recWarn)
+	}
+	ackedWarn, err := gentleAIAcknowledge(bin, repo1, recWarn.LineageID)
+	if err != nil || ackedWarn.Status != "acknowledged" {
+		t.Fatalf("Dir1 expected acknowledged after non-blocking WARNING, got %+v err=%v", ackedWarn, err)
+	}
+
 	// --- Direction 2: gentle-ai (Pi / gentle-shell) -> gentle-odd ---
 	repo2 := t.TempDir()
 	gitExec(t, repo2, "init", "-b", "main")

@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"gentle-odd/internal/gitutil"
 )
@@ -32,8 +34,8 @@ var (
 		"introduced": true, "behavior-activated": true, "worsened": true,
 		"pre-existing": true, "base-only": true, "unknown": true,
 	}
-	validProofPrefixes = []string{
-		"changed-hunk:", "candidate-created-path:", "differential-test:", "before-after:",
+	legacyProofPrefixes = []string{
+		"changed-hunk:", "differential-test:", "before-after:",
 	}
 )
 
@@ -274,19 +276,89 @@ func ValidateCompactV2(expectedLens string, raw []byte) (LensResult, error) {
 			return LensResult{}, fmt.Errorf("finding %d missing proof_refs", i)
 		}
 		for _, pr := range f.ProofRefs {
-			ok := false
-			for _, prefix := range validProofPrefixes {
-				if strings.HasPrefix(pr, prefix) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
+			if !isValidProofRef(pr) {
 				return LensResult{}, fmt.Errorf("finding %d invalid proof_ref %q", i, pr)
 			}
 		}
 	}
 	return lr, nil
+}
+
+func isValidProofRef(ref string) bool {
+	if ref == "" || strings.Contains(ref, ",") {
+		return false
+	}
+	for _, r := range ref {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	if strings.HasPrefix(ref, "candidate-created-path:") {
+		rem := strings.TrimPrefix(ref, "candidate-created-path:")
+		if rem == "" {
+			return false
+		}
+		if idx := strings.LastIndex(rem, ":"); idx >= 0 {
+			return isValidRepoRelProofPath(rem[:idx]) && isValidProofLineOrRange(rem[idx+1:])
+		}
+		return isValidRepoRelProofPath(rem)
+	}
+	for _, prefix := range legacyProofPrefixes {
+		if strings.HasPrefix(ref, prefix) {
+			return len(ref) > len(prefix)
+		}
+	}
+	idx := strings.LastIndex(ref, ":")
+	if idx <= 0 {
+		return false
+	}
+	return isValidRepoRelProofPath(ref[:idx]) && isValidProofLineOrRange(ref[idx+1:])
+}
+
+func isValidRepoRelProofPath(p string) bool {
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") || strings.ContainsAny(p, `\:`) {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func parsePositiveBase10Line(s string) (int, bool) {
+	if s == "" || s[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
+}
+
+func isValidProofLineOrRange(s string) bool {
+	if s == "" {
+		return false
+	}
+	parts := strings.Split(s, "-")
+	switch len(parts) {
+	case 1:
+		_, ok := parsePositiveBase10Line(parts[0])
+		return ok
+	case 2:
+		start, ok1 := parsePositiveBase10Line(parts[0])
+		end, ok2 := parsePositiveBase10Line(parts[1])
+		return ok1 && ok2 && start <= end
+	default:
+		return false
+	}
 }
 
 // RecordRole submits a refuter / targeted-validator provider role result for

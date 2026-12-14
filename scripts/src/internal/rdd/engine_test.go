@@ -1123,3 +1123,118 @@ func TestRDDS7CLIMaintenanceRejectsLeadingTrailingCRLF(t *testing.T) {
 		t.Fatalf("authorization envelope must carry trimmed actor:\n%s", logStr)
 	}
 }
+
+func TestValidateCompactV2ProofRefs(t *testing.T) {
+	makePayload := func(proofRefs []string) []byte {
+		env := CompactV2Envelope{}
+		env.ReviewResult.LensResults = []LensResult{
+			{
+				Lens:     "review-risk",
+				Evidence: []string{"Inspected src/auth.js:12 against auth invariants."},
+				Findings: []LensFinding{
+					{
+						ID:                "R1-001",
+						Lens:              "review-risk",
+						Location:          "src/auth.js:12",
+						Severity:          "WARNING",
+						Claim:             "Token validation skips expiry check.",
+						EvidenceClass:     "deterministic",
+						CausalDisposition: "introduced",
+						ProofRefs:         proofRefs,
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	validCases := []struct {
+		name string
+		ref  string
+	}{
+		{"bare file line", "src/auth.js:12"},
+		{"bare root file single line", "README.md:1"},
+		{"bare range", "README.md:34-40"},
+		{"bare same start and end", "auth_v2.go:2-2"},
+		{"candidate-created-path bare", "candidate-created-path:src/new.go"},
+		{"candidate-created-path with line", "candidate-created-path:src/new.go:10"},
+		{"candidate-created-path with range", "candidate-created-path:src/new.go:10-25"},
+		{"legacy changed-hunk with line", "changed-hunk:src/auth.js:12"},
+		{"legacy changed-hunk bare path", "changed-hunk:src/auth.js"},
+		{"legacy differential-test", "differential-test:tests/auth_test.go:5"},
+		{"legacy before-after", "before-after:metrics.json"},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			lr, err := ValidateCompactV2("review-risk", makePayload([]string{tc.ref}))
+			if err != nil {
+				t.Fatalf("expected valid proof_ref %q to pass, got error: %v", tc.ref, err)
+			}
+			if len(lr.Findings) != 1 || len(lr.Findings[0].ProofRefs) != 1 || lr.Findings[0].ProofRefs[0] != tc.ref {
+				t.Fatalf("unexpected validated finding: %+v", lr.Findings)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		ref  string
+	}{
+		{"empty string", ""},
+		{"whitespace only", "   "},
+		{"leading space", " src/auth.js:12"},
+		{"trailing space", "src/auth.js:12 "},
+		{"prose with spaces", "src/auth.js line 12"},
+		{"tab char", "src/auth.js\t:12"},
+		{"newline control char", "src/auth.js:12\n"},
+		{"carriage return control char", "changed-hunk:src/auth.js:12\r"},
+		{"nul control char", "changed-hunk:src/auth.js:12\x00"},
+		{"comma multi-range", "src/auth.js:12-15,20-25"},
+		{"comma in legacy prefix", "changed-hunk:src/auth.js:12,15"},
+		{"zero line number", "src/auth.js:0"},
+		{"zero start in range", "src/auth.js:0-5"},
+		{"leading zero line", "src/auth.js:01"},
+		{"negative line number", "src/auth.js:-1"},
+		{"plus sign line number", "src/auth.js:+1"},
+		{"reversed range", "src/auth.js:20-10"},
+		{"non-numeric line", "src/auth.js:abc"},
+		{"missing line after colon", "src/auth.js:"},
+		{"extra colon in path", "src:auth.js:12"},
+		{"multi-dash range", "src/auth.js:1-2-3"},
+		{"absolute path", "/etc/passwd:1"},
+		{"parent traversal root", "../secret.js:1"},
+		{"parent traversal nested", "src/../secret.js:1"},
+		{"dot path", ".:1"},
+		{"dot slash path", "./src/auth.js:1"},
+		{"double slash path", "src//auth.js:1"},
+		{"trailing slash path", "src/:1"},
+		{"backslash path", `src\auth.js:1`},
+		{"windows drive path", "C:auth.js:1"},
+		{"windows drive slash path", "C:/auth.js:1"},
+		{"bare path without line", "src/auth.js"},
+		{"missing path before colon", ":12"},
+		{"empty changed-hunk remainder", "changed-hunk:"},
+		{"empty differential-test remainder", "differential-test:"},
+		{"empty before-after remainder", "before-after:"},
+		{"empty candidate-created-path remainder", "candidate-created-path:"},
+		{"candidate-created-path absolute", "candidate-created-path:/etc/passwd:1"},
+		{"candidate-created-path traversal", "candidate-created-path:../secret.js"},
+		{"candidate-created-path dot", "candidate-created-path:."},
+		{"candidate-created-path zero line", "candidate-created-path:src/new.go:0"},
+		{"candidate-created-path reversed range", "candidate-created-path:src/new.go:20-10"},
+		{"candidate-created-path backslash", `candidate-created-path:src\new.go:1`},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if _, err := ValidateCompactV2("review-risk", makePayload([]string{tc.ref})); err == nil {
+				t.Fatalf("expected invalid proof_ref %q to be rejected", tc.ref)
+			}
+		})
+	}
+}
