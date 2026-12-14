@@ -123,6 +123,17 @@ gentle-odd design status [--cwd <repo>]
 gentle-odd version
 ```
 
+### CLI Output Formatting (`--pretty` / `--json`)
+
+`gentle-odd profile`, `gentle-odd agent`, and `gentle-odd rdd` commands automatically adapt output to their caller:
+
+- **Interactive TTY**: renders pastel-dark Unicode Design-B boxes (`╭─ Gentle ODD · ...`) matching the interactive TUI palette.
+- **Piped / Non-TTY**: emits 100% backward-compatible JSON (`profile export` without `--out` always emits raw JSON).
+- **Explicit flags & env overrides**:
+  - `--pretty` / `--json`: force TUI-boxed human output or machine JSON (`--json` and `--pretty` cannot be combined).
+  - `GENTLE_ODD_OUTPUT=pretty|json`: override the default TTY/pipe detection.
+  - `NO_COLOR=1` or `TERM=dumb`: disable ANSI color sequences; `GENTLE_ODD_COLOR=always|never` forces color on or off.
+
 ### RDD Backend & `gentle-shell` (Pi) Interoperability
 
 By default, `gentle-odd rdd` uses `backend = auto`, allowing you to alternate work in Antigravity (`gentle-odd`) and Pi (`gentle-shell`) on the same repository without split-brain review receipts:

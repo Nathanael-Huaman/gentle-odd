@@ -456,3 +456,106 @@ func TestOrganicAdmissionParallelBatch(t *testing.T) {
 		t.Error("overlapping parallel writers must still fail preflight")
 	}
 }
+
+func captureStdoutRunner(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+
+	runErr := fn()
+	_ = w.Close()
+	var buf [64 * 1024]byte
+	var out strings.Builder
+	for {
+		n, rErr := r.Read(buf[:])
+		if n > 0 {
+			out.Write(buf[:n])
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	_ = r.Close()
+	return out.String(), runErr
+}
+
+func TestRunnerCLIOutputFormatting(t *testing.T) {
+	writeStubAgy(t)
+	dir := organicWorkspace(t, "")
+	t.Setenv("GENTLE_ODD_OUTPUT", "")
+	t.Setenv("GENTLE_ODD_COLOR", "")
+	t.Setenv("NO_COLOR", "1")
+
+	// Default piped `agent roles` emits valid JSON array.
+	rawRoles, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"roles"})
+	})
+	if err != nil {
+		t.Fatalf("agent roles json failed: %v", err)
+	}
+	var rolesList []map[string]any
+	if err := json.Unmarshal([]byte(rawRoles), &rolesList); err != nil || len(rolesList) == 0 {
+		t.Fatalf("expected valid JSON roles array, got err=%v\n%s", err, rawRoles)
+	}
+
+	// `agent roles --pretty` renders Design-B box.
+	prettyRoles, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"roles", "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyRoles, "╭─ Gentle ODD · Agent Roles") || !strings.Contains(prettyRoles, "gentle-ai-worker") {
+		t.Fatalf("agent roles --pretty unexpected: err=%v\n%s", err, prettyRoles)
+	}
+
+	// `agent run --pretty` prints delegation header + summary box.
+	prettyRun, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-explore", "--cwd", dir, "--prompt", "map", "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("agent run --pretty failed: %v", err)
+	}
+	for _, want := range []string{"→ Delegating · gentle-ai-explore ·", "╭─ Gentle ODD · Agent Run", "stub-ok"} {
+		if !strings.Contains(prettyRun, want) {
+			t.Fatalf("agent run --pretty missing %q:\n%s", want, prettyRun)
+		}
+	}
+
+	// `agent run --json` stays valid JSON even when GENTLE_ODD_OUTPUT=pretty.
+	t.Setenv("GENTLE_ODD_OUTPUT", "pretty")
+	rawRun, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-explore", "--cwd", dir, "--prompt", "map", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("agent run --json failed: %v", err)
+	}
+	var res RunResult
+	if err := json.Unmarshal([]byte(rawRun), &res); err != nil || res.Role != "gentle-ai-explore" {
+		t.Fatalf("expected valid JSON RunResult, got err=%v\n%s", err, rawRun)
+	}
+
+	// `agent run-parallel --pretty`.
+	t.Setenv("GENTLE_ODD_OUTPUT", "")
+	specPath := filepath.Join(t.TempDir(), "specs.json")
+	specsJSON, _ := json.Marshal([]TaskSpec{
+		{ID: "e1", Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan A"},
+		{ID: "e2", Role: "review-readability", Cwd: dir, Prompt: "scan B"},
+	})
+	if err := os.WriteFile(specPath, specsJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prettyPar, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run-parallel", "--spec", specPath, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyPar, "╭─ Gentle ODD · Parallel Run") || !strings.Contains(prettyPar, "gentle-ai-explore") {
+		t.Fatalf("agent run-parallel --pretty unexpected: err=%v\n%s", err, prettyPar)
+	}
+
+	// Conflict `--json --pretty` fails closed.
+	if err := RunCLI([]string{"roles", "--json", "--pretty"}); err == nil || !strings.Contains(err.Error(), "cannot combine --json and --pretty") {
+		t.Fatalf("expected conflict error on agent roles --json --pretty, got %v", err)
+	}
+}

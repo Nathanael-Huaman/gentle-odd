@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"gentle-odd/internal/cliout"
 	"gentle-odd/internal/gitutil"
 )
 
@@ -587,6 +588,15 @@ func RunCLI(args []string) error {
 
 	switch sub {
 	case "list":
+		fs := flag.NewFlagSet("profile list", flag.ContinueOnError)
+		prettyFlag := cliout.RegisterOutputFlags(fs)
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
+		}
 		pf, _, err := LoadProfiles()
 		if err != nil {
 			return err
@@ -596,6 +606,10 @@ func RunCLI(args []string) error {
 			names = append(names, k)
 		}
 		sort.Strings(names)
+		if pretty {
+			printProfileList(pf, names)
+			return nil
+		}
 		return printJSON(map[string]any{
 			"active":   pf.Active,
 			"profiles": names,
@@ -605,8 +619,12 @@ func RunCLI(args []string) error {
 	case "show":
 		fs := flag.NewFlagSet("profile show", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "workspace directory")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		dir := resolveCWD(*cwd)
@@ -615,6 +633,10 @@ func RunCLI(args []string) error {
 			return err
 		}
 		mode := ResolveEffectiveMode(dir)
+		if pretty {
+			printProfileShow(name, src, mode, pf.Profiles[name])
+			return nil
+		}
 		return printJSON(map[string]any{
 			"profile": name,
 			"source":  src,
@@ -624,7 +646,7 @@ func RunCLI(args []string) error {
 
 	case "create":
 		if len(rest) == 0 {
-			return fmt.Errorf("usage: gentle-odd profile create <name> [--mode organic|full-delegation]")
+			return fmt.Errorf("usage: gentle-odd profile create <name> [--mode organic|full-delegation] [--pretty|--json]")
 		}
 		name := rest[0]
 		if !isValidProfileName(name) {
@@ -632,7 +654,12 @@ func RunCLI(args []string) error {
 		}
 		fs := flag.NewFlagSet("profile create", flag.ContinueOnError)
 		mode := fs.String("mode", ModeOrganic, "orchestrator mode")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		if *mode != ModeOrganic && *mode != ModeFullDelegation {
@@ -659,13 +686,30 @@ func RunCLI(args []string) error {
 		if err := SaveProfiles(pf); err != nil {
 			return err
 		}
+		if pretty {
+			color := cliout.ColorEnabled(os.Stdout)
+			printProfileAction("Created", []cliout.Row{
+				{Label: "Profile", Value: cliout.Style(name, cliout.Cyan, color)},
+				{Label: "Mode", Value: cliout.StatusBadge(*mode, color)},
+			})
+			return nil
+		}
 		return printJSON(map[string]any{"created": name, "mode": *mode})
 
 	case "use":
 		if len(rest) == 0 {
-			return fmt.Errorf("usage: gentle-odd profile use <name>")
+			return fmt.Errorf("usage: gentle-odd profile use <name> [--pretty|--json]")
 		}
 		name := rest[0]
+		fs := flag.NewFlagSet("profile use", flag.ContinueOnError)
+		prettyFlag := cliout.RegisterOutputFlags(fs)
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
+		}
 		pf, _, err := LoadProfiles()
 		if err != nil {
 			return err
@@ -677,16 +721,28 @@ func RunCLI(args []string) error {
 		if err := SaveProfiles(pf); err != nil {
 			return err
 		}
+		if pretty {
+			color := cliout.ColorEnabled(os.Stdout)
+			printProfileAction("Activated", []cliout.Row{
+				{Label: "Active", Value: cliout.Style(name, cliout.Cyan, color)},
+			})
+			return nil
+		}
 		return printJSON(map[string]any{"active": name})
 
 	case "pin":
 		if len(rest) == 0 {
-			return fmt.Errorf("usage: gentle-odd profile pin <name> [--cwd <dir>]")
+			return fmt.Errorf("usage: gentle-odd profile pin <name> [--cwd <dir>] [--pretty|--json]")
 		}
 		name := rest[0]
 		fs := flag.NewFlagSet("profile pin", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		pf, _, err := LoadProfiles()
@@ -704,12 +760,25 @@ func RunCLI(args []string) error {
 		if err := writeJSONAtomic(pinPath, repoPinFile{Profile: name}); err != nil {
 			return err
 		}
+		if pretty {
+			color := cliout.ColorEnabled(os.Stdout)
+			printProfileAction("Pinned", []cliout.Row{
+				{Label: "Pinned", Value: cliout.Style(name, cliout.Cyan, color)},
+				{Label: "Path", Value: cliout.Style(pinPath, cliout.Dim, color)},
+			})
+			return nil
+		}
 		return printJSON(map[string]any{"pinned": name, "path": pinPath})
 
 	case "unpin":
 		fs := flag.NewFlagSet("profile unpin", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		gdir := repoGitCommonDir(resolveCWD(*cwd))
@@ -720,6 +789,13 @@ func RunCLI(args []string) error {
 		if err := os.Remove(pinPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		if pretty {
+			color := cliout.ColorEnabled(os.Stdout)
+			printProfileAction("Unpinned", []cliout.Row{
+				{Label: "Status", Value: cliout.StatusBadge("ok", color) + " · repo pin cleared"},
+			})
+			return nil
+		}
 		return printJSON(map[string]any{"unpinned": true})
 
 	case "mode":
@@ -727,7 +803,7 @@ func RunCLI(args []string) error {
 
 	case "set-role":
 		if len(rest) == 0 {
-			return fmt.Errorf("usage: gentle-odd profile set-role <role> --model <id> [--effort <level>] [--fallback <m1,m2>] [--profile <name>]")
+			return fmt.Errorf("usage: gentle-odd profile set-role <role> --model <id> [--effort <level>] [--fallback <m1,m2>] [--profile <name>] [--pretty|--json]")
 		}
 		role := rest[0]
 		if !validRoleSet[role] {
@@ -738,7 +814,12 @@ func RunCLI(args []string) error {
 		effort := fs.String("effort", "", "reasoning effort (low|medium|high|xhigh|max)")
 		fallback := fs.String("fallback", "", "comma-separated fallback model ids")
 		profileName := fs.String("profile", "", "target profile (default active)")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		if !validEfforts[*effort] {
@@ -775,20 +856,34 @@ func RunCLI(args []string) error {
 		if err := SaveProfiles(pf); err != nil {
 			return err
 		}
+		if pretty {
+			color := cliout.ColorEnabled(os.Stdout)
+			rows := []cliout.Row{
+				{Label: "Profile", Value: cliout.Style(targetProfile, cliout.Cyan, color)},
+				{Label: "Role", Value: cliout.Style(role, cliout.Rose, color)},
+				{Label: "Routing", Value: formatRoleRouting(cur, color)},
+			}
+			printProfileAction("Role Updated", rows)
+			return nil
+		}
 		return printJSON(map[string]any{"profile": targetProfile, "role": role, "routing": cur})
 
 	case "duplicate":
 		if len(rest) < 2 {
-			return fmt.Errorf("usage: gentle-odd profile duplicate <from> <to>")
+			return fmt.Errorf("usage: gentle-odd profile duplicate <from> <to> [--pretty|--json]")
 		}
-		// Strict parsing BEFORE any mutation: no flags are defined for
-		// duplicate, so any trailing arg (flag or positional) is an error.
+		// Strict parsing BEFORE any mutation: no unexpected trailing args or flags.
 		fs := flag.NewFlagSet("profile duplicate", flag.ContinueOnError)
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest[2:]); err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
 			return fmt.Errorf("usage: gentle-odd profile duplicate <from> <to>: unexpected arguments %v", fs.Args())
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
 		}
 		pf, _, err := LoadProfiles()
 		if err != nil {
@@ -800,20 +895,33 @@ func RunCLI(args []string) error {
 		if err := SaveProfiles(pf); err != nil {
 			return err
 		}
+		if pretty {
+			color := cliout.ColorEnabled(os.Stdout)
+			printProfileAction("Duplicated", []cliout.Row{
+				{Label: "From", Value: rest[0]},
+				{Label: "To", Value: cliout.Style(rest[1], cliout.Cyan, color)},
+			})
+			return nil
+		}
 		return printJSON(map[string]any{"duplicated": rest[1], "from": rest[0]})
 
 	case "rename":
 		if len(rest) < 2 {
-			return fmt.Errorf("usage: gentle-odd profile rename <from> <to> [--cwd <dir>]")
+			return fmt.Errorf("usage: gentle-odd profile rename <from> <to> [--cwd <dir>] [--pretty|--json]")
 		}
 		from, to := rest[0], rest[1]
 		fs := flag.NewFlagSet("profile rename", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory (syncs its profile pin)")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest[2:]); err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
 			return fmt.Errorf("usage: gentle-odd profile rename <from> <to> [--cwd <dir>]: unexpected arguments %v", fs.Args())
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
 		}
 		pf, _, err := LoadProfiles()
 		if err != nil {
@@ -826,20 +934,34 @@ func RunCLI(args []string) error {
 			return err
 		}
 		SyncRepoPinOnRename(resolveCWD(*cwd), from, to)
+		if pretty {
+			color := cliout.ColorEnabled(os.Stdout)
+			printProfileAction("Renamed", []cliout.Row{
+				{Label: "From", Value: from},
+				{Label: "To", Value: cliout.Style(to, cliout.Cyan, color)},
+				{Label: "Active", Value: cliout.Style(pf.Active, cliout.Cyan, color)},
+			})
+			return nil
+		}
 		return printJSON(map[string]any{"renamed": to, "from": from, "active": pf.Active})
 
 	case "delete":
 		if len(rest) == 0 {
-			return fmt.Errorf("usage: gentle-odd profile delete <name> [--cwd <dir>]")
+			return fmt.Errorf("usage: gentle-odd profile delete <name> [--cwd <dir>] [--pretty|--json]")
 		}
 		name := rest[0]
 		fs := flag.NewFlagSet("profile delete", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory (clears its pin if it names the profile)")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
 			return fmt.Errorf("usage: gentle-odd profile delete <name> [--cwd <dir>]: unexpected arguments %v", fs.Args())
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
 		}
 		pf, _, err := LoadProfiles()
 		if err != nil {
@@ -852,20 +974,33 @@ func RunCLI(args []string) error {
 			return err
 		}
 		SyncRepoPinOnDelete(resolveCWD(*cwd), name)
+		if pretty {
+			color := cliout.ColorEnabled(os.Stdout)
+			printProfileAction("Deleted", []cliout.Row{
+				{Label: "Deleted", Value: name},
+				{Label: "Active", Value: cliout.Style(pf.Active, cliout.Cyan, color)},
+			})
+			return nil
+		}
 		return printJSON(map[string]any{"deleted": name, "active": pf.Active})
 
 	case "export":
 		if len(rest) == 0 {
-			return fmt.Errorf("usage: gentle-odd profile export <name> [--out <file>]")
+			return fmt.Errorf("usage: gentle-odd profile export <name> [--out <file>] [--pretty|--json]")
 		}
 		name := rest[0]
 		fs := flag.NewFlagSet("profile export", flag.ContinueOnError)
 		outFile := fs.String("out", "", "write payload to file instead of stdout")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
 			return fmt.Errorf("unexpected profile export arguments: %v", fs.Args())
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
 		}
 		outSet := false
 		fs.Visit(func(f *flag.Flag) {
@@ -898,8 +1033,17 @@ func RunCLI(args []string) error {
 			if err := os.WriteFile(*outFile, data, 0o644); err != nil {
 				return err
 			}
+			if pretty {
+				color := cliout.ColorEnabled(os.Stdout)
+				printProfileAction("Export", []cliout.Row{
+					{Label: "Profile", Value: cliout.Style(name, cliout.Cyan, color)},
+					{Label: "Out", Value: cliout.Style(*outFile, cliout.Cyan, color)},
+				})
+				return nil
+			}
 			return printJSON(map[string]any{"exported": name, "out": *outFile})
 		}
+		// Stdout export always emits raw JSON regardless of TTY or GENTLE_ODD_OUTPUT.
 		return printJSON(payload)
 
 	case "import":
@@ -907,11 +1051,16 @@ func RunCLI(args []string) error {
 		inFile := fs.String("in", "", "profile export JSON file")
 		nameOverride := fs.String("name", "", "import under this name instead of the payload name")
 		force := fs.Bool("force", false, "overwrite an existing profile with the same name")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
 			return fmt.Errorf("unexpected profile import arguments: %v", fs.Args())
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
 		}
 		nameSet := false
 		fs.Visit(func(f *flag.Flag) {
@@ -920,7 +1069,7 @@ func RunCLI(args []string) error {
 			}
 		})
 		if strings.TrimSpace(*inFile) == "" {
-			return fmt.Errorf("usage: gentle-odd profile import --in <file> [--name <override>] [--force]")
+			return fmt.Errorf("usage: gentle-odd profile import --in <file> [--name <override>] [--force] [--pretty|--json]")
 		}
 		data, err := os.ReadFile(*inFile)
 		if err != nil {
@@ -960,6 +1109,14 @@ func RunCLI(args []string) error {
 		if err := SaveProfiles(pf); err != nil {
 			return err
 		}
+		if pretty {
+			color := cliout.ColorEnabled(os.Stdout)
+			printProfileAction("Imported", []cliout.Row{
+				{Label: "Profile", Value: cliout.Style(target, cliout.Cyan, color)},
+				{Label: "Forced", Value: fmt.Sprintf("%v", *force && exists)},
+			})
+			return nil
+		}
 		return printJSON(map[string]any{"imported": target, "forced": *force && exists})
 
 	default:
@@ -971,17 +1128,26 @@ func runModeCLI(args []string) error {
 	if len(args) == 0 || args[0] == "status" {
 		fs := flag.NewFlagSet("profile mode status", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "workspace directory")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if len(args) > 0 {
 			if err := fs.Parse(args[1:]); err != nil {
 				return err
 			}
 		}
-		return printJSON(ResolveEffectiveMode(resolveCWD(*cwd)))
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
+		}
+		m := ResolveEffectiveMode(resolveCWD(*cwd))
+		if pretty {
+			printOrchestratorMode(m)
+			return nil
+		}
+		return printJSON(m)
 	}
 	if args[0] == "set" {
 		if len(args) < 2 {
-			return fmt.Errorf("usage: gentle-odd profile mode set <organic|full-delegation> [--scope profile|repo] [--cwd <dir>]")
+			return fmt.Errorf("usage: gentle-odd profile mode set <organic|full-delegation> [--scope profile|repo] [--cwd <dir>] [--pretty|--json]")
 		}
 		mode := args[1]
 		if mode != ModeOrganic && mode != ModeFullDelegation {
@@ -990,7 +1156,12 @@ func runModeCLI(args []string) error {
 		fs := flag.NewFlagSet("profile mode set", flag.ContinueOnError)
 		scope := fs.String("scope", "profile", "scope: profile or repo")
 		cwd := fs.String("cwd", "", "workspace directory")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		dir := resolveCWD(*cwd)
@@ -1004,7 +1175,12 @@ func runModeCLI(args []string) error {
 			if err := writeJSONAtomic(target, repoModeFile{Mode: mode}); err != nil {
 				return err
 			}
-			return printJSON(ResolveEffectiveMode(dir))
+			m := ResolveEffectiveMode(dir)
+			if pretty {
+				printOrchestratorMode(m)
+				return nil
+			}
+			return printJSON(m)
 		case "profile":
 			profileName, _, pf, err := ResolveEffectiveProfile(dir)
 			if err != nil {
@@ -1014,7 +1190,12 @@ func runModeCLI(args []string) error {
 			if err := SaveProfiles(pf); err != nil {
 				return err
 			}
-			return printJSON(ResolveEffectiveMode(dir))
+			m := ResolveEffectiveMode(dir)
+			if pretty {
+				printOrchestratorMode(m)
+				return nil
+			}
+			return printJSON(m)
 		default:
 			return fmt.Errorf("invalid scope %q (use profile or repo)", *scope)
 		}
@@ -1034,4 +1215,102 @@ func printJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func formatRoleRouting(cfg RoleRouting, color bool) string {
+	model := cfg.Model
+	if model == "" {
+		model = "(inherit)"
+	}
+	effort := cfg.Effort
+	if effort == "" {
+		effort = "default"
+	}
+	val := cliout.Style(model, cliout.Cyan, color) + " " + cliout.Style("("+effort+")", cliout.Dim, color)
+	if len(cfg.Fallbacks) > 0 {
+		val += cliout.Style(" · fallback: "+strings.Join(cfg.Fallbacks, " → "), cliout.Dim, color)
+	}
+	return val
+}
+
+func printProfileAction(action string, rows []cliout.Row) {
+	color := cliout.ColorEnabled(os.Stdout)
+	fmt.Print(cliout.RenderBox("Gentle ODD · Profile "+action, [][]cliout.Row{rows}, color))
+}
+
+func printOrchestratorMode(m ResolvedMode) {
+	color := cliout.ColorEnabled(os.Stdout)
+	modeStyled := cliout.StatusBadge("on", color)
+	if m.Mode == ModeFullDelegation {
+		modeStyled = cliout.Style(m.Mode, cliout.Amber, color)
+	} else {
+		modeStyled = cliout.Style(m.Mode, cliout.Green, color)
+	}
+	rows := []cliout.Row{
+		{Label: "Mode", Value: modeStyled},
+		{Label: "Source", Value: cliout.Style(m.Source, cliout.Dim, color)},
+		{Label: "Profile", Value: cliout.Style(m.Profile, cliout.Cyan, color)},
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · Orchestrator Mode", [][]cliout.Row{rows}, color))
+}
+
+func printProfileList(pf *ProfilesFile, names []string) {
+	color := cliout.ColorEnabled(os.Stdout)
+	activeMode := ModeOrganic
+	if wf, ok := pf.Workflow[pf.Active]; ok && wf.OrchestratorMode != "" {
+		activeMode = wf.OrchestratorMode
+	}
+	modeColor := cliout.Green
+	if activeMode == ModeFullDelegation {
+		modeColor = cliout.Amber
+	}
+	sec1 := []cliout.Row{
+		{Label: "Active", Value: cliout.Style(pf.Active, cliout.Cyan, color)},
+		{Label: "Mode", Value: cliout.Style(activeMode, modeColor, color)},
+	}
+	var lines []string
+	for _, n := range names {
+		m := ModeOrganic
+		if wf, ok := pf.Workflow[n]; ok && wf.OrchestratorMode != "" {
+			m = wf.OrchestratorMode
+		}
+		if n == pf.Active {
+			lines = append(lines, cliout.Style("* "+n, cliout.Green, color)+" "+cliout.Style("("+m+")", cliout.Dim, color))
+		} else {
+			lines = append(lines, "  "+n+" "+cliout.Style("("+m+")", cliout.Dim, color))
+		}
+	}
+	sec2 := []cliout.Row{
+		{Label: "Profiles", Value: strings.Join(lines, "\n")},
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · Profiles", [][]cliout.Row{sec1, sec2}, color))
+}
+
+func printProfileShow(name, src string, mode ResolvedMode, roles map[string]RoleRouting) {
+	color := cliout.ColorEnabled(os.Stdout)
+	modeColor := cliout.Green
+	if mode.Mode == ModeFullDelegation {
+		modeColor = cliout.Amber
+	}
+	sec1 := []cliout.Row{
+		{Label: "Profile", Value: cliout.Style(name, cliout.Cyan, color) + " " + cliout.Style("("+src+")", cliout.Dim, color)},
+		{Label: "Mode", Value: cliout.Style(mode.Mode, modeColor, color) + " " + cliout.Style("("+mode.Source+")", cliout.Dim, color)},
+	}
+	var sec2 []cliout.Row
+	seen := map[string]bool{}
+	for _, r := range ValidRoles {
+		seen[r] = true
+		sec2 = append(sec2, cliout.Row{Label: r, Value: formatRoleRouting(roles[r], color)})
+	}
+	var extras []string
+	for r := range roles {
+		if !seen[r] {
+			extras = append(extras, r)
+		}
+	}
+	sort.Strings(extras)
+	for _, r := range extras {
+		sec2 = append(sec2, cliout.Row{Label: r, Value: formatRoleRouting(roles[r], color)})
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · Active Profile", [][]cliout.Row{sec1, sec2}, color))
 }

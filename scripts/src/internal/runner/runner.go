@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"gentle-odd/internal/cliout"
 	"gentle-odd/internal/guard"
 	"gentle-odd/internal/profiles"
 )
@@ -582,6 +583,20 @@ func RunCLI(args []string) error {
 		return nil
 
 	case "roles":
+		fs := flag.NewFlagSet("agent roles", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "workspace directory")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
+		}
+		if pretty {
+			printAgentRoles(*cwd)
+			return nil
+		}
 		var out []map[string]any
 		for _, r := range profiles.ValidRoles {
 			kind := "verify"
@@ -606,8 +621,12 @@ func RunCLI(args []string) error {
 		timeoutSec := fs.Int("timeout", 600, "timeout in seconds")
 		var surfaces stringList
 		fs.Var(&surfaces, "surface", "allowed edit surface (repeatable; required for writers)")
-		_ = fs.Bool("json", true, "json output")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		spec := TaskSpec{
@@ -621,15 +640,24 @@ func RunCLI(args []string) error {
 			JSONSchema: *schema,
 			TimeoutSec: *timeoutSec,
 		}
-		res, err := RunTask(context.Background(), spec)
-		_ = encodeJSON(res)
-		return err
+		res, runErr := RunTask(context.Background(), spec)
+		if pretty {
+			printAgentRun(res)
+		} else {
+			_ = encodeJSON(res)
+		}
+		return runErr
 
 	case "run-parallel":
 		fs := flag.NewFlagSet("agent run-parallel", flag.ContinueOnError)
 		specPath := fs.String("spec", "", "JSON file with array of task specs")
 		maxConc := fs.Int("concurrency", 4, "max concurrent children")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
 			return err
 		}
 		if strings.TrimSpace(*specPath) == "" {
@@ -643,9 +671,13 @@ func RunCLI(args []string) error {
 		if err := json.Unmarshal(data, &specs); err != nil {
 			return fmt.Errorf("parse spec file: %w", err)
 		}
-		results, err := RunParallel(context.Background(), specs, *maxConc)
-		_ = encodeJSON(map[string]any{"results": results})
-		return err
+		results, runErr := RunParallel(context.Background(), specs, *maxConc)
+		if pretty {
+			printAgentParallel(results)
+		} else {
+			_ = encodeJSON(map[string]any{"results": results})
+		}
+		return runErr
 
 	default:
 		return fmt.Errorf("unknown agent subcommand %q", sub)
@@ -656,4 +688,128 @@ func encodeJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func roleKind(role string) string {
+	if ReadOnlyRoles[role] {
+		return "read-only"
+	}
+	if WriterRoles[role] {
+		return "writer"
+	}
+	return "verify"
+}
+
+func printAgentRoles(cwd string) {
+	color := cliout.ColorEnabled(os.Stdout)
+	if strings.TrimSpace(cwd) == "" {
+		cwd, _ = os.Getwd()
+	}
+	rows := make([]cliout.Row, 0, len(profiles.ValidRoles))
+	for _, r := range profiles.ValidRoles {
+		resolved, err := profiles.ResolveRole(cwd, r, "", "")
+		if err != nil {
+			rows = append(rows, cliout.Row{Label: r, Value: roleKind(r)})
+			continue
+		}
+		model := resolved.Model
+		if model == "" {
+			model = "(inherit)"
+		}
+		effort := resolved.Effort
+		if effort == "" {
+			effort = "default"
+		}
+		val := cliout.Style(model, cliout.Cyan, color) + " " +
+			cliout.Style("("+effort+" · "+roleKind(r)+")", cliout.Dim, color)
+		if len(resolved.Fallbacks) > 0 {
+			val += cliout.Style(" · fallback: "+strings.Join(resolved.Fallbacks, " → "), cliout.Dim, color)
+		}
+		rows = append(rows, cliout.Row{Label: r, Value: val})
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · Agent Roles", [][]cliout.Row{rows}, color))
+}
+
+func previewOutput(s string, maxChars int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "(empty)"
+	}
+	runes := []rune(s)
+	if len(runes) <= maxChars {
+		return s
+	}
+	return string(runes[:maxChars-1]) + "…"
+}
+
+func printAgentRun(res RunResult) {
+	color := cliout.ColorEnabled(os.Stdout)
+	model := res.Model
+	if model == "" {
+		model = "(unset)"
+	}
+	effort := res.Effort
+	if effort == "" {
+		effort = "default"
+	}
+	fmt.Println(cliout.FormatDelegationHeader(res.Role, model, effort, color))
+
+	statusBadge := cliout.StatusBadge("ok", color)
+	if res.ExitCode != 0 || res.Error != "" {
+		statusBadge = cliout.StatusBadge("failed", color)
+	}
+	modelVal := cliout.Style(model, cliout.Cyan, color) + " " + cliout.Style("("+effort+")", cliout.Dim, color)
+	if res.FallbackUsed {
+		modelVal += " " + cliout.Style("[fallback]", cliout.Amber, color)
+	}
+	rows := []cliout.Row{
+		{Label: "Role", Value: cliout.Style(res.Role, cliout.Rose, color)},
+		{Label: "Model", Value: modelVal},
+		{Label: "Status", Value: fmt.Sprintf("%s (exit %d)", statusBadge, res.ExitCode)},
+		{Label: "Duration", Value: fmt.Sprintf("%d ms", res.DurationMs)},
+		{Label: "Output", Value: previewOutput(res.Output, 300)},
+	}
+	if res.Error != "" {
+		rows = append(rows, cliout.Row{Label: "Error", Value: cliout.Style(res.Error, cliout.Red, color)})
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · Agent Run", [][]cliout.Row{rows}, color))
+}
+
+func printAgentParallel(results []RunResult) {
+	color := cliout.ColorEnabled(os.Stdout)
+	rows := make([]cliout.Row, 0, len(results))
+	for i, res := range results {
+		model := res.Model
+		if model == "" {
+			model = "(unset)"
+		}
+		effort := res.Effort
+		if effort == "" {
+			effort = "default"
+		}
+		fmt.Println(cliout.FormatDelegationHeader(res.Role, model, effort, color))
+
+		label := res.Role
+		if res.ID != "" {
+			label = res.ID + " (" + res.Role + ")"
+		}
+		if label == "" {
+			label = fmt.Sprintf("task-%d", i+1)
+		}
+		statusBadge := cliout.StatusBadge("ok", color)
+		if res.ExitCode != 0 || res.Error != "" {
+			statusBadge = cliout.StatusBadge("failed", color)
+		}
+		val := fmt.Sprintf("%s · %s · exit %d · %d ms",
+			statusBadge,
+			cliout.Style(model, cliout.Cyan, color),
+			res.ExitCode,
+			res.DurationMs,
+		)
+		if res.Error != "" {
+			val += "\n" + cliout.Style(res.Error, cliout.Red, color)
+		}
+		rows = append(rows, cliout.Row{Label: label, Value: val})
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · Parallel Run", [][]cliout.Row{rows}, color))
 }

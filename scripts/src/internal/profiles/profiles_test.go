@@ -411,3 +411,132 @@ func TestGlobalStateDirIgnoresPluginData(t *testing.T) {
 		t.Fatalf("GlobalStateDir() must ignore PLUGIN_DATA so hooks and CLI/TUI share state: got %q, want %q", got, want)
 	}
 }
+
+func captureStdoutProfiles(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+
+	runErr := fn()
+	_ = w.Close()
+	var buf [64 * 1024]byte
+	var out strings.Builder
+	for {
+		n, rErr := r.Read(buf[:])
+		if n > 0 {
+			out.Write(buf[:n])
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	_ = r.Close()
+	return out.String(), runErr
+}
+
+func TestProfileCLIOutputFormatting(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv("GENTLE_ODD_OUTPUT", "")
+	t.Setenv("GENTLE_ODD_COLOR", "")
+	t.Setenv("NO_COLOR", "1")
+	repo := initTestRepo(t)
+
+	// Default non-TTY `profile show` emits valid JSON.
+	rawShow, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"show", "--cwd", repo})
+	})
+	if err != nil {
+		t.Fatalf("profile show json failed: %v", err)
+	}
+	var showPayload map[string]any
+	if err := json.Unmarshal([]byte(rawShow), &showPayload); err != nil {
+		t.Fatalf("expected valid JSON from default piped profile show, got %v\n%s", err, rawShow)
+	}
+
+	// `profile show --pretty` renders Design-B box.
+	prettyShow, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"show", "--cwd", repo, "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("profile show --pretty failed: %v", err)
+	}
+	for _, want := range []string{"╭─ Gentle ODD · Active Profile", "gentle-ai-worker", "organic"} {
+		if !strings.Contains(prettyShow, want) {
+			t.Fatalf("profile show --pretty missing %q:\n%s", want, prettyShow)
+		}
+	}
+
+	// `profile create` and `profile use` with --pretty.
+	prettyCreate, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"create", "dev", "--mode", ModeFullDelegation, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyCreate, "╭─ Gentle ODD · Profile") || !strings.Contains(prettyCreate, "dev") {
+		t.Fatalf("profile create --pretty unexpected: err=%v\n%s", err, prettyCreate)
+	}
+	prettyUse, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"use", "dev", "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyUse, "╭─ Gentle ODD · Profile") || !strings.Contains(prettyUse, "dev") {
+		t.Fatalf("profile use --pretty unexpected: err=%v\n%s", err, prettyUse)
+	}
+
+	// `profile list --pretty` marks active profile with `*`.
+	prettyList, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"list", "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyList, "╭─ Gentle ODD · Profiles") || !strings.Contains(prettyList, "* dev") {
+		t.Fatalf("profile list --pretty unexpected: err=%v\n%s", err, prettyList)
+	}
+
+	// `profile mode status --pretty`.
+	prettyMode, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"mode", "status", "--cwd", repo, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyMode, "╭─ Gentle ODD · Orchestrator Mode") {
+		t.Fatalf("profile mode status --pretty unexpected: err=%v\n%s", err, prettyMode)
+	}
+
+	// Conflict `--json --pretty` must fail without mutating profiles.json.
+	before, err := os.ReadFile(profilesPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RunCLI([]string{"create", "bad-conflict", "--json", "--pretty"}); err == nil || !strings.Contains(err.Error(), "cannot combine --json and --pretty") {
+		t.Fatalf("expected conflict error on create --json --pretty, got %v", err)
+	}
+	after, err := os.ReadFile(profilesPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("conflicting flags must not mutate profiles.json")
+	}
+
+	// `profile export` to stdout must ALWAYS stay valid JSON even with GENTLE_ODD_OUTPUT=pretty.
+	t.Setenv("GENTLE_ODD_OUTPUT", "pretty")
+	rawExport, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"export", "dev"})
+	})
+	if err != nil {
+		t.Fatalf("profile export stdout failed: %v", err)
+	}
+	var exp ProfileExportPayload
+	if err := json.Unmarshal([]byte(rawExport), &exp); err != nil || exp.Name != "dev" {
+		t.Fatalf("profile export stdout must remain valid JSON even when GENTLE_ODD_OUTPUT=pretty: err=%v\n%s", err, rawExport)
+	}
+
+	// `profile export --out <file> --pretty` renders confirmation box.
+	outFile := filepath.Join(t.TempDir(), "dev.json")
+	prettyExport, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"export", "dev", "--out", outFile, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyExport, "╭─ Gentle ODD · Profile") || !strings.Contains(prettyExport, "dev.json") {
+		t.Fatalf("profile export --out --pretty unexpected: err=%v\n%s", err, prettyExport)
+	}
+}
