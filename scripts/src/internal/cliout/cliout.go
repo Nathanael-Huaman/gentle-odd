@@ -47,13 +47,13 @@ func IsTerminal(f *os.File) bool {
 // ColorEnabled reports whether ANSI colors should be emitted for f.
 func ColorEnabled(f *os.File) bool {
 	override := strings.ToLower(strings.TrimSpace(os.Getenv("GENTLE_ODD_COLOR")))
-	if override == "never" || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+	if override == "never" || os.Getenv("NO_COLOR") != "" {
 		return false
 	}
 	if override == "always" {
 		return true
 	}
-	return IsTerminal(f)
+	return os.Getenv("TERM") != "dumb" && IsTerminal(f)
 }
 
 // RegisterOutputFlags registers --json (default true for backward-compatible flag
@@ -92,7 +92,10 @@ func WantPrettyWith(fs *flag.FlagSet, prettyFlag bool, out *os.File) bool {
 	if jsonVisited {
 		return !jsonVal
 	}
-	if (prettyVisited && prettyVal) || prettyFlag {
+	if prettyVisited {
+		return prettyVal
+	}
+	if prettyFlag {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("GENTLE_ODD_OUTPUT"))) {
@@ -112,14 +115,18 @@ func ResolveMode(fs *flag.FlagSet, prettyFlag bool) (bool, error) {
 // ResolveModeWith resolves output mode for out, rejecting conflicting --json and --pretty.
 func ResolveModeWith(fs *flag.FlagSet, prettyFlag bool, out *os.File) (bool, error) {
 	jsonVisited, jsonVal, prettyVisited, prettyVal := inspectOutputFlags(fs, prettyFlag)
-	if jsonVisited && jsonVal && ((prettyVisited && prettyVal) || prettyFlag) {
+	if jsonVisited && prettyVisited && jsonVal == prettyVal {
+		return false, fmt.Errorf("cannot combine --json and --pretty")
+	}
+	if jsonVisited && jsonVal && prettyFlag {
 		return false, fmt.Errorf("cannot combine --json and --pretty")
 	}
 	return WantPrettyWith(fs, prettyFlag, out), nil
 }
 
-// Style wraps text in ansi + Reset when color is true and ansi is non-empty.
+// Style wraps sanitized text in ansi + Reset when color is true and ansi is non-empty.
 func Style(text, ansi string, color bool) string {
+	text = SanitizeText(text)
 	if !color || ansi == "" || text == "" {
 		return text
 	}
@@ -128,6 +135,7 @@ func Style(text, ansi string, color bool) string {
 
 // StatusBadge colors known status tokens according to the Gentle ODD palette.
 func StatusBadge(status string, color bool) string {
+	status = sanitizeSingleLine(status)
 	if !color || status == "" {
 		return status
 	}
@@ -146,6 +154,9 @@ func StatusBadge(status string, color bool) string {
 // FormatDelegationHeader returns a single-line delegation banner:
 // → Delegating · <role> · <model> · <effort>
 func FormatDelegationHeader(role, model, effort string, color bool) string {
+	role = sanitizeSingleLine(role)
+	model = sanitizeSingleLine(model)
+	effort = sanitizeSingleLine(effort)
 	parts := make([]string, 0, 4)
 	if color {
 		parts = append(parts, Pink+"→ Delegating"+Reset)
@@ -209,11 +220,135 @@ func csiSeqLen(s string) int {
 		return 0
 	}
 	for i := 2; i < len(s); i++ {
-		if s[i] >= 0x40 && s[i] <= 0x7e {
+		b := s[i]
+		if b >= 0x40 && b <= 0x7e {
 			return i + 1
+		}
+		if b < 0x20 || b > 0x3f {
+			return 2
 		}
 	}
 	return len(s)
+}
+
+func isSGRSeq(seq string) bool {
+	if len(seq) < 3 || seq[0] != 0x1b || seq[1] != '[' || seq[len(seq)-1] != 'm' {
+		return false
+	}
+	for i := 2; i < len(seq)-1; i++ {
+		if seq[i] < 0x30 || seq[i] > 0x3f {
+			return false
+		}
+	}
+	return true
+}
+
+func oscOrStringSeqLen(s string) int {
+	if len(s) < 2 || s[0] != 0x1b {
+		return 0
+	}
+	switch s[1] {
+	case ']', 'P', '_', '^', 'X':
+		for j := 2; j < len(s); j++ {
+			if s[j] == 0x07 {
+				return j + 1
+			}
+			if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+				return j + 2
+			}
+			if s[j] == 0xc2 && j+1 < len(s) && s[j+1] == 0x9c {
+				return j + 2
+			}
+		}
+		return len(s)
+	default:
+		return 0
+	}
+}
+
+func isDisallowedControlRune(r rune) bool {
+	if r == '\n' {
+		return false
+	}
+	if r >= 0x00 && r <= 0x1f {
+		return true
+	}
+	if r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return true
+	}
+	if r == 0x200e || r == 0x200f {
+		return true
+	}
+	if r >= 0x202a && r <= 0x202e {
+		return true
+	}
+	if r >= 0x2066 && r <= 0x2069 {
+		return true
+	}
+	return false
+}
+
+func sanitizeTerminal(s string, keepSGR bool) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			if seqLen := csiSeqLen(s[i:]); seqLen > 0 {
+				if keepSGR && isSGRSeq(s[i:i+seqLen]) {
+					b.WriteString(s[i : i+seqLen])
+				}
+				i += seqLen
+				continue
+			}
+			if seqLen := oscOrStringSeqLen(s[i:]); seqLen > 0 {
+				i += seqLen
+				continue
+			}
+			i++
+			continue
+		}
+		if s[i] == '\r' {
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			b.WriteByte('\n')
+			continue
+		}
+		if s[i] == '\t' {
+			b.WriteByte(' ')
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i += size
+			continue
+		}
+		if isDisallowedControlRune(r) {
+			i += size
+			continue
+		}
+		b.WriteRune(r)
+		i += size
+	}
+	return b.String()
+}
+
+// SanitizeText strips all ANSI/VT escape sequences (CSI, OSC, DCS/APC/PM/SOS,
+// lone ESC), normalizes CR/CRLF to LF and tabs to spaces, and removes C0/C1
+// control characters and Unicode BiDi override controls.
+func SanitizeText(s string) string {
+	return sanitizeTerminal(s, false)
+}
+
+func sanitizeSingleLine(s string) string {
+	return strings.ReplaceAll(SanitizeText(s), "\n", " ")
+}
+
+func sanitizeBoxPreserveSGR(s string) string {
+	return sanitizeTerminal(s, true)
 }
 
 type ansiAtom struct {
@@ -379,12 +514,20 @@ func splitAndWrapValue(val string, maxW int) []string {
 // RenderBox renders a Design-B Unicode table box with sections separated by
 // horizontal dividers, accurate ANSI-aware alignment, and clean multiline wrapping.
 func RenderBox(title string, sections [][]Row, color bool) string {
-	// Filter empty sections.
+	// Filter empty sections and apply defense-in-depth sanitization.
 	nonEmpty := make([][]Row, 0, len(sections))
 	for _, sec := range sections {
-		if len(sec) > 0 {
-			nonEmpty = append(nonEmpty, sec)
+		if len(sec) == 0 {
+			continue
 		}
+		cleanSec := make([]Row, len(sec))
+		for i, r := range sec {
+			cleanSec[i] = Row{
+				Label: sanitizeSingleLine(r.Label),
+				Value: sanitizeBoxPreserveSGR(r.Value),
+			}
+		}
+		nonEmpty = append(nonEmpty, cleanSec)
 	}
 
 	labelW := 0
@@ -394,9 +537,8 @@ func RenderBox(title string, sections [][]Row, color bool) string {
 			if lw := VisibleLen(r.Label); lw > labelW {
 				labelW = lw
 			}
-			normalized := strings.ReplaceAll(r.Value, "\r\n", "\n")
-			for _, ln := range strings.Split(normalized, "\n") {
-				if vw := VisibleLen(strings.ReplaceAll(ln, "\t", "  ")); vw > maxValW {
+			for _, ln := range strings.Split(r.Value, "\n") {
+				if vw := VisibleLen(ln); vw > maxValW {
 					maxValW = vw
 				}
 			}
@@ -415,7 +557,7 @@ func RenderBox(title string, sections [][]Row, color bool) string {
 	if totalW > maxBoxWidth {
 		totalW = maxBoxWidth
 	}
-	titlePlain := StripANSI(title)
+	titlePlain := sanitizeSingleLine(title)
 	if titlePlain != "" {
 		minTitleBox := VisibleLen(titlePlain) + 6
 		if totalW < minTitleBox {

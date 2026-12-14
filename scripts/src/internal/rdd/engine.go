@@ -1215,9 +1215,22 @@ func runBackendCLI(rest []string) error {
 			if fs.NArg() > 0 {
 				return fmt.Errorf("usage: gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <dir>] [--pretty|--json]")
 			}
+			var prettyTail, prettyTailVal bool
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "pretty" {
+					prettyTail = true
+					prettyTailVal = strings.EqualFold(strings.TrimSpace(f.Value.String()), "true")
+				}
+			})
 			pretty2, err2 := cliout.ResolveMode(fs, *prettyFlag)
 			if err2 != nil {
 				return err2
+			}
+			if jsonBeforeTail && prettyTail && jsonBeforeTailVal == prettyTailVal {
+				return fmt.Errorf("cannot combine --json and --pretty")
+			}
+			if jsonBeforeTail && prettyTail && jsonBeforeTailVal == prettyTailVal {
+				return fmt.Errorf("cannot combine --json and --pretty")
 			}
 			if jsonBeforeTail && jsonBeforeTailVal && *prettyFlag {
 				return fmt.Errorf("cannot combine --json and --pretty")
@@ -1228,7 +1241,7 @@ func runBackendCLI(rest []string) error {
 					jsonTail = true
 				}
 			})
-			if jsonTail || *prettyFlag {
+			if jsonTail || prettyTail || *prettyFlag {
 				pretty = pretty2
 			}
 		}
@@ -1260,7 +1273,7 @@ func encodeJSON(v any) error {
 }
 
 func shortRef(s string) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(cliout.SanitizeText(s))
 	if len(s) > 12 {
 		return s[:12]
 	}
@@ -1268,6 +1281,14 @@ func shortRef(s string) string {
 		return "-"
 	}
 	return s
+}
+
+func sanitizeSlice(items []string) []string {
+	out := make([]string, len(items))
+	for i, item := range items {
+		out[i] = cliout.SanitizeText(item)
+	}
+	return out
 }
 
 func scopeLabel(committedOnly bool) string {
@@ -1280,14 +1301,14 @@ func scopeLabel(committedOnly bool) string {
 func appendForecastRows(rows []cliout.Row, fc *Forecast, cf *CostForecast, stopReason string, stopCont *StopContinuation, stopDetail string, slots []PendingSlot, color bool) []cliout.Row {
 	if vf := fc.Visible(); vf != nil && !vf.IsEmpty() {
 		var parts []string
-		if vf.Action != "" {
-			parts = append(parts, vf.Action)
+		if act := cliout.SanitizeText(vf.Action); act != "" {
+			parts = append(parts, act)
 		}
-		if vf.ReasonCode != "" {
-			parts = append(parts, "("+vf.ReasonCode+")")
+		if rc := cliout.SanitizeText(vf.ReasonCode); rc != "" {
+			parts = append(parts, "("+rc+")")
 		}
-		if vf.Horizon != "" {
-			parts = append(parts, "horizon="+vf.Horizon)
+		if h := cliout.SanitizeText(vf.Horizon); h != "" {
+			parts = append(parts, "horizon="+h)
 		}
 		if len(vf.Steps) > 0 {
 			parts = append(parts, fmt.Sprintf("%d steps", len(vf.Steps)))
@@ -1296,23 +1317,23 @@ func appendForecastRows(rows []cliout.Row, fc *Forecast, cf *CostForecast, stopR
 	}
 	if cf != nil && !cf.IsEmpty() {
 		var parts []string
-		if cf.Transport != "" {
-			parts = append(parts, cf.Transport)
+		if tr := cliout.SanitizeText(cf.Transport); tr != "" {
+			parts = append(parts, tr)
 		}
 		if cf.ModelRuns > 0 {
 			parts = append(parts, fmt.Sprintf("%d runs", cf.ModelRuns))
 		}
 		if len(cf.Lenses) > 0 {
-			parts = append(parts, strings.Join(cf.Lenses, ", "))
+			parts = append(parts, strings.Join(sanitizeSlice(cf.Lenses), ", "))
 		}
 		rows = append(rows, cliout.Row{Label: "Cost", Value: strings.Join(parts, " · ")})
 	}
-	if stopReason != "" {
-		val := cliout.StatusBadge(stopReason, color)
-		if stopDetail != "" {
-			val += " — " + stopDetail
+	if cleanStopReason := cliout.SanitizeText(stopReason); cleanStopReason != "" {
+		val := cliout.StatusBadge(cleanStopReason, color)
+		if cleanDetail := cliout.SanitizeText(stopDetail); cleanDetail != "" {
+			val += " — " + cleanDetail
 		}
-		if stopCont != nil && stopCont.Command != "" {
+		if stopCont != nil && strings.TrimSpace(stopCont.Command) != "" {
 			val += "\nnext: " + cliout.Style(stopCont.Command, cliout.Cyan, color)
 		}
 		rows = append(rows, cliout.Row{Label: "Stop", Value: val})
@@ -1320,7 +1341,7 @@ func appendForecastRows(rows []cliout.Row, fc *Forecast, cf *CostForecast, stopR
 	if len(slots) > 0 {
 		names := make([]string, 0, len(slots))
 		for _, s := range slots {
-			names = append(names, firstNonEmpty(s.Role, s.Lens, s.Name))
+			names = append(names, cliout.SanitizeText(firstNonEmpty(s.Role, s.Lens, s.Name)))
 		}
 		rows = append(rows, cliout.Row{Label: "Pending Slots", Value: cliout.Style(strings.Join(names, ", "), cliout.Amber, color)})
 	}
@@ -1345,25 +1366,25 @@ func printRDDBackend(st RDDBackendState) {
 		avail = "blocked"
 	}
 	sec := []cliout.Row{
-		{Label: "Effective", Value: cliout.Style(st.Effective, cliout.Cyan, color) + " " + cliout.Style("(configured: "+st.Configured+", "+st.Source+")", cliout.Dim, color)},
+		{Label: "Effective", Value: cliout.Style(st.Effective, cliout.Cyan, color) + " " + cliout.Style("(configured: "+cliout.SanitizeText(st.Configured)+", "+cliout.SanitizeText(st.Source)+")", cliout.Dim, color)},
 		{Label: "Status", Value: cliout.StatusBadge(avail, color)},
 	}
 	if st.Binary != "" {
 		binVal := cliout.Style(st.Binary, cliout.Cyan, color)
 		if st.GentleAIVersion != "" {
-			binVal += " " + cliout.Style("v"+st.GentleAIVersion, cliout.Dim, color)
+			binVal += " " + cliout.Style("v"+cliout.SanitizeText(st.GentleAIVersion), cliout.Dim, color)
 		}
 		sec = append(sec, cliout.Row{Label: "Binary", Value: binVal})
 	}
-	if st.Reason != "" {
-		sec = append(sec, cliout.Row{Label: "Reason", Value: st.Reason})
+	if cleanReason := cliout.SanitizeText(st.Reason); cleanReason != "" {
+		sec = append(sec, cliout.Row{Label: "Reason", Value: cleanReason})
 	}
 	fmt.Print(cliout.RenderBox("Gentle ODD · RDD Backend", [][]cliout.Row{sec}, color))
 }
 
 func printRDDStatus(rep *StatusReport) {
 	color := cliout.ColorEnabled(os.Stdout)
-	branch := rep.Branch
+	branch := cliout.SanitizeText(rep.Branch)
 	if branch == "" {
 		branch = "(detached)"
 	}
@@ -1380,7 +1401,7 @@ func printRDDStatus(rep *StatusReport) {
 	}
 	sec1 := []cliout.Row{
 		{Label: "Branch", Value: branchVal},
-		{Label: "Mode", Value: cliout.StatusBadge(rep.Mode.Mode, color) + " " + cliout.Style("("+rep.Mode.Source+")", cliout.Dim, color) + " · backend: " + cliout.Style(backendName, cliout.Cyan, color)},
+		{Label: "Mode", Value: cliout.StatusBadge(rep.Mode.Mode, color) + " " + cliout.Style("("+cliout.SanitizeText(rep.Mode.Source)+")", cliout.Dim, color) + " · backend: " + cliout.Style(backendName, cliout.Cyan, color)},
 	}
 
 	var sections [][]cliout.Row
@@ -1429,21 +1450,21 @@ func printRDDAssess(res *Assessment) {
 	sec1 := []cliout.Row{
 		{Label: "Status", Value: statusText},
 		{Label: "Scope", Value: scopeVal},
-		{Label: "Engine", Value: cliout.StatusBadge(res.RDDMode, color) + " " + cliout.Style("("+res.RDDSource+")", cliout.Dim, color) + " · backend: " + cliout.Style(backend, cliout.Cyan, color)},
+		{Label: "Engine", Value: cliout.StatusBadge(res.RDDMode, color) + " " + cliout.Style("("+cliout.SanitizeText(res.RDDSource)+")", cliout.Dim, color) + " · backend: " + cliout.Style(backend, cliout.Cyan, color)},
 	}
 	sections := [][]cliout.Row{sec1}
 
 	var sec2 []cliout.Row
 	if len(res.MatchedRiskItems) > 0 {
-		sec2 = append(sec2, cliout.Row{Label: "Triggers", Value: strings.Join(res.MatchedRiskItems, "\n")})
+		sec2 = append(sec2, cliout.Row{Label: "Triggers", Value: strings.Join(sanitizeSlice(res.MatchedRiskItems), "\n")})
 	} else {
 		sec2 = append(sec2, cliout.Row{Label: "Triggers", Value: cliout.Style("none", cliout.Dim, color)})
 	}
 	if len(res.RecommendedLenses) > 0 {
-		sec2 = append(sec2, cliout.Row{Label: "Lenses", Value: cliout.Style(strings.Join(res.RecommendedLenses, ", "), cliout.Cyan, color)})
+		sec2 = append(sec2, cliout.Row{Label: "Lenses", Value: cliout.Style(strings.Join(sanitizeSlice(res.RecommendedLenses), ", "), cliout.Cyan, color)})
 	}
-	if res.LensesReason != "" {
-		sec2 = append(sec2, cliout.Row{Label: "Reason", Value: res.LensesReason})
+	if cleanReason := cliout.SanitizeText(res.LensesReason); cleanReason != "" {
+		sec2 = append(sec2, cliout.Row{Label: "Reason", Value: cleanReason})
 	}
 	sections = append(sections, sec2)
 
@@ -1460,10 +1481,11 @@ func formatReceiptLenses(rec *Receipt, color bool) string {
 	}
 	parts := make([]string, 0, len(rec.Lenses))
 	for _, l := range rec.Lenses {
+		cleanLens := cliout.SanitizeText(l)
 		if lr, ok := rec.RecordedLenses[l]; ok {
-			parts = append(parts, cliout.Style(l, cliout.Cyan, color)+fmt.Sprintf(" (%d findings)", len(lr.Findings)))
+			parts = append(parts, cliout.Style(cleanLens, cliout.Cyan, color)+fmt.Sprintf(" (%d findings)", len(lr.Findings)))
 		} else {
-			parts = append(parts, cliout.Style(l, cliout.Dim, color)+" (pending)")
+			parts = append(parts, cliout.Style(cleanLens, cliout.Dim, color)+" (pending)")
 		}
 	}
 	return strings.Join(parts, "\n")
@@ -1507,21 +1529,25 @@ func printRDDReceipt(action string, rec *Receipt) {
 	if len(extra) > 0 {
 		sections = append(sections, extra)
 	}
-	fmt.Print(cliout.RenderBox("Gentle ODD · RDD "+action, sections, color))
+	fmt.Print(cliout.RenderBox("Gentle ODD · RDD "+cliout.SanitizeText(action), sections, color))
 }
 
 func printRDDMaintenance(op string, opts MaintenanceOptions, raw json.RawMessage) {
 	color := cliout.ColorEnabled(os.Stdout)
-	action := strings.ToUpper(op[:1]) + op[1:]
+	cleanOp := cliout.SanitizeText(op)
+	action := ""
+	if cleanOp != "" {
+		action = strings.ToUpper(cleanOp[:1]) + cleanOp[1:]
+	}
 	rows := []cliout.Row{
-		{Label: "Op", Value: cliout.StatusBadge("ok", color) + " · " + op},
+		{Label: "Op", Value: cliout.StatusBadge("ok", color) + " · " + cleanOp},
 		{Label: "Lineage", Value: cliout.Style(opts.Lineage, cliout.Cyan, color)},
 	}
 	if opts.SuccessorLineage != "" {
 		rows = append(rows, cliout.Row{Label: "Successor", Value: cliout.Style(opts.SuccessorLineage, cliout.Cyan, color)})
 	}
-	if opts.Reason != "" {
-		rows = append(rows, cliout.Row{Label: "Reason", Value: opts.Reason})
+	if cleanReason := cliout.SanitizeText(opts.Reason); cleanReason != "" {
+		rows = append(rows, cliout.Row{Label: "Reason", Value: cleanReason})
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err == nil {

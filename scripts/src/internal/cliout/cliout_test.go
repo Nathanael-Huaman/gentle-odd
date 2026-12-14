@@ -50,11 +50,18 @@ func TestColorEnabled(t *testing.T) {
 		t.Fatal("NO_COLOR=1 must disable color")
 	}
 
-	// TERM=dumb disables color.
+	// GENTLE_ODD_COLOR=always enables color even when TERM=dumb.
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "dumb")
+	t.Setenv("GENTLE_ODD_COLOR", "always")
+	if !ColorEnabled(tmp) {
+		t.Fatal("GENTLE_ODD_COLOR=always must enable color even when TERM=dumb")
+	}
+
+	// TERM=dumb disables color when GENTLE_ODD_COLOR is not set.
+	t.Setenv("GENTLE_ODD_COLOR", "")
 	if ColorEnabled(tmp) {
-		t.Fatal("TERM=dumb must disable color")
+		t.Fatal("TERM=dumb without GENTLE_ODD_COLOR=always must disable color")
 	}
 
 	// GENTLE_ODD_COLOR=never disables color.
@@ -119,10 +126,24 @@ func TestResolveModeAndWantPretty(t *testing.T) {
 		t.Fatalf("expected (true, nil) with --pretty, got (%v, %v)", got, err)
 	}
 
+	// Explicit --pretty=false overrides GENTLE_ODD_OUTPUT=pretty.
+	t.Setenv("GENTLE_ODD_OUTPUT", "pretty")
+	fs, pf = parse([]string{"--pretty=false"})
+	got, err = ResolveModeWith(fs, *pf, tmp)
+	if err != nil || got {
+		t.Fatalf("expected (false, nil) with explicit --pretty=false, got (%v, %v)", got, err)
+	}
+
 	// Conflict: --json and --pretty together must fail.
 	fs, pf = parse([]string{"--json", "--pretty"})
 	if _, err := ResolveModeWith(fs, *pf, tmp); err == nil || !strings.Contains(err.Error(), "cannot combine --json and --pretty") {
 		t.Fatalf("expected conflict error, got %v", err)
+	}
+
+	// Conflict: --json=false and --pretty=false together must also fail.
+	fs, pf = parse([]string{"--json=false", "--pretty=false"})
+	if _, err := ResolveModeWith(fs, *pf, tmp); err == nil || !strings.Contains(err.Error(), "cannot combine --json and --pretty") {
+		t.Fatalf("expected conflict error for --json=false --pretty=false, got %v", err)
 	}
 
 	// Non-conflicting explicit combination: --json=false --pretty.
@@ -130,6 +151,13 @@ func TestResolveModeAndWantPretty(t *testing.T) {
 	got, err = ResolveModeWith(fs, *pf, tmp)
 	if err != nil || !got {
 		t.Fatalf("expected (true, nil) for --json=false --pretty, got (%v, %v)", got, err)
+	}
+
+	// Non-conflicting explicit combination: --json=true --pretty=false.
+	fs, pf = parse([]string{"--json=true", "--pretty=false"})
+	got, err = ResolveModeWith(fs, *pf, tmp)
+	if err != nil || got {
+		t.Fatalf("expected (false, nil) for --json=true --pretty=false, got (%v, %v)", got, err)
 	}
 }
 
@@ -232,5 +260,61 @@ func TestStatusBadgeAndDelegationHeader(t *testing.T) {
 	}
 	if !strings.Contains(hdrColor, Pink) || !strings.Contains(hdrColor, Rose) || !strings.Contains(hdrColor, Cyan) {
 		t.Fatalf("expected Pink/Rose/Cyan in delegation header: %q", hdrColor)
+	}
+}
+
+func TestSanitizeTextAndRenderBoxDefenseInDepth(t *testing.T) {
+	dirty := "a\x1b]52;c;c2VjcmV0\x07b" +
+		"\x1b]8;;https://evil.example\x07click\x1b]8;;\x07" +
+		"\x1b]0;title\x1b\\" +
+		"\x1b[2J\x1b[H\x1b[31mred\x1b[0m" +
+		"\x1bP1$q\x1b\\\x1b_apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\" +
+		"\x1b" +
+		"\r\nnext\rlone\tcol\x00\x07\x7f\u009b\u009d\u202e\u2066\u200fend"
+
+	got := SanitizeText(dirty)
+	want := "abclickred\nnext\nlone colend"
+	if got != want {
+		t.Fatalf("SanitizeText mismatch:\n got: %q\nwant: %q", got, want)
+	}
+
+	// RenderBox must strip non-SGR escapes, OSC, lone ESC/CR/NUL/BEL even if caller passed raw strings,
+	// while preserving cliout's own SGR colors.
+	sections := [][]Row{
+		{
+			{
+				Label: "Key\x1b[2J\x1b]52;c;YQ==\x07\nLine",
+				Value: "ok \x1b]52;c;YQ==\x07\x1b[2J\x1b[H\rspoof\x00\x07 " + Style("green", Green, true),
+			},
+		},
+	}
+	rendered := RenderBox("Title\x1b]0;pwn\x07\x1b[2J\nMore", sections, true)
+	for _, forbidden := range []string{"\x1b]", "\x1b[2J", "\x1b[H", "\r", "\x00", "\x07"} {
+		if strings.Contains(rendered, forbidden) {
+			t.Fatalf("rendered box leaked forbidden sequence %q:\n%q", forbidden, rendered)
+		}
+	}
+	if !strings.Contains(rendered, Green+"green"+Reset) {
+		t.Fatalf("rendered box must preserve Style Green SGR sequence:\n%q", rendered)
+	}
+	plain := StripANSI(rendered)
+	if strings.ContainsRune(plain, '\x1b') {
+		t.Fatalf("StripANSI(rendered) still contains ESC:\n%q", plain)
+	}
+	lines := strings.Split(strings.TrimSuffix(plain, "\n"), "\n")
+	w := utf8.RuneCountInString(lines[0])
+	for i, ln := range lines {
+		if lw := utf8.RuneCountInString(ln); lw != w {
+			t.Fatalf("line %d width %d != %d: %q\n%s", i, lw, w, ln, plain)
+		}
+	}
+
+	// FormatDelegationHeader must sanitize escapes and collapse newlines.
+	hdr := FormatDelegationHeader("worker\x1b[2J\nX", "model\x1b]52;c;YQ==\x07", "high\r\nlow", false)
+	if strings.ContainsAny(hdr, "\x1b\r\n\x07") {
+		t.Fatalf("FormatDelegationHeader leaked control chars: %q", hdr)
+	}
+	if hdr != "→ Delegating · worker X · model · high low" {
+		t.Fatalf("unexpected sanitized delegation header: %q", hdr)
 	}
 }

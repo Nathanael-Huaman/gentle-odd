@@ -712,18 +712,22 @@ func printAgentRoles(cwd string) {
 			rows = append(rows, cliout.Row{Label: r, Value: roleKind(r)})
 			continue
 		}
-		model := resolved.Model
+		model := cliout.SanitizeText(resolved.Model)
 		if model == "" {
 			model = "(inherit)"
 		}
-		effort := resolved.Effort
+		effort := cliout.SanitizeText(resolved.Effort)
 		if effort == "" {
 			effort = "default"
 		}
 		val := cliout.Style(model, cliout.Cyan, color) + " " +
 			cliout.Style("("+effort+" · "+roleKind(r)+")", cliout.Dim, color)
 		if len(resolved.Fallbacks) > 0 {
-			val += cliout.Style(" · fallback: "+strings.Join(resolved.Fallbacks, " → "), cliout.Dim, color)
+			cleanFBs := make([]string, len(resolved.Fallbacks))
+			for i, fb := range resolved.Fallbacks {
+				cleanFBs[i] = cliout.SanitizeText(fb)
+			}
+			val += cliout.Style(" · fallback: "+strings.Join(cleanFBs, " → "), cliout.Dim, color)
 		}
 		rows = append(rows, cliout.Row{Label: r, Value: val})
 	}
@@ -731,7 +735,7 @@ func printAgentRoles(cwd string) {
 }
 
 func previewOutput(s string, maxChars int) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(cliout.SanitizeText(s))
 	if s == "" {
 		return "(empty)"
 	}
@@ -744,15 +748,16 @@ func previewOutput(s string, maxChars int) string {
 
 func printAgentRun(res RunResult) {
 	color := cliout.ColorEnabled(os.Stdout)
-	model := res.Model
+	role := cliout.SanitizeText(res.Role)
+	model := cliout.SanitizeText(res.Model)
 	if model == "" {
 		model = "(unset)"
 	}
-	effort := res.Effort
+	effort := cliout.SanitizeText(res.Effort)
 	if effort == "" {
 		effort = "default"
 	}
-	fmt.Println(cliout.FormatDelegationHeader(res.Role, model, effort, color))
+	fmt.Println(cliout.FormatDelegationHeader(role, model, effort, color))
 
 	statusBadge := cliout.StatusBadge("ok", color)
 	if res.ExitCode != 0 || res.Error != "" {
@@ -763,14 +768,14 @@ func printAgentRun(res RunResult) {
 		modelVal += " " + cliout.Style("[fallback]", cliout.Amber, color)
 	}
 	rows := []cliout.Row{
-		{Label: "Role", Value: cliout.Style(res.Role, cliout.Rose, color)},
+		{Label: "Role", Value: cliout.Style(role, cliout.Rose, color)},
 		{Label: "Model", Value: modelVal},
 		{Label: "Status", Value: fmt.Sprintf("%s (exit %d)", statusBadge, res.ExitCode)},
 		{Label: "Duration", Value: fmt.Sprintf("%d ms", res.DurationMs)},
 		{Label: "Output", Value: previewOutput(res.Output, 300)},
 	}
-	if res.Error != "" {
-		rows = append(rows, cliout.Row{Label: "Error", Value: cliout.Style(res.Error, cliout.Red, color)})
+	if cleanErr := cliout.SanitizeText(res.Error); cleanErr != "" {
+		rows = append(rows, cliout.Row{Label: "Error", Value: cliout.Style(cleanErr, cliout.Red, color)})
 	}
 	fmt.Print(cliout.RenderBox("Gentle ODD · Agent Run", [][]cliout.Row{rows}, color))
 }
@@ -779,19 +784,21 @@ func printAgentParallel(results []RunResult) {
 	color := cliout.ColorEnabled(os.Stdout)
 	rows := make([]cliout.Row, 0, len(results))
 	for i, res := range results {
-		model := res.Model
+		role := cliout.SanitizeText(res.Role)
+		id := cliout.SanitizeText(res.ID)
+		model := cliout.SanitizeText(res.Model)
 		if model == "" {
 			model = "(unset)"
 		}
-		effort := res.Effort
+		effort := cliout.SanitizeText(res.Effort)
 		if effort == "" {
 			effort = "default"
 		}
-		fmt.Println(cliout.FormatDelegationHeader(res.Role, model, effort, color))
+		fmt.Println(cliout.FormatDelegationHeader(role, model, effort, color))
 
-		label := res.Role
-		if res.ID != "" {
-			label = res.ID + " (" + res.Role + ")"
+		label := role
+		if id != "" {
+			label = id + " (" + role + ")"
 		}
 		if label == "" {
 			label = fmt.Sprintf("task-%d", i+1)
@@ -806,8 +813,8 @@ func printAgentParallel(results []RunResult) {
 			res.ExitCode,
 			res.DurationMs,
 		)
-		if res.Error != "" {
-			val += "\n" + cliout.Style(res.Error, cliout.Red, color)
+		if cleanErr := cliout.SanitizeText(res.Error); cleanErr != "" {
+			val += "\n" + cliout.Style(cleanErr, cliout.Red, color)
 		}
 		rows = append(rows, cliout.Row{Label: label, Value: val})
 	}

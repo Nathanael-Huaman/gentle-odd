@@ -764,7 +764,7 @@ func RunCLI(args []string) error {
 			color := cliout.ColorEnabled(os.Stdout)
 			printProfileAction("Pinned", []cliout.Row{
 				{Label: "Pinned", Value: cliout.Style(name, cliout.Cyan, color)},
-				{Label: "Path", Value: cliout.Style(pinPath, cliout.Dim, color)},
+				{Label: "Path", Value: cliout.Style(cliout.SanitizeText(pinPath), cliout.Dim, color)},
 			})
 			return nil
 		}
@@ -898,7 +898,7 @@ func RunCLI(args []string) error {
 		if pretty {
 			color := cliout.ColorEnabled(os.Stdout)
 			printProfileAction("Duplicated", []cliout.Row{
-				{Label: "From", Value: rest[0]},
+				{Label: "From", Value: cliout.SanitizeText(rest[0])},
 				{Label: "To", Value: cliout.Style(rest[1], cliout.Cyan, color)},
 			})
 			return nil
@@ -937,7 +937,7 @@ func RunCLI(args []string) error {
 		if pretty {
 			color := cliout.ColorEnabled(os.Stdout)
 			printProfileAction("Renamed", []cliout.Row{
-				{Label: "From", Value: from},
+				{Label: "From", Value: cliout.SanitizeText(from)},
 				{Label: "To", Value: cliout.Style(to, cliout.Cyan, color)},
 				{Label: "Active", Value: cliout.Style(pf.Active, cliout.Cyan, color)},
 			})
@@ -977,7 +977,7 @@ func RunCLI(args []string) error {
 		if pretty {
 			color := cliout.ColorEnabled(os.Stdout)
 			printProfileAction("Deleted", []cliout.Row{
-				{Label: "Deleted", Value: name},
+				{Label: "Deleted", Value: cliout.SanitizeText(name)},
 				{Label: "Active", Value: cliout.Style(pf.Active, cliout.Cyan, color)},
 			})
 			return nil
@@ -1218,33 +1218,36 @@ func printJSON(v any) error {
 }
 
 func formatRoleRouting(cfg RoleRouting, color bool) string {
-	model := cfg.Model
+	model := cliout.SanitizeText(cfg.Model)
 	if model == "" {
 		model = "(inherit)"
 	}
-	effort := cfg.Effort
+	effort := cliout.SanitizeText(cfg.Effort)
 	if effort == "" {
 		effort = "default"
 	}
 	val := cliout.Style(model, cliout.Cyan, color) + " " + cliout.Style("("+effort+")", cliout.Dim, color)
 	if len(cfg.Fallbacks) > 0 {
-		val += cliout.Style(" · fallback: "+strings.Join(cfg.Fallbacks, " → "), cliout.Dim, color)
+		cleanFBs := make([]string, len(cfg.Fallbacks))
+		for i, fb := range cfg.Fallbacks {
+			cleanFBs[i] = cliout.SanitizeText(fb)
+		}
+		val += cliout.Style(" · fallback: "+strings.Join(cleanFBs, " → "), cliout.Dim, color)
 	}
 	return val
 }
 
 func printProfileAction(action string, rows []cliout.Row) {
 	color := cliout.ColorEnabled(os.Stdout)
-	fmt.Print(cliout.RenderBox("Gentle ODD · Profile "+action, [][]cliout.Row{rows}, color))
+	fmt.Print(cliout.RenderBox("Gentle ODD · Profile "+cliout.SanitizeText(action), [][]cliout.Row{rows}, color))
 }
 
 func printOrchestratorMode(m ResolvedMode) {
 	color := cliout.ColorEnabled(os.Stdout)
-	modeStyled := cliout.StatusBadge("on", color)
-	if m.Mode == ModeFullDelegation {
-		modeStyled = cliout.Style(m.Mode, cliout.Amber, color)
-	} else {
-		modeStyled = cliout.Style(m.Mode, cliout.Green, color)
+	modeName := cliout.SanitizeText(m.Mode)
+	modeStyled := cliout.Style(modeName, cliout.Green, color)
+	if modeName == ModeFullDelegation {
+		modeStyled = cliout.Style(modeName, cliout.Amber, color)
 	}
 	rows := []cliout.Row{
 		{Label: "Mode", Value: modeStyled},
@@ -1258,7 +1261,7 @@ func printProfileList(pf *ProfilesFile, names []string) {
 	color := cliout.ColorEnabled(os.Stdout)
 	activeMode := ModeOrganic
 	if wf, ok := pf.Workflow[pf.Active]; ok && wf.OrchestratorMode != "" {
-		activeMode = wf.OrchestratorMode
+		activeMode = cliout.SanitizeText(wf.OrchestratorMode)
 	}
 	modeColor := cliout.Green
 	if activeMode == ModeFullDelegation {
@@ -1270,14 +1273,15 @@ func printProfileList(pf *ProfilesFile, names []string) {
 	}
 	var lines []string
 	for _, n := range names {
+		cleanName := cliout.SanitizeText(n)
 		m := ModeOrganic
 		if wf, ok := pf.Workflow[n]; ok && wf.OrchestratorMode != "" {
-			m = wf.OrchestratorMode
+			m = cliout.SanitizeText(wf.OrchestratorMode)
 		}
 		if n == pf.Active {
-			lines = append(lines, cliout.Style("* "+n, cliout.Green, color)+" "+cliout.Style("("+m+")", cliout.Dim, color))
+			lines = append(lines, cliout.Style("* "+cleanName, cliout.Green, color)+" "+cliout.Style("("+m+")", cliout.Dim, color))
 		} else {
-			lines = append(lines, "  "+n+" "+cliout.Style("("+m+")", cliout.Dim, color))
+			lines = append(lines, "  "+cleanName+" "+cliout.Style("("+m+")", cliout.Dim, color))
 		}
 	}
 	sec2 := []cliout.Row{
@@ -1288,13 +1292,14 @@ func printProfileList(pf *ProfilesFile, names []string) {
 
 func printProfileShow(name, src string, mode ResolvedMode, roles map[string]RoleRouting) {
 	color := cliout.ColorEnabled(os.Stdout)
+	modeName := cliout.SanitizeText(mode.Mode)
 	modeColor := cliout.Green
-	if mode.Mode == ModeFullDelegation {
+	if modeName == ModeFullDelegation {
 		modeColor = cliout.Amber
 	}
 	sec1 := []cliout.Row{
-		{Label: "Profile", Value: cliout.Style(name, cliout.Cyan, color) + " " + cliout.Style("("+src+")", cliout.Dim, color)},
-		{Label: "Mode", Value: cliout.Style(mode.Mode, modeColor, color) + " " + cliout.Style("("+mode.Source+")", cliout.Dim, color)},
+		{Label: "Profile", Value: cliout.Style(name, cliout.Cyan, color) + " " + cliout.Style("("+cliout.SanitizeText(src)+")", cliout.Dim, color)},
+		{Label: "Mode", Value: cliout.Style(modeName, modeColor, color) + " " + cliout.Style("("+cliout.SanitizeText(mode.Source)+")", cliout.Dim, color)},
 	}
 	var sec2 []cliout.Row
 	seen := map[string]bool{}

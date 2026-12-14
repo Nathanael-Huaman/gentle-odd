@@ -558,4 +558,67 @@ func TestRunnerCLIOutputFormatting(t *testing.T) {
 	if err := RunCLI([]string{"roles", "--json", "--pretty"}); err == nil || !strings.Contains(err.Error(), "cannot combine --json and --pretty") {
 		t.Fatalf("expected conflict error on agent roles --json --pretty, got %v", err)
 	}
+
+	// Explicit `--pretty=false` overrides GENTLE_ODD_OUTPUT=pretty.
+	t.Setenv("GENTLE_ODD_OUTPUT", "pretty")
+	rawRolesOverride, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"roles", "--pretty=false"})
+	})
+	if err != nil {
+		t.Fatalf("agent roles --pretty=false failed: %v", err)
+	}
+	var rolesOverrideList []map[string]any
+	if err := json.Unmarshal([]byte(rawRolesOverride), &rolesOverrideList); err != nil || len(rolesOverrideList) == 0 {
+		t.Fatalf("expected valid JSON roles array with --pretty=false, got err=%v\n%s", err, rawRolesOverride)
+	}
+}
+
+func TestRunnerPrettySanitizesUntrustedOutputAndError(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	t.Setenv("GENTLE_ODD_OUTPUT", "")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("GENTLE_ODD_COLOR", "always")
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-malicious.sh")
+	script := `#!/bin/sh
+printf '\033]52;c;cHdu\007\033[2J\033[31mspoofed-red\033[0m\r\nhello-clean\n'
+if [ "$GENTLE_ODD_ROLE" = "review-risk" ]; then
+  exit 2
+fi
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	prettyOut, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-explore", "--cwd", dir, "--prompt", "map", "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("agent run --pretty failed: %v", err)
+	}
+	for _, want := range []string{"spoofed-red", "hello-clean"} {
+		if !strings.Contains(prettyOut, want) {
+			t.Fatalf("expected %q in output:\n%s", want, prettyOut)
+		}
+	}
+	for _, forbidden := range []string{"\x1b]52;", "\x1b[2J", "\x1b[31m", "\r", "\x07"} {
+		if strings.Contains(prettyOut, forbidden) {
+			t.Fatalf("pretty output leaked untrusted sequence %q:\n%q", forbidden, prettyOut)
+		}
+	}
+
+	// Also check failure path with Error field.
+	failOut, runErr := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "review-risk", "--cwd", dir, "--prompt", "audit", "--pretty"})
+	})
+	if runErr == nil {
+		t.Fatal("expected error when stub exited 2")
+	}
+	for _, forbidden := range []string{"\x1b]52;", "\x1b[2J", "\x1b[31m", "\r", "\x07"} {
+		if strings.Contains(failOut, forbidden) {
+			t.Fatalf("failing pretty output leaked untrusted sequence %q:\n%q", forbidden, failOut)
+		}
+	}
 }
