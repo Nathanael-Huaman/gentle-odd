@@ -19,6 +19,9 @@ import (
 func TestTempScratchShellPolicy(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	scratch := t.TempDir()
+	if err := os.WriteFile(filepath.Join(scratch, "auth.js"), []byte("console.log(1)"), 0o644); err != nil { t.Fatal(err) }
+	if err := os.MkdirAll(filepath.Join(scratch, "bin"), 0o755); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(scratch, "bin", "cli.mjs"), []byte("console.log(1)"), 0o644); err != nil { t.Fatal(err) }
 	outside := t.TempDir()
 	if err := os.Symlink(outside, filepath.Join(scratch, "escape")); err != nil { t.Fatal(err) }
 	if err := os.Symlink("/", filepath.Join(scratch, "root-link")); err != nil { t.Fatal(err) }
@@ -59,6 +62,62 @@ func TestTempScratchShellPolicy(t *testing.T) {
 		{"rm -rf ~/Desktop/foo", "force_ask"}, {"rm -rf /tmp/ok && rm -rf ./repo", "force_ask"},
 		{"rm -rf "+filepath.Join(scratch,"one")+" /", "force_ask"},
 	} { t.Run(tc.cmd,func(t *testing.T) { if got:=invoke(tc.cmd,scratch); got!=tc.want { t.Errorf("got %s want %s",got,tc.want) } }) }
+}
+
+func TestTempScratchShellPolicy_VerifierRunnerAndExtraBoundaries(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	scratch := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(scratch, "auth.js"), []byte("console.log(1)"), 0o644); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(outside, "evil.js"), []byte("x"), 0o644); err != nil { t.Fatal(err) }
+	if err := os.Symlink(filepath.Join(outside, "evil.js"), filepath.Join(scratch, "evil-link.js")); err != nil { t.Fatal(err) }
+	if err := os.Symlink("/tmp", filepath.Join(scratch, "tmp-link")); err != nil { t.Fatal(err) }
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-verify")
+	// X1/X3: env repo root unset for verifier must NOT default to cwd/scratch; effective cmd cwd from Args Cwd.
+	t.Setenv(runner.EnvRepoRoot, "")
+	invokeArgs := func(cmd string, args map[string]any) string {
+		merged := map[string]any{"CommandLine": cmd}
+		for k, v := range args { merged[k] = v }
+		return HandlePreToolUse(PreToolUseInput{CommonInput: CommonInput{Cwd: "/some/project"}, ToolCall: ToolCallPayload{Name: "run_command", Args: merged}}).Decision
+	}
+	invokeCwd := func(cmd, cwd string) string {
+		return HandlePreToolUse(PreToolUseInput{CommonInput: CommonInput{Cwd: cwd}, ToolCall: ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}}}).Decision
+	}
+	cases := []struct{ name, cmd string; args map[string]any; want string }{
+		{"X1 Cwd scratch via Args, env unset", "node auth.js", map[string]any{"Cwd": scratch}, "allow"},
+		{"X1 cwd lowercase via Args", "node auth.js", map[string]any{"cwd": scratch}, "allow"},
+		{"X1 WorkingDirectory via Args", "node auth.js", map[string]any{"WorkingDirectory": scratch}, "allow"},
+		{"X1 working_directory via Args", "node auth.js", map[string]any{"working_directory": scratch}, "allow"},
+		{"X3 relative Args cwd resolved vs in.Cwd", "node auth.js", map[string]any{"Cwd": filepath.Base(scratch)}, "deny"},
+		{"NODE_OPTIONS env blocked", "NODE_OPTIONS=--require=evil node auth.js", map[string]any{"Cwd": scratch}, "deny"},
+		{"node dot rejected", "node .", map[string]any{"Cwd": scratch}, "deny"},
+		{"node ./ rejected", "node ./", map[string]any{"Cwd": scratch}, "deny"},
+		{"node -- rejected", "node -- auth.js", map[string]any{"Cwd": scratch}, "deny"},
+		{"rm -rf /tmp/. rejected", "rm -rf /tmp/.", map[string]any{"Cwd": scratch}, "deny"},
+		{"rm extglob rejected", "rm -rf /tmp/!(foo)", map[string]any{"Cwd": scratch}, "deny"},
+		{"symlink to tmp script rejected", "node evil-link.js", map[string]any{"Cwd": scratch}, "deny"},
+		{"tmp-link escape rejected", "node tmp-link/x.js", map[string]any{"Cwd": scratch}, "deny"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := invokeArgs(tc.cmd, tc.args); got != tc.want { t.Errorf("got %s want %s", got, tc.want) }
+		})
+	}
+	// Fallback: in.Cwd is scratch, no Args cwd, env unset -> allow (explicitRepoRoot empty)
+	if got := invokeCwd("node auth.js", scratch); got != "allow" { t.Errorf("fallback in.Cwd scratch: got %s want allow", got) }
+	// Node with script via symlink inside scratch pointing outside
+	if got := invokeArgs("node evil-link.js", map[string]any{"Cwd": scratch}); got != "deny" { t.Errorf("symlink escape: got %s", got) }
+	// Parent temp-hosted repoRoot protected from IsSafeTempCleanupForRepo via handlers path
+	t.Setenv(runner.EnvChild, "")
+	t.Setenv(runner.EnvRole, "")
+	t.Setenv(runner.EnvRepoRoot, scratch)
+	parentInvoke := func(cmd string) string {
+		return HandlePreToolUse(PreToolUseInput{CommonInput: CommonInput{Cwd: scratch}, ToolCall: ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}}}).Decision
+	}
+	if got := parentInvoke("rm -rf " + scratch); got != "force_ask" { t.Errorf("temp-hosted repoRoot rm: got %s want force_ask", got) }
+	if got := parentInvoke("rm -rf " + filepath.Join(scratch, "sub")); got != "force_ask" { t.Errorf("descendant of temp repoRoot rm: got %s want force_ask", got) }
+	if got := parentInvoke("rm -rf " + filepath.Join(t.TempDir(), "one")); got == "force_ask" { t.Errorf("unrelated temp subdir should be allow, got force_ask") }
 }
 
 func initHookRepo(t *testing.T) string {

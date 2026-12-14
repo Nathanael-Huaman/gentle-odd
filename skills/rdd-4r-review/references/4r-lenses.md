@@ -60,7 +60,7 @@ Every lens runs strictly read-only once against the frozen candidate diff and re
             "claim": "Concrete user-impact claim supported by the diff.",
             "evidence_class": "deterministic",
             "causal_disposition": "introduced",
-            "proof_refs": ["changed-hunk:path/to/file.go:42"]
+            "proof_refs": ["path/to/file.go:42"]
           }
         ],
         "evidence": ["Concrete scope-reviewed evidence."]
@@ -73,6 +73,6 @@ Every lens runs strictly read-only once against the frozen candidate diff and re
 - Allowed `severity`: `BLOCKER | CRITICAL | WARNING | SUGGESTION` (only candidate-caused `BLOCKER`/`CRITICAL` require correction).
 - Allowed `evidence_class`: `deterministic | inferential | insufficient`.
 - Allowed `causal_disposition`: `introduced | behavior-activated | worsened | pre-existing | base-only | unknown`.
-- Allowed `proof_refs` prefixes: `changed-hunk:`, `candidate-created-path:`, `differential-test:`, `before-after:`.
+- Allowed `proof_refs` format: `<repo-relative-path>:<line[-end]>`; for newly created files it may instead be `candidate-created-path:<repo-relative-path>:<line[-end]>`. NEVER include prose, spaces within an entry, or paths outside the frozen candidate (no `changed-hunk:`/`differential-test:`/`before-after:` prefixes).
 - Clean result: `"findings": []` and a **non-empty** `"evidence"` array naming the exact files/lines reviewed.
 - Machine-enforceable JSON Schema path for `gentle-odd agent run-parallel` (`"json_schema"`): [compact-v2.schema.json](./compact-v2.schema.json).

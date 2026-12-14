@@ -356,10 +356,20 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		}
 	}
 
+	repoRootEnv := cwd
+	if spec.Role == "gentle-ai-verify" && guard.IsTempSubdir(cwd) {
+		if envRoot := strings.TrimSpace(os.Getenv(EnvRepoRoot)); envRoot != "" && envRoot != cwd {
+			repoRootEnv = envRoot
+		} else if wd, err := os.Getwd(); err == nil && wd != "" && wd != cwd {
+			repoRootEnv = wd
+		} else {
+			repoRootEnv = ""
+		}
+	}
 	childEnv := append(os.Environ(),
 		EnvChild+"=1",
 		EnvRole+"="+spec.Role,
-		EnvRepoRoot+"="+cwd,
+		EnvRepoRoot+"="+repoRootEnv,
 		EnvAllowedSurfaces+"="+surfacesJSON,
 		EnvDepth+"="+strconv.Itoa(currentDepth()+1),
 	)

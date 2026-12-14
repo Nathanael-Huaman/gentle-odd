@@ -508,6 +508,15 @@ func resolveTargetAbs(cwd, targetPath string) string {
 	}
 }
 
+func extractCmdCwdArg(args map[string]any) string {
+	for _, key := range []string{"Cwd", "cwd", "WorkingDirectory", "working_directory"} {
+		if v, ok := args[key]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" { return strings.TrimSpace(s) }
+		}
+	}
+	return ""
+}
+
 func isBypassSandboxArg(args map[string]any) bool {
 	for _, key := range []string{"BypassSandbox", "bypassSandbox", "bypass_sandbox"} {
 		if v, ok := args[key]; ok {
@@ -543,7 +552,11 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 		if !anyChild {
 			advisory = rddDeliveryAdvisory(cwd, cmdLine)
 		}
-		if matches := guard.RecognizeDestructiveCommands(cmdLine); len(matches) > 0 && (anyChild || !guard.IsSafeTempCleanup(cmdLine)) {
+		// repoRoot for exemption is env root if set else effective cwd (parent session cwd)
+		existingRepoRoot := strings.TrimSpace(os.Getenv(runner.EnvRepoRoot))
+		protectRoot := existingRepoRoot
+		if protectRoot == "" { protectRoot = cwd }
+		if matches := guard.RecognizeDestructiveCommands(cmdLine); len(matches) > 0 && (anyChild || !guard.IsSafeTempCleanupForRepo(cmdLine, protectRoot, "")) {
 			m := matches[0]
 			if anyChild {
 				return PreToolUseOutput{
@@ -574,8 +587,16 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 			repoRoot := cwd
 			readOnly := true
 			var allowedSurfaces []string
+			effectiveCmdCwd := cwd
+			if v := extractCmdCwdArg(in.ToolCall.Args); v != "" {
+				cand := v
+				if !filepath.IsAbs(cand) { cand = filepath.Join(cwd, cand) }
+				effectiveCmdCwd = filepath.Clean(cand)
+			}
 			if child {
-				if rr := strings.TrimSpace(os.Getenv(runner.EnvRepoRoot)); rr != "" {
+				if role == "gentle-ai-verify" {
+					repoRoot = strings.TrimSpace(os.Getenv(runner.EnvRepoRoot))
+				} else if rr := strings.TrimSpace(os.Getenv(runner.EnvRepoRoot)); rr != "" {
 					repoRoot = rr
 				}
 				if runner.WriterRoles[role] && !runner.ReadOnlyRoles[role] && role != "gentle-ai-verify" {
@@ -592,7 +613,7 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 					allowedSurfaces = validSurfaces
 				}
 			}
-			if reason, blocked := guard.CheckChildShellMutationForRole(cmdLine, repoRoot, readOnly, allowedSurfaces, role, in.Cwd); blocked {
+			if reason, blocked := guard.CheckChildShellMutationForRole(cmdLine, repoRoot, readOnly, allowedSurfaces, role, effectiveCmdCwd); blocked {
 				return PreToolUseOutput{
 					Decision: "deny",
 					Reason:   reason,

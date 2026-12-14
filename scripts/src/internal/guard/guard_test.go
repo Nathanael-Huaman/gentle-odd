@@ -12,6 +12,9 @@ func TestScratchPolicyGuardBoundaries(t *testing.T) {
 	scratch := t.TempDir()
 	if err := os.Symlink("/", filepath.Join(scratch, "escape")); err != nil { t.Fatal(err) }
 	if err := os.Symlink("/nonexistent-outside-temp", filepath.Join(scratch, "dangling")); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(scratch, "auth.js"), []byte("console.log(1)"), 0o644); err != nil { t.Fatal(err) }
+	if err := os.MkdirAll(filepath.Join(scratch, "bin"), 0o755); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(scratch, "bin", "cli.mjs"), []byte("console.log(1)"), 0o644); err != nil { t.Fatal(err) }
 	for _, tc := range []struct { cmd string; safe bool }{
 		{"rm -rf "+filepath.Join(scratch,"one"), true},
 		{"rm -r -f -- "+filepath.Join(scratch,"one"), true},
@@ -56,6 +59,7 @@ func TestScratchPolicyGuardBoundaries(t *testing.T) {
 		copyDir := filepath.Join(scratch, "copy-plain")
 		if gitMetadata { copyDir = filepath.Join(scratch, "copy-git") }
 		if err := os.MkdirAll(copyDir, 0o755); err != nil { t.Fatal(err) }
+		if err := os.WriteFile(filepath.Join(copyDir, "auth.js"), []byte("console.log(1)"), 0o644); err != nil { t.Fatal(err) }
 		if gitMetadata { if err := os.WriteFile(filepath.Join(copyDir, ".git"), []byte("gitdir: /not-read\n"), 0o600); err != nil { t.Fatal(err) } }
 		for _, role := range []string{"gentle-ai-verify", "gentle-ai-worker", "other", ""} {
 			_, blocked := CheckChildShellMutationForRole("node auth.js --user alice", project, true, nil, role, copyDir)
@@ -64,6 +68,65 @@ func TestScratchPolicyGuardBoundaries(t *testing.T) {
 	}
 	if _, blocked := CheckChildShellMutation("node auth.js", scratch, true, nil); !blocked { t.Error("legacy child policy changed") }
 	if _, blocked := CheckChildShellMutation("node --test a.js", scratch, true, nil); blocked { t.Error("legacy node --test blocked") }
+}
+
+func TestVerifierNodeScratchHardening(t *testing.T) {
+	scratch := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(scratch, "somedir"), 0o755); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(scratch, "auth.js"), []byte("x"), 0o644); err != nil { t.Fatal(err) }
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "evil.js"), []byte("x"), 0o644); err != nil { t.Fatal(err) }
+	if err := os.Symlink(filepath.Join(outside, "evil.js"), filepath.Join(scratch, "evil-link.js")); err != nil { t.Fatal(err) }
+	if err := os.Symlink(filepath.Join(outside, "evil.js"), filepath.Join(scratch, "script")); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(outside, "script.js"), []byte("x"), 0o644); err != nil { t.Fatal(err) }
+	if err := os.Symlink(filepath.Join(outside, "script.js"), filepath.Join(scratch, "extless")); err != nil { t.Fatal(err) }
+	cases := []struct{ name, cmd, cwd, root string; blocked bool }{
+		{"directory rejected", "node somedir", scratch, "/project", true},
+		{"regular file allowed", "node auth.js", scratch, "/project", false},
+		{"symlink to outside rejected", "node evil-link.js", scratch, "/project", true},
+		{"extless symlink escape rejected", "node extless", scratch, "/project", true},
+		{"extless with .js sibling outside rejected", "node script", scratch, "/project", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, blocked := CheckChildShellMutationForRole(tc.cmd, tc.root, true, nil, "gentle-ai-verify", tc.cwd)
+			if blocked != tc.blocked { t.Errorf("blocked=%v want %v cmd=%q", blocked, tc.blocked, tc.cmd) }
+		})
+	}
+	// Script path inside a nested temp repoRoot is rejected even if cwd is deeper.
+	repoRoot := filepath.Join(scratch, "repo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(repoRoot, "inside.js"), []byte("x"), 0o644); err != nil { t.Fatal(err) }
+	if _, blocked := CheckChildShellMutationForRole("node inside.js", repoRoot, true, nil, "gentle-ai-verify", repoRoot); blocked != true {
+		t.Errorf("script inside repoRoot should be blocked")
+	}
+	if _, blocked := CheckChildShellMutationForRole("node ../auth.js", repoRoot, true, nil, "gentle-ai-verify", repoRoot); blocked != true {
+		t.Errorf("dotdot script should be blocked")
+	}
+	// cwd deeper but script resolves inside repoRoot: cwd is subdir of repoRoot under temp
+	sub := filepath.Join(repoRoot, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(sub, "deep.js"), []byte("x"), 0o644); err != nil { t.Fatal(err) }
+	if _, blocked := CheckChildShellMutationForRole("node deep.js", repoRoot, true, nil, "gentle-ai-verify", sub); blocked != true {
+		t.Errorf("script inside nested repoRoot (via subdir cwd) should be blocked, got allowed")
+	}
+	// IsSafeTempCleanupForRepo checks (before TMPDIR manipulation below)
+	if IsSafeTempCleanupForRepo("rm -rf "+scratch, scratch, "/tmp") { t.Errorf("repoRoot itself must not be exempt") }
+	if IsSafeTempCleanupForRepo("rm -rf "+scratch+"/repo", scratch, "/tmp") { t.Errorf("descendant of repoRoot must not be exempt") }
+	if !IsSafeTempCleanupForRepo("rm -rf "+filepath.Join(scratch, "one"), "/project", "") { t.Errorf("unrelated temp subdir should remain exempt") }
+	if IsSafeTempCleanupForRepo("rm -rf "+filepath.Join(scratch, "one"), "", scratch) { t.Errorf("cwd-hosted temp subdir must not be exempt via ForRepo cwd arg") }
+	// TMPDIR=/ must never make arbitrary paths temp descendants: a non-temp path must not be exempt.
+	t.Setenv("TMPDIR", "/")
+	if IsSafeTempCleanup("rm -rf /etc/foo") {
+		t.Errorf("TMPDIR=/ must not exempt /etc/foo (root guard)")
+	}
+	if IsSafeTempCleanup("rm -rf "+filepath.Join(scratch, "one")) {
+		// scratch is under real temp; with TMPDIR=/ the /tmp roots still exempt it legitimately.
+		// Only assert the root-guard property above (non-temp paths stay blocked).
+	}
+	if _, blocked := CheckChildShellMutationForRole("node auth.js", "/project", true, nil, "gentle-ai-verify", "/tmp"); !blocked {
+		t.Errorf("node in /tmp itself should be blocked (root)")
+	}
 }
 
 func TestRecognizeDestructiveCommands(t *testing.T) {

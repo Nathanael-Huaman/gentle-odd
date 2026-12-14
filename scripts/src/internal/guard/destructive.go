@@ -3272,13 +3272,30 @@ func tempDescendant(target string) bool {
 	roots := []string{"/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", os.TempDir()}
 	for _, root := range roots {
 		r, err := resolveDeepestSymlink(root)
-		if err == nil && resolved == r { return false }
+		if err == nil && r != "" && r != "/" && resolved == r { return false }
 	}
 	for _, root := range roots {
 		r, err := resolveDeepestSymlink(root)
-		if err == nil && strictDescendant(r, resolved) { return true }
+		if err == nil && r != "" && r != "/" && strictDescendant(r, resolved) { return true }
 	}
 	return false
+}
+
+// IsTempSubdir reports whether target is strictly inside an OS temp root.
+func IsTempSubdir(target string) bool { return tempDescendant(target) }
+
+func pathsOverlap(a, b string) bool {
+	if a == "" || b == "" { return false }
+	return a == b || strictDescendant(a, b) || strictDescendant(b, a)
+}
+
+func resolveAbsForOverlap(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" { return "" }
+	if !filepath.IsAbs(p) { return "" }
+	if r, err := resolveDeepestSymlink(p); err == nil { return filepath.Clean(r) }
+	if r, err := filepath.EvalSymlinks(p); err == nil { return filepath.Clean(r) }
+	return filepath.Clean(p)
 }
 
 func literalSafePath(w parsedWord) bool {
@@ -3288,7 +3305,11 @@ func literalSafePath(w parsedWord) bool {
 }
 
 // IsSafeTempCleanup only exempts an isolated, literal recursive forced rm.
-func IsSafeTempCleanup(command string) bool {
+func IsSafeTempCleanup(command string) bool { return IsSafeTempCleanupForRepo(command, "", "") }
+
+// IsSafeTempCleanupForRepo is IsSafeTempCleanup plus repo/cwd protection: a temp-hosted
+// repoRoot (or cwd) can never be deleted via the exemption.
+func IsSafeTempCleanupForRepo(command, repoRoot, cwd string) bool {
 	// Keep brace syntax intact for literalSafePath instead of expanding it.
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 	if err != nil || len(file.Stmts) != 1 { return false }
@@ -3312,6 +3333,10 @@ func IsSafeTempCleanup(command string) bool {
 		}
 		targets++
 		if !tempDescendant(w.value) { return false }
+		for _, prot := range []string{resolveAbsForOverlap(repoRoot), resolveAbsForOverlap(cwd)} {
+			if prot == "" { continue }
+			if pathsOverlap(resolveAbsForOverlap(w.value), prot) { return false }
+		}
 	}
 	return recursive && force && targets > 0
 }
@@ -3322,15 +3347,24 @@ func verifierNodeScratch(args []parsedWord, cwd, repoRoot string) bool {
 	if err != nil { return false }
 	info, err := os.Stat(resolvedCwd)
 	if err != nil || !info.IsDir() { return false }
-	if filepath.IsAbs(repoRoot) {
-		if root, err := resolveDeepestSymlink(repoRoot); err == nil && (root == resolvedCwd || strictDescendant(root, resolvedCwd)) { return false }
+	var resolvedRepoRoot string
+	if strings.TrimSpace(repoRoot) != "" && filepath.IsAbs(repoRoot) {
+		if root, err := resolveDeepestSymlink(repoRoot); err == nil {
+			resolvedRepoRoot = filepath.Clean(root)
+			if resolvedRepoRoot == resolvedCwd || strictDescendant(resolvedRepoRoot, resolvedCwd) { return false }
+		}
 	}
 	for i, a := range args {
 		if !literalSafePath(a) { return false }
 		if a.value == "--no-warnings" { continue }
 		if strings.HasPrefix(a.value, "-") || filepath.IsAbs(a.value) || a.value == "" { return false }
-		resolved, err := resolveDeepestSymlink(filepath.Join(resolvedCwd, a.value))
-		if err != nil || !strictDescendant(resolvedCwd, resolved) { return false }
+		candidate := filepath.Join(resolvedCwd, a.value)
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err != nil { return false }
+		st, err := os.Stat(resolved)
+		if err != nil || !st.Mode().IsRegular() { return false }
+		if !strictDescendant(resolvedCwd, resolved) { return false }
+		if resolvedRepoRoot != "" && pathsOverlap(resolvedRepoRoot, resolved) { return false }
 		for _, rest := range args[i+1:] { if rest.hasDynamic || rest.hasDollarQuote { return false } }
 		return true
 	}

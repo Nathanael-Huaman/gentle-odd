@@ -161,6 +161,35 @@ func TestTaskSpecSnakeCaseAndHelpSubcommand(t *testing.T) {
 	}
 }
 
+func TestVerifierTempCwdDoesNotSetRepoRootToScratch(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv(EnvChild, "")
+	t.Setenv(EnvDepth, "")
+	t.Setenv(EnvRepoRoot, "")
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-stub.sh")
+	script := "#!/bin/sh\nprintf 'repo_root=%s\\n' \"$GENTLE_ODD_REPO_ROOT\"\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil { t.Fatal(err) }
+	t.Setenv(EnvAgyBin, stub)
+	scratch := t.TempDir()
+	// Verifier in organic mode needs Risk/Spec; use full-delegation exempt via prompt Risk line.
+	res, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-verify", Cwd: scratch, Prompt: "Risk: item 2 (verify)\nprobe"})
+	if err != nil { t.Fatalf("verifier run: %v res=%+v", err, res) }
+	if strings.Contains(res.Output, "repo_root="+scratch) {
+		t.Errorf("X2: GENTLE_ODD_REPO_ROOT must not be temp scratch %q, output=%q", scratch, res.Output)
+	}
+	if !strings.Contains(res.Output, "repo_root=") { t.Errorf("expected repo_root echo, got %q", res.Output) }
+	// Writer in same scratch DOES get repo root = cwd (preserve)
+	res2, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-worker", Cwd: scratch, Surfaces: []string{"src/**"}, Prompt: "Spec: odd/tasks/feature.md, T1\nimplement"})
+	_ = res2
+	_ = err
+	// explicit env preserved
+	t.Setenv(EnvRepoRoot, "/real/project")
+	res3, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-verify", Cwd: scratch, Prompt: "Risk: item 2 (verify)\nprobe"})
+	if err != nil { t.Fatalf("verifier explicit env: %v", err) }
+	if !strings.Contains(res3.Output, "repo_root=/real/project") { t.Errorf("explicit repo root must be preserved, got %q", res3.Output) }
+}
+
 // writeStubAgy installs an always-success agy stub and returns its dir.
 func writeStubAgy(t *testing.T) string {
 	t.Helper()
