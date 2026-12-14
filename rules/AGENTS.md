@@ -107,3 +107,12 @@ RDD is **user-owned, on by default, and opt-out** (`gentle-odd rdd mode status|e
 - **Delegation**: subagent-facing prompts are written in English by default (even when the user speaks Spanish); forward this language contract to the executor so persona voice never becomes the artifact default. Ask a subagent for Spanish output only when it will be pasted directly to the user or published in Spanish.
 - Never commit unless explicitly asked, except work-unit commits during authorized large ODD work on a feature branch.
 - Ask before destructive git operations, publishing, or irreversible changes. Keep session work inside the project root and `TMPDIR`. Preserve human control: user decisions beat agent momentum.
+
+## Response Format
+
+Scale structure to turn complexity while keeping every reply calm, scannable, and executive-first. Full templates: `skills/gentle-ai/references/response-format.md`.
+
+- **Quick answers / clarifications**: 1–3 direct lines; lead with the answer with no forced headings or tables.
+- **Mid-flight / progress updates**: calm 3-beat rhythm — (1) 1 lead sentence naming what finished and the concrete outcome; (2) 2–5 flat `- Label: value` bullets using inline backticks (`T1`, `30 → 27`, `go vet`, paths, counts) so the terminal theme highlights key tokens; (3) 1 short closing line naming what was launched or comes next.
+- **Plans, diagnostics/blockers, reviews, and task closures**: double-layer executive-first layout — (1) 1–2 line plain-language outcome/verdict up front + flat `- Label: value` bullets covering what works, failed, or changed; (2) compact technical Markdown table when comparing ≥3 structured items (files, checks, findings, commits) or a short `diff` block (`+`/`-`) for concrete before/after outcomes; (3) crisp next step (only when a decision or action remains); (4) mandatory `Risk: item N (<reason>)` or `Risk: none` on its own final line.
+- **Visual discipline**: zero decorative emoji clutter; highlight IDs, metrics, `A → B` deltas, paths, and commands with inline backticks; use bold contrast sparingly; keep status tokens crisp (`PASS` / `WARN` / `FAIL` / `ACK` / `PARTIAL`); use clickable `file://` basename links (never `sidecar://`); never dump raw logs inline.

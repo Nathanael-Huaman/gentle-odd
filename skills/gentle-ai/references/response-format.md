@@ -1,0 +1,121 @@
+# Response Format Reference
+
+Adaptive, executive-first formatting for terminal and editor chat surfaces. Keep replies calm, scannable, and backtick-accented without changing ODD rules, scope, or language boundaries.
+
+## Turn Scaling Matrix
+
+| Turn Type | Structure | When to Use |
+| :--- | :--- | :--- |
+| 1. Quick answer / clarification | 1–3 direct lines | Simple questions, short confirmations, open clarifications |
+| 2. Mid-flight progress update | 3-beat rhythm (lead → 2–5 bullets → next) | Ongoing multi-task work after a step or subagent finishes |
+| 3. Plan / proposal | Executive lead + bullets + table/diff + next + `Risk:` | Read-only proposals, design options, pre-edit plans |
+| 4. Diagnostic / blocker / audit | Verdict + bullets + table/diff + next + `Risk:` | Failures, root-cause analysis, 4R / Judgment Day findings |
+| 5. Task closure | Executive lead + bullets + table + next + `Risk:` | Final delivery summary once runnable work completes |
+
+## Templates
+
+### 1. Quick Answer / Clarification
+
+Lead directly with the answer or single focused question in 1–3 lines. Omit headings, tables, and `Risk:`.
+
+```markdown
+Yes — `rules/AGENTS.md` is `19,530` bytes (`< 24,576` limit), and `wc -c` confirms `0` qualifiers were dropped.
+Should I proceed with `T2` on `internal/cliout` next, or pause after reviewing `T1`?
+```
+
+### 2. Mid-Flight Progress Update (3-Beat Rhythm)
+
+1. **Lead sentence**: name what finished and its concrete outcome.
+2. **Flat bullets (2–5)**: `- Label: value` with inline backticks for IDs, metrics, `A → B` deltas, commands, and paths.
+3. **Closing line**: state what was launched or what runs next.
+
+```markdown
+Finished `T1` by updating the response rules and template reference without touching existing ODD qualifiers.
+
+- Rules size: `18,169 → 19,530` bytes (`rules/AGENTS.md`, well under `24,576`)
+- Templates added: `5` turn types in [response-format.md](file:///repo/skills/gentle-ai/references/response-format.md)
+- Index link: added `Response Format` reference to [SKILL.md](file:///repo/skills/gentle-ai/SKILL.md)
+
+Now running `go test -count=1 -race ./...` and `T2` (`internal/cliout`).
+```
+
+### 3. Plan / Proposal
+
+1. Plain-language 1–2 line summary up front + flat `- Label: value` bullets for scope and decisions.
+2. Compact table (`≥3` structured items) or short `diff` block for concrete before/after structure.
+3. Crisp next step (only if an action or approval remains) + `Risk:` on its own final line.
+
+```markdown
+Proposed adding a shared `internal/cliout` renderer so `rdd`, `profiles`, and `runner` emit TUI-boxed ANSI output on TTY while keeping piped `--json` 100% unchanged.
+
+- Output contract: TTY defaults to boxed UI; `--json` or non-TTY defaults to machine JSON
+- Palette: pastel-dark ANSI (`NO_COLOR` and `TERM=dumb` respected)
+- Affected commands: `rdd`, `profile`, `agent roles|run`
+
+| Slice | Surface | Verification |
+| :--- | :--- | :--- |
+| `T1` | `rules/AGENTS.md`, `skills/gentle-ai/**` | `wc -c` + qualifier diff |
+| `T2` | `scripts/src/internal/cliout/**`, `rdd`, `profiles`, `runner` | `go test -count=1 -race ./...` |
+| `T3` | Full build + local install | `CGO_ENABLED=0` + `agy plugin validate` |
+
+Next: approve `T1`/`T2` execution or adjust the default TTY behavior.
+
+Risk: item 3 (changes shared CLI output routing across existing commands)
+```
+
+### 4. Diagnostic / Blocker / Audit
+
+1. Plain-language verdict up front + flat `- Label: value` bullets for root cause, impact, and evidence.
+2. Compact findings table (`≥3` items) or short `diff` block showing expected vs. observed output; never dump raw logs.
+3. Concrete unblock step + `Risk:` on its own final line.
+
+````markdown
+Verification returned `PARTIAL` because `profile show` failed ANSI width alignment when `NO_COLOR=1` was combined with a multi-byte branch name.
+
+- Failing probe: `NO_COLOR=1 gentle-odd profile show --pretty` (`FAIL`, right border shifted `+2` cols)
+- Passing baseline: `gentle-odd profile show --json` (`PASS`, schema unchanged)
+- Root cause: `len(s)` counted UTF-8 bytes instead of `utf8.RuneCountInString`
+
+```diff
+- pad := width - len(visible)
++ pad := width - utf8.RuneCountInString(visible)
+```
+
+Next: patch width calculation in `internal/cliout` and re-run `go test -count=1 -race ./...`.
+
+Risk: item 3 (shared border padding helper affects all boxed CLI commands)
+````
+
+### 5. Task Closure
+
+1. 1–2 line plain-language outcome up front + flat `- Label: value` bullets summarizing what changed, passed, or remains.
+2. Compact technical table (`≥3` checks, files, or commits).
+3. Crisp next step (only when a decision or follow-up action remains) + mandatory `Risk:` on its own final line.
+
+```markdown
+Completed `S1` and `S2`: agent response formatting rules are in place and the `gentle-odd` CLI renders pastel-dark TUI boxes on TTY with unchanged `--json` output.
+
+- Response contract: `rules/AGENTS.md` updated (`19,530` bytes) with `5` reference templates
+- CLI output: `internal/cliout` wired into `rdd`, `profiles`, and `runner` (`PASS`)
+- Validation: `go test -count=1 -race ./...` passed across `9` packages; `agy plugin validate --strict` `PASS`
+
+| Check | Scope | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| `go test -count=1 -race ./...` | All `9` Go packages | `PASS` | `cliout`, `rdd`, `profiles`, `runner` covered |
+| `wc -c rules/AGENTS.md` | Prompt size budget | `PASS` | `19,530 / 24,576` bytes |
+| `agy plugin validate --strict` | Installed local plugin | `PASS` | `0` warnings or errors |
+
+Next: review the diff and commit when ready, or run `gentle-odd profile show --pretty` to inspect live ANSI output.
+
+Risk: item 3 (shared `rules/AGENTS.md` contract and CLI command output paths updated)
+```
+
+## Terminal Readability Checklist
+
+- **Backtick highlighting**: wrap IDs (`T1`, `S1`), counts/deltas (`30 → 27`, `19,530` bytes), commands (`go vet`), paths, and status tokens in inline backticks so terminal themes highlight them automatically.
+- **Crisp status tokens**: use uppercase `PASS`, `WARN`, `FAIL`, `ACK`, `PARTIAL`; avoid decorative emojis or icon clutter.
+- **Bold sparingly**: reserve bold for bullet labels (`- Label: value`) or one short phrase; never bold whole paragraphs.
+- **Short table cells**: keep cells scannable without wrapping; use tables only when comparing `≥3` structured items.
+- **`diff` blocks**: use fenced ```` ```diff ```` (`+`/`-`) for focused before/after changes instead of pasting multi-line file chunks.
+- **Links and logs**: link files with `[basename](file:///abs/path)` (never `sidecar://`); summarize test/command results instead of dumping raw logs.
+- **Reply language**: match the human's latest message language for prose while keeping technical artifacts, code, commands, and status tokens in English unless explicitly overridden.
