@@ -190,6 +190,39 @@ func TestVerifierTempCwdDoesNotSetRepoRootToScratch(t *testing.T) {
 	if !strings.Contains(res3.Output, "repo_root=/real/project") { t.Errorf("explicit repo root must be preserved, got %q", res3.Output) }
 }
 
+func TestVerifierTempRepoRootWipeCorrection(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv(EnvChild, "")
+	t.Setenv(EnvDepth, "")
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-stub.sh")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf 'repo_root=%s\\n' \"$GENTLE_ODD_REPO_ROOT\"\n"), 0o755); err != nil { t.Fatal(err) }
+	t.Setenv(EnvAgyBin, stub)
+	eval := func(p string) string { r, err := filepath.EvalSymlinks(p); if err != nil { return filepath.Clean(p) }; return r }
+	scratch := eval(t.TempDir())
+	sub := filepath.Join(scratch, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil { t.Fatal(err) }
+	outside := eval(t.TempDir())
+	orig, _ := os.Getwd()
+	defer func() { _ = os.Chdir(orig) }()
+	cases := []struct{ name, envRoot, chdir, want string }{
+		{"explicit repo root == cwd preserved", scratch, outside, scratch},
+		{"unset + getwd == cwd keeps cwd", "", scratch, scratch},
+		{"unset + getwd subdir of cwd keeps cwd", "", sub, scratch},
+		{"unset + getwd outside cwd uses getwd", "", outside, outside},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvRepoRoot, tc.envRoot)
+			if err := os.Chdir(tc.chdir); err != nil { t.Fatal(err) }
+			defer func() { _ = os.Chdir(orig) }()
+			res, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-verify", Cwd: scratch, Prompt: "Risk: item 2 (verify)\nprobe"})
+			if err != nil { t.Fatalf("%v res=%+v", err, res) }
+			if !strings.Contains(res.Output, "repo_root="+tc.want) { t.Errorf("got %q want repo_root=%q", res.Output, tc.want) }
+		})
+	}
+}
+
 // writeStubAgy installs an always-success agy stub and returns its dir.
 func writeStubAgy(t *testing.T) string {
 	t.Helper()

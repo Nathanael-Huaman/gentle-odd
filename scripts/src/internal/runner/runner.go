@@ -358,12 +358,16 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 
 	repoRootEnv := cwd
 	if spec.Role == "gentle-ai-verify" && guard.IsTempSubdir(cwd) {
-		if envRoot := strings.TrimSpace(os.Getenv(EnvRepoRoot)); envRoot != "" && envRoot != cwd {
+		if envRoot := strings.TrimSpace(os.Getenv(EnvRepoRoot)); envRoot != "" {
 			repoRootEnv = envRoot
-		} else if wd, err := os.Getwd(); err == nil && wd != "" && wd != cwd {
-			repoRootEnv = wd
-		} else {
-			repoRootEnv = ""
+		} else if wd, err := os.Getwd(); err == nil && wd != "" {
+			rw := filepath.Clean(wd)
+			if r, e := filepath.EvalSymlinks(rw); e == nil { rw = r }
+			rc := filepath.Clean(cwd)
+			if r, e := filepath.EvalSymlinks(rc); e == nil { rc = r }
+			inside := rw == rc
+			if rel, e := filepath.Rel(rc, rw); e == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) { inside = true }
+			if !inside { repoRootEnv = wd } // outside cwd (scratch launch); else keep cwd fail-closed
 		}
 	}
 	childEnv := append(os.Environ(),
