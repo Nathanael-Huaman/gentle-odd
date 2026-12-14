@@ -61,7 +61,7 @@ func TestTempScratchShellPolicy(t *testing.T) {
 		{"rm -rf "+filepath.Join(scratch,"root-link"), "force_ask"},
 		{"rm -rf ~/Desktop/foo", "force_ask"}, {"rm -rf /tmp/ok && rm -rf ./repo", "force_ask"},
 		{"rm -rf "+filepath.Join(scratch,"one")+" /", "force_ask"},
-	} { t.Run(tc.cmd,func(t *testing.T) { if got:=invoke(tc.cmd,scratch); got!=tc.want { t.Errorf("got %s want %s",got,tc.want) } }) }
+	} { t.Run(tc.cmd,func(t *testing.T) { if got:=invoke(tc.cmd,"/non-temp-project"); got!=tc.want { t.Errorf("got %s want %s",got,tc.want) } }) }
 }
 
 func TestTempScratchShellPolicy_VerifierRunnerAndExtraBoundaries(t *testing.T) {
@@ -118,6 +118,136 @@ func TestTempScratchShellPolicy_VerifierRunnerAndExtraBoundaries(t *testing.T) {
 	if got := parentInvoke("rm -rf " + scratch); got != "force_ask" { t.Errorf("temp-hosted repoRoot rm: got %s want force_ask", got) }
 	if got := parentInvoke("rm -rf " + filepath.Join(scratch, "sub")); got != "force_ask" { t.Errorf("descendant of temp repoRoot rm: got %s want force_ask", got) }
 	if got := parentInvoke("rm -rf " + filepath.Join(t.TempDir(), "one")); got == "force_ask" { t.Errorf("unrelated temp subdir should be allow, got force_ask") }
+}
+
+func TestParentTempCwdProtectedAndAliasConflictFailClosed(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	scratch := t.TempDir()
+	otherScratch := t.TempDir()
+	if err := os.WriteFile(filepath.Join(scratch, "auth.js"), []byte("console.log(1)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nonTempRepo := filepath.Join(string(filepath.Separator), "non-temp-repo")
+
+	// 1. R1-TEMP-CLEANUP-CWD-UNPROTECTED & R3-PARENT-TEMP-CWD-UNUSED-IN-HOOK:
+	// Non-temp GENTLE_ODD_REPO_ROOT with temp-hosted CommonInput.Cwd (or Args Cwd) must protect that temp cwd from rm -rf.
+	t.Setenv(runner.EnvChild, "")
+	t.Setenv(runner.EnvRole, "")
+	t.Setenv(runner.EnvRepoRoot, nonTempRepo)
+
+	for _, tc := range []struct {
+		name    string
+		inCwd   string
+		args    map[string]any
+		want    string
+	}{
+		{
+			name:  "non-temp repo root with temp CommonInput.Cwd protects temp cwd itself",
+			inCwd: scratch,
+			args:  map[string]any{"CommandLine": "rm -rf " + scratch},
+			want:  "force_ask",
+		},
+		{
+			name:  "non-temp repo root with temp CommonInput.Cwd protects temp cwd descendant",
+			inCwd: scratch,
+			args:  map[string]any{"CommandLine": "rm -rf " + filepath.Join(scratch, "sub")},
+			want:  "force_ask",
+		},
+		{
+			name:  "non-temp repo root with temp Args.Cwd protects effectiveCmdCwd",
+			inCwd: nonTempRepo,
+			args:  map[string]any{"CommandLine": "rm -rf " + scratch, "Cwd": scratch},
+			want:  "force_ask",
+		},
+		{
+			name:  "non-temp repo root with temp Args.Cwd protects effectiveCmdCwd descendant",
+			inCwd: nonTempRepo,
+			args:  map[string]any{"CommandLine": "rm -rf " + filepath.Join(scratch, "sub"), "WorkingDirectory": scratch},
+			want:  "force_ask",
+		},
+		{
+			name:  "unrelated temp subdir remains allow",
+			inCwd: scratch,
+			args:  map[string]any{"CommandLine": "rm -rf " + filepath.Join(otherScratch, "one")},
+			want:  "allow",
+		},
+		{
+			name:  "alias conflict denies parent temp-cleanup exemption",
+			inCwd: nonTempRepo,
+			args:  map[string]any{"CommandLine": "rm -rf " + filepath.Join(otherScratch, "one"), "Cwd": scratch, "WorkingDirectory": nonTempRepo},
+			want:  "force_ask",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: tc.inCwd},
+				ToolCall:    ToolCallPayload{Name: "run_command", Args: tc.args},
+			}).Decision
+			if got != tc.want {
+				t.Errorf("got %s want %s", got, tc.want)
+			}
+		})
+	}
+
+	// 2. R1-CWD-ARG-ALIAS-CONFLICT:
+	// Multiple alias keys in Args must fail closed for gentle-ai-verify (never relax child shell-mutation gate).
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-verify")
+	t.Setenv(runner.EnvRepoRoot, "")
+
+	for _, tc := range []struct {
+		name  string
+		inCwd string
+		args  map[string]any
+		want  string
+	}{
+		{
+			name:  "conflicting Cwd=scratch and WorkingDirectory=repo",
+			inCwd: nonTempRepo,
+			args:  map[string]any{"CommandLine": "node auth.js", "Cwd": scratch, "WorkingDirectory": nonTempRepo},
+			want:  "deny",
+		},
+		{
+			name:  "conflicting empty Cwd and populated WorkingDirectory=scratch from non-temp Cwd",
+			inCwd: nonTempRepo,
+			args:  map[string]any{"CommandLine": "node auth.js", "Cwd": "", "WorkingDirectory": scratch},
+			want:  "deny",
+		},
+		{
+			name:  "conflicting empty Cwd and populated WorkingDirectory=scratch even when CommonInput.Cwd=scratch",
+			inCwd: scratch,
+			args:  map[string]any{"CommandLine": "node auth.js", "Cwd": "", "WorkingDirectory": scratch},
+			want:  "deny",
+		},
+		{
+			name:  "conflicting Cwd=scratch and cwd=scratch",
+			inCwd: scratch,
+			args:  map[string]any{"CommandLine": "node auth.js", "Cwd": scratch, "cwd": scratch},
+			want:  "deny",
+		},
+		{
+			name:  "preserve single empty Cwd with CommonInput.Cwd=scratch",
+			inCwd: scratch,
+			args:  map[string]any{"CommandLine": "node auth.js", "Cwd": ""},
+			want:  "allow",
+		},
+		{
+			name:  "preserve single WorkingDirectory=scratch",
+			inCwd: nonTempRepo,
+			args:  map[string]any{"CommandLine": "node auth.js", "WorkingDirectory": scratch},
+			want:  "allow",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: tc.inCwd},
+				ToolCall:    ToolCallPayload{Name: "run_command", Args: tc.args},
+			}).Decision
+			if got != tc.want {
+				t.Errorf("got %s want %s", got, tc.want)
+			}
+		})
+	}
 }
 
 func initHookRepo(t *testing.T) string {

@@ -508,13 +508,23 @@ func resolveTargetAbs(cwd, targetPath string) string {
 	}
 }
 
-func extractCmdCwdArg(args map[string]any) string {
+func extractCmdCwdArg(args map[string]any) (string, bool) {
+	present := 0
+	var val string
 	for _, key := range []string{"Cwd", "cwd", "WorkingDirectory", "working_directory"} {
-		if v, ok := args[key]; ok {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" { return strings.TrimSpace(s) }
+		v, ok := args[key]
+		if !ok {
+			continue
+		}
+		present++
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" && val == "" {
+			val = strings.TrimSpace(s)
 		}
 	}
-	return ""
+	if present > 1 {
+		return "", true
+	}
+	return val, false
 }
 
 func isBypassSandboxArg(args map[string]any) bool {
@@ -552,11 +562,26 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 		if !anyChild {
 			advisory = rddDeliveryAdvisory(cwd, cmdLine)
 		}
+		cmdCwdArg, cmdCwdConflict := extractCmdCwdArg(in.ToolCall.Args)
+		effectiveCmdCwd := cwd
+		if cmdCwdConflict {
+			effectiveCmdCwd = ""
+		} else if cmdCwdArg != "" {
+			cand := cmdCwdArg
+			if !filepath.IsAbs(cand) {
+				cand = filepath.Join(cwd, cand)
+			}
+			effectiveCmdCwd = filepath.Clean(cand)
+		}
 		// repoRoot for exemption is env root if set else effective cwd (parent session cwd)
 		existingRepoRoot := strings.TrimSpace(os.Getenv(runner.EnvRepoRoot))
 		protectRoot := existingRepoRoot
 		if protectRoot == "" { protectRoot = cwd }
-		if matches := guard.RecognizeDestructiveCommands(cmdLine); len(matches) > 0 && (anyChild || !guard.IsSafeTempCleanupForRepo(cmdLine, protectRoot, "")) {
+		safeTempCleanup := !cmdCwdConflict && guard.IsSafeTempCleanupForRepo(cmdLine, protectRoot, cwd)
+		if safeTempCleanup && effectiveCmdCwd != "" && effectiveCmdCwd != cwd {
+			safeTempCleanup = guard.IsSafeTempCleanupForRepo(cmdLine, protectRoot, effectiveCmdCwd)
+		}
+		if matches := guard.RecognizeDestructiveCommands(cmdLine); len(matches) > 0 && (anyChild || !safeTempCleanup) {
 			m := matches[0]
 			if anyChild {
 				return PreToolUseOutput{
@@ -587,12 +612,6 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 			repoRoot := cwd
 			readOnly := true
 			var allowedSurfaces []string
-			effectiveCmdCwd := cwd
-			if v := extractCmdCwdArg(in.ToolCall.Args); v != "" {
-				cand := v
-				if !filepath.IsAbs(cand) { cand = filepath.Join(cwd, cand) }
-				effectiveCmdCwd = filepath.Clean(cand)
-			}
 			if child {
 				if role == "gentle-ai-verify" {
 					repoRoot = strings.TrimSpace(os.Getenv(runner.EnvRepoRoot))
