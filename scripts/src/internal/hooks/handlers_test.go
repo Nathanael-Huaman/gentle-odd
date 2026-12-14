@@ -1736,10 +1736,71 @@ func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
 	if err := profiles.RunCLI([]string{"mode", "set", profiles.ModeOrganic, "--scope", "repo", "--cwd", repo}); err != nil {
 		t.Fatal(err)
 	}
-	// Genuinely outside repo and outside OS temp (t.TempDir() is under $TMPDIR on macOS).
-	outsideDir := filepath.Join(os.TempDir(), "..", "..", "gentle-odd-outside-dir")
-	outsideFile := filepath.Join(outsideDir, "scratch.go")
-	outsideFile = filepath.Clean(outsideFile)
+	// Build a writable, auto-cleaned directory genuinely outside both repo and
+	// all OS temp roots recognized by isTempPath. On macOS stock $TMPDIR
+	// (/var/folders/.../T/), scoping TMPDIR to a child of t.TempDir() puts
+	// filepath.Join(outer, "outside") outside isTempPath while staying writable
+	// inside sandbox and cleaned up automatically. On Linux (where t.TempDir()
+	// lives under hardcoded /tmp), fall back to a cleaned directory under
+	// os.UserCacheDir() / os.UserHomeDir().
+	outer := t.TempDir()
+	scopedTmp := filepath.Join(outer, "tmp")
+	if err := os.MkdirAll(scopedTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", scopedTmp)
+
+	repoResolved := resolveTargetAbs(repo, repo)
+	isInsideRepo := func(p string) bool {
+		rel, err := filepath.Rel(repoResolved, resolveTargetAbs(repo, p))
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+
+	outsideDir := filepath.Join(outer, "outside")
+	if isTempPath(outsideDir) || isTempPath(resolveTargetAbs(repo, outsideDir)) || isInsideRepo(outsideDir) {
+		outsideDir = ""
+		var bases []string
+		if d, err := os.UserCacheDir(); err == nil && d != "" {
+			bases = append(bases, d)
+		}
+		if d, err := os.UserHomeDir(); err == nil && d != "" {
+			bases = append(bases, d)
+		}
+		for _, base := range bases {
+			if isTempPath(base) || isTempPath(resolveTargetAbs(repo, base)) {
+				continue
+			}
+			if err := os.MkdirAll(base, 0o755); err != nil {
+				continue
+			}
+			parent, err := os.MkdirTemp(base, "gentle-odd-outside-*")
+			if err != nil {
+				continue
+			}
+			cand := filepath.Join(parent, "outside")
+			if isTempPath(cand) || isTempPath(resolveTargetAbs(repo, cand)) || isInsideRepo(cand) {
+				_ = os.RemoveAll(parent)
+				continue
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(parent) })
+			outsideDir = cand
+			break
+		}
+		if outsideDir == "" {
+			t.Fatalf("could not allocate writable outside-repo non-temp directory")
+		}
+	}
+	if isTempPath(outsideDir) || isTempPath(resolveTargetAbs(repo, outsideDir)) {
+		t.Fatalf("outsideDir %q must not be classified as a temp path", outsideDir)
+	}
+	if isInsideRepo(outsideDir) {
+		t.Fatalf("outsideDir %q must not be inside repo %q", outsideDir, repo)
+	}
+	if _, err := os.Stat(outsideDir); !os.IsNotExist(err) {
+		t.Fatalf("expected outsideDir %q to not exist initially, stat err=%v", outsideDir, err)
+	}
+
+	outsideFile := filepath.Clean(filepath.Join(outsideDir, "scratch.go"))
 
 	out := HandlePreToolUse(PreToolUseInput{
 		CommonInput: CommonInput{Cwd: repo},
@@ -1748,11 +1809,9 @@ func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
 	if out.Decision != "ask" {
 		t.Fatalf("expected ask for organic parent write outside repo, got %+v", out)
 	}
-	if !strings.Contains(out.Reason, outsideFile) && !strings.Contains(out.Reason, filepath.Clean(outsideFile)) {
-		// On macOS /var -> /private/var; accept resolved form too.
-		if eval, err := filepath.EvalSymlinks(outsideFile); err != nil || !strings.Contains(out.Reason, eval) {
-			t.Errorf("expected reason naming resolved absolute path %q, got %q", outsideFile, out.Reason)
-		}
+	resolvedOutsideFile := resolveTargetAbs(repo, outsideFile)
+	if !strings.Contains(out.Reason, outsideFile) && !strings.Contains(out.Reason, resolvedOutsideFile) {
+		t.Errorf("expected reason naming resolved absolute path %q (or %q), got %q", resolvedOutsideFile, outsideFile, out.Reason)
 	}
 
 	// OS temp write allowed.
@@ -1793,7 +1852,15 @@ func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
 	}
 
 	// Symlink inside temp pointing outside repo/temp -> ask with real target.
-	tempLinkDir := t.TempDir()
+	// Use a subdirectory of scopedTmp (not t.TempDir(), which caches the first
+	// pre-Setenv parent) so tempLinkDir is guaranteed to be inside isTempPath.
+	tempLinkDir := filepath.Join(scopedTmp, "link-test")
+	if err := os.MkdirAll(tempLinkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !isTempPath(resolveTargetAbs(repo, tempLinkDir)) {
+		t.Fatalf("tempLinkDir %q must be classified as a temp path", tempLinkDir)
+	}
 	realOutside := filepath.Join(outsideDir, "real.go")
 	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
 		t.Fatal(err)
