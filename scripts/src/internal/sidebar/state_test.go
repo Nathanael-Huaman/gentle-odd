@@ -357,6 +357,46 @@ func TestParseTaskLineParenthesizedAndBareStatusFormats(t *testing.T) {
 			wantTitle:  "(done, custom note) — Mixed unknown paren phrase preserved",
 			wantStatus: "pending",
 		},
+		{
+			name:       "explicit_bracket_status_not_overwritten_by_bare_status_in_title",
+			line:       "- T1 [S1] [done] failed: handle timeout",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "failed: handle timeout",
+			wantStatus: "done",
+		},
+		{
+			name:       "explicit_paren_status_not_overwritten_by_bare_status_in_title",
+			line:       "- T1 (delegated, done) failed: handle timeout",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "failed: handle timeout",
+			wantStatus: "done",
+		},
+		{
+			name:       "nested_balanced_parens_in_status_tag",
+			line:       "- T1 (done (verified)) — Fix bug",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Fix bug",
+			wantStatus: "done",
+		},
+		{
+			name:       "unbalanced_open_parens_degrades_gracefully",
+			line:       "- T1 (done (verified — Fix bug",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "(done (verified — Fix bug",
+			wantStatus: "pending",
+		},
+		{
+			name:       "partially_unbalanced_nested_parens_not_misstripped",
+			line:       "- T1 (done (verified) — Fix bug",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "(done (verified) — Fix bug",
+			wantStatus: "pending",
+		},
 	}
 
 	for _, tc := range cases {
@@ -726,10 +766,10 @@ func TestResolveRDDStatus(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			status, lineage, reviewDue, tier := resolveRDDStatus(tc.rep, tc.statusErr, tc.ass, tc.assessErr, tc.committedOnly)
-			if status != tc.wantStatus || lineage != tc.wantLineage || reviewDue != tc.wantReviewDue || tier != tc.wantTier {
+			got := resolveRDDStatus(tc.rep, tc.statusErr, tc.ass, tc.assessErr, tc.committedOnly)
+			if got.Status != tc.wantStatus || got.Lineage != tc.wantLineage || got.ReviewDue != tc.wantReviewDue || got.Tier != tc.wantTier {
 				t.Fatalf("resolveRDDStatus() = (%q, %q, %v, %q), want (%q, %q, %v, %q)",
-					status, lineage, reviewDue, tier,
+					got.Status, got.Lineage, got.ReviewDue, got.Tier,
 					tc.wantStatus, tc.wantLineage, tc.wantReviewDue, tc.wantTier)
 			}
 		})
@@ -794,10 +834,10 @@ func TestCollectRDDStatusAckPreservedOnDetachedAndWorkingTree(t *testing.T) {
 			t.Fatalf("rdd.Acknowledge(committed): %v", err)
 		}
 
-		_, _, _, status, lineage, reviewDue, tier := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0})
-		if status != "acknowledged" || lineage != rec.LineageID || reviewDue || tier != "high_risk" {
+		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0})
+		if got.Status != "acknowledged" || got.Lineage != rec.LineageID || got.ReviewDue || got.Tier != "high_risk" {
 			t.Fatalf("committed detached ack: collectRDDStatus = (%q, %q, %v, %q), want (%q, %q, false, %q)",
-				status, lineage, reviewDue, tier, "acknowledged", rec.LineageID, "high_risk")
+				got.Status, got.Lineage, got.ReviewDue, got.Tier, "acknowledged", rec.LineageID, "high_risk")
 		}
 	})
 
@@ -817,10 +857,10 @@ func TestCollectRDDStatusAckPreservedOnDetachedAndWorkingTree(t *testing.T) {
 			t.Fatalf("rdd.Acknowledge(wt): %v", err)
 		}
 
-		_, _, _, wtStatus, wtLineage, wtReviewDue, wtTier := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 1})
-		if wtStatus != "acknowledged" || wtLineage != wtRec.LineageID || wtReviewDue || wtTier != "high_risk" {
+		wtGot := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 1})
+		if wtGot.Status != "acknowledged" || wtGot.Lineage != wtRec.LineageID || wtGot.ReviewDue || wtGot.Tier != "high_risk" {
 			t.Fatalf("working-tree ack: collectRDDStatus = (%q, %q, %v, %q), want (%q, %q, false, %q)",
-				wtStatus, wtLineage, wtReviewDue, wtTier, "acknowledged", wtRec.LineageID, "high_risk")
+				wtGot.Status, wtGot.Lineage, wtGot.ReviewDue, wtGot.Tier, "acknowledged", wtRec.LineageID, "high_risk")
 		}
 	})
 }

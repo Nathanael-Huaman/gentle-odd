@@ -173,7 +173,7 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 		}
 	}
 
-	rddMode, rddBackend, rddBackendVer, rddStatus, rddLineage, rddDue, rddTier := collectRDDStatus(repoRoot, gitSum)
+	rddSum := collectRDDStatus(repoRoot, gitSum)
 	engOK, engVer := probeEngram(ctx)
 
 	return SlowSnapshot{
@@ -182,13 +182,13 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 		Profile:           profile,
 		ProfileSource:     profSource,
 		Git:               gitSum,
-		RDDMode:           rddMode,
-		RDDBackend:        rddBackend,
-		RDDBackendVersion: rddBackendVer,
-		RDDStatus:         rddStatus,
-		RDDLineage:        rddLineage,
-		RDDReviewDue:      rddDue,
-		RDDTier:           rddTier,
+		RDDMode:           rddSum.Mode,
+		RDDBackend:        rddSum.Backend,
+		RDDBackendVersion: rddSum.BackendVersion,
+		RDDStatus:         rddSum.Status,
+		RDDLineage:        rddSum.Lineage,
+		RDDReviewDue:      rddSum.ReviewDue,
+		RDDTier:           rddSum.Tier,
 		EngramOK:          engOK,
 		EngramVersion:     engVer,
 	}
@@ -269,17 +269,11 @@ func resolveRepoRoot(ctx context.Context, cwd string) string {
 }
 
 func runGitTimeout(ctx context.Context, cwd string, args ...string) (string, error) {
-	gCtx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(gCtx, "git", args...)
-	cmd.Dir = cwd
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	out, err := runGitRawTimeout(ctx, cwd, args...)
+	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return strings.TrimSpace(out), nil
 }
 
 func runGitRawTimeout(ctx context.Context, cwd string, args ...string) (string, error) {
@@ -404,46 +398,68 @@ func parseNumstatStats(raw string) (files, added, deleted int) {
 	return files, added, deleted
 }
 
-func collectRDDStatus(repoRoot string, gitSum GitSummary) (mode, backend, backendVer, status, lineage string, reviewDue bool, tier string) {
+type rddStatusSummary struct {
+	Mode           string
+	Backend        string
+	BackendVersion string
+	Status         string
+	Lineage        string
+	ReviewDue      bool
+	Tier           string
+}
+
+func collectRDDStatus(repoRoot string, gitSum GitSummary) rddStatusSummary {
 	modeState := rdd.ResolveMode(repoRoot)
-	mode = modeState.Mode
+	mode := modeState.Mode
 	if mode == "" {
 		mode = "on"
 	}
 
 	be := rdd.ResolveBackend(repoRoot)
-	backend = be.Effective
+	backend := be.Effective
 	if backend == "" {
 		backend = rdd.BackendNative
 	}
-	backendVer = be.GentleAIVersion
+
+	summary := rddStatusSummary{
+		Mode:           mode,
+		Backend:        backend,
+		BackendVersion: be.GentleAIVersion,
+	}
 
 	if mode == "off" {
-		return mode, backend, backendVer, "off", "", false, "off"
+		summary.Status = "off"
+		summary.Tier = "off"
+		return summary
 	}
 	if !gitSum.IsRepo {
-		return mode, backend, backendVer, "no git", "", false, ""
+		summary.Status = "no git"
+		return summary
 	}
 
 	rep, statusErr := rdd.Status(repoRoot, "")
 	committedOnly := gitSum.DirtyCount == 0
 	ass, assessErr := rdd.Assess(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: committedOnly})
-	status, lineage, reviewDue, tier = resolveRDDStatus(rep, statusErr, ass, assessErr, committedOnly)
-	return mode, backend, backendVer, status, lineage, reviewDue, tier
+	resolved := resolveRDDStatus(rep, statusErr, ass, assessErr, committedOnly)
+	resolved.Mode = summary.Mode
+	resolved.Backend = summary.Backend
+	resolved.BackendVersion = summary.BackendVersion
+	return resolved
 }
 
 // resolveRDDStatus reconciles the latest RDD receipt with the current candidate assessment.
-func resolveRDDStatus(rep *rdd.StatusReport, statusErr error, ass *rdd.Assessment, assessErr error, committedOnly bool) (status, lineage string, reviewDue bool, tier string) {
+func resolveRDDStatus(rep *rdd.StatusReport, statusErr error, ass *rdd.Assessment, assessErr error, committedOnly bool) rddStatusSummary {
+	var out rddStatusSummary
 	var latestHeadSHA, latestCandidateSHA string
 	if statusErr == nil && rep != nil && rep.LatestReceipt != nil {
-		lineage = rep.LatestReceipt.LineageID
-		status = strings.TrimSpace(rep.LatestReceipt.Status)
+		out.Lineage = rep.LatestReceipt.LineageID
+		out.Status = strings.TrimSpace(rep.LatestReceipt.Status)
 		latestHeadSHA = strings.TrimSpace(rep.LatestReceipt.HeadSHA)
 		latestCandidateSHA = strings.TrimSpace(rep.LatestReceipt.CandidateSHA256)
 	}
 
 	ackCoversCurrent := false
-	if status == "acknowledged" && assessErr == nil && ass != nil {
+	if out.Status == "acknowledged" && assessErr == nil && ass != nil {
 		if committedOnly {
 			ackCoversCurrent = latestHeadSHA != "" && strings.EqualFold(latestHeadSHA, strings.TrimSpace(ass.HeadSHA))
 		} else {
@@ -452,35 +468,35 @@ func resolveRDDStatus(rep *rdd.StatusReport, statusErr error, ass *rdd.Assessmen
 	}
 
 	if assessErr == nil && ass != nil {
-		tier = ass.Tier
-		reviewDue = ass.ReviewDue
+		out.Tier = ass.Tier
+		out.ReviewDue = ass.ReviewDue
 		assessHeadSHA := strings.TrimSpace(ass.HeadSHA)
 		switch {
-		case status == "frozen" || status == "approved" || status == "correction_required" || status == "escalated":
+		case out.Status == "frozen" || out.Status == "approved" || out.Status == "correction_required" || out.Status == "escalated":
 			// Active in-flight receipt takes precedence.
 		case ackCoversCurrent:
-			reviewDue = false
+			out.ReviewDue = false
 		case ass.ReviewDue:
-			status = "review_due"
-			reviewDue = true
-		case status == "acknowledged":
+			out.Status = "review_due"
+			out.ReviewDue = true
+		case out.Status == "acknowledged":
 			if latestHeadSHA != "" && assessHeadSHA != "" && !strings.EqualFold(latestHeadSHA, assessHeadSHA) {
-				status = "up to date"
-				lineage = ""
+				out.Status = "up to date"
+				out.Lineage = ""
 			}
 		default:
-			status = "up to date"
+			out.Status = "up to date"
 		}
 	}
 
-	if status == "" {
+	if out.Status == "" {
 		if statusErr != nil || assessErr != nil {
-			status = "unavailable"
+			out.Status = "unavailable"
 		} else {
-			status = "up to date"
+			out.Status = "up to date"
 		}
 	}
-	return status, lineage, reviewDue, tier
+	return out
 }
 
 func probeEngram(ctx context.Context) (bool, string) {
@@ -722,7 +738,7 @@ tagLoop:
 			rem = after
 			strippedTag = true
 		case '(':
-			end := strings.IndexByte(rem, ')')
+			end := closingParenIndex(rem)
 			if end < 0 {
 				break tagLoop
 			}
@@ -741,13 +757,34 @@ tagLoop:
 		}
 	}
 
-	if strippedTag {
+	if strippedTag && status == "" {
 		if bareSt, afterBare, ok := consumeBareStatusWord(rem); ok {
 			status = bareSt
 			rem = afterBare
 		}
 	}
 	return strings.TrimLeft(rem, ":.-—– \t"), status
+}
+
+// closingParenIndex returns the index of the ')' balancing the leading '(' in s,
+// or -1 when s does not start with '(' or has unbalanced parentheses.
+func closingParenIndex(s string) int {
+	if s == "" || s[0] != '(' {
+		return -1
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func hasColonAfterBrackets(s string) bool {
@@ -802,17 +839,24 @@ func parseParenMetadataTag(tag string) (string, bool) {
 	return status, true
 }
 
+var taskRouteTokens = []string{
+	"inline+verify",
+	"delegated+verify",
+	"inline",
+	"delegated",
+}
+
 func isParenRouteToken(tok string) bool {
 	low := strings.ToLower(strings.TrimSpace(tok))
 	if strings.HasPrefix(low, "route:") {
 		low = strings.TrimSpace(strings.TrimPrefix(low, "route:"))
 	}
-	switch low {
-	case "inline", "delegated", "inline+verify", "delegated+verify":
-		return true
-	default:
-		return false
+	for _, rt := range taskRouteTokens {
+		if low == rt {
+			return true
+		}
 	}
+	return false
 }
 
 // consumeBareStatusWord consumes a leading status word only when it reaches
@@ -857,6 +901,13 @@ func hasLeadingBareStatusDelimiter(after string) bool {
 	return false
 }
 
+func matchesTokenWithDelimiter(low, token string) bool {
+	return low == token ||
+		strings.HasPrefix(low, token+"(") ||
+		strings.HasPrefix(low, token+" (") ||
+		strings.HasPrefix(low, token+":")
+}
+
 func parseStatusMarker(seg string) (string, bool) {
 	low := strings.ToLower(strings.TrimSpace(seg))
 	if low == "" {
@@ -866,10 +917,7 @@ func parseStatusMarker(seg string) (string, bool) {
 		low = strings.TrimSpace(strings.TrimPrefix(low, "status:"))
 	}
 	for _, cand := range taskStatusCandidates {
-		if low == cand.prefix ||
-			strings.HasPrefix(low, cand.prefix+"(") ||
-			strings.HasPrefix(low, cand.prefix+" (") ||
-			strings.HasPrefix(low, cand.prefix+":") {
+		if matchesTokenWithDelimiter(low, cand.prefix) {
 			return cand.status, true
 		}
 	}
@@ -881,19 +929,14 @@ func isMetadataSegment(seg string) bool {
 	if low == "" {
 		return true
 	}
-	if specRefRe.MatchString(low) {
+	if specRefRe.MatchString(low) || isParenRouteToken(low) {
 		return true
 	}
 	if _, ok := parseStatusMarker(low); ok {
 		return true
 	}
-	for _, prefix := range []string{
-		"inline+verify", "delegated+verify", "inline", "delegated", "status:", "route:",
-	} {
-		if low == prefix ||
-			strings.HasPrefix(low, prefix+"(") ||
-			strings.HasPrefix(low, prefix+" (") ||
-			strings.HasPrefix(low, prefix+":") {
+	for _, rt := range taskRouteTokens {
+		if matchesTokenWithDelimiter(low, rt) {
 			return true
 		}
 	}

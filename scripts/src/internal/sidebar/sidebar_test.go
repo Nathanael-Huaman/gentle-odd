@@ -708,9 +708,9 @@ func TestCollectRDDStatusUnavailableOnErrors(t *testing.T) {
 	})
 
 	dir := t.TempDir()
-	_, _, _, status, _, _, _ := collectRDDStatus(dir, GitSummary{IsRepo: true})
-	if status != "unavailable" {
-		t.Fatalf("collectRDDStatus on errors = %q, want %q", status, "unavailable")
+	got := collectRDDStatus(dir, GitSummary{IsRepo: true})
+	if got.Status != "unavailable" {
+		t.Fatalf("collectRDDStatus on errors = %q, want %q", got.Status, "unavailable")
 	}
 }
 
@@ -731,9 +731,9 @@ func TestCollectRDDStatusUnavailableOnPartialAssessError(t *testing.T) {
 		t.Fatalf("expected rdd.Assess on non-git dir %q to return an error", dir)
 	}
 
-	_, _, _, status, _, _, _ := collectRDDStatus(dir, GitSummary{IsRepo: true})
-	if status != "unavailable" {
-		t.Fatalf("collectRDDStatus on partial assess error = %q, want %q", status, "unavailable")
+	got := collectRDDStatus(dir, GitSummary{IsRepo: true})
+	if got.Status != "unavailable" {
+		t.Fatalf("collectRDDStatus on partial assess error = %q, want %q", got.Status, "unavailable")
 	}
 }
 
