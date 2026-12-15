@@ -309,18 +309,47 @@ func TestRenderSectionOrderAndUsageLayout(t *testing.T) {
 	}
 }
 
-func TestJobsAndAgentsAutoHiddenWhenEmpty(t *testing.T) {
+func TestJobsAndAgentsAlwaysVisibleWhenEmpty(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	snap := sampleSnapshot(now)
 	snap.Live.Jobs = nil
 	snap.Live.Agents = nil
 
 	out := Render(snap, ViewState{Width: 50}, false)
-	if strings.Contains(out, "JOBS") {
-		t.Fatalf("expected JOBS to be auto-hidden when empty:\n%s", out)
+	for _, want := range []string{
+		"JOBS · idle",
+		"(no recent jobs)",
+		"AGENTS · idle",
+		"(no recent agents)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in expanded empty sidebar:\n%s", want, out)
+		}
 	}
-	if strings.Contains(out, "AGENTS") {
-		t.Fatalf("expected AGENTS to be auto-hidden when empty:\n%s", out)
+
+	// Folded empty sections still show idle headers without body placeholder lines.
+	var folded [6]bool
+	folded[1] = true
+	folded[2] = true
+	outFolded := Render(snap, ViewState{Width: 50, Folded: folded}, false)
+	for _, want := range []string{"▸ JOBS · idle", "▸ AGENTS · idle"} {
+		if !strings.Contains(outFolded, want) {
+			t.Fatalf("expected %q in folded empty sidebar:\n%s", want, outFolded)
+		}
+	}
+	for _, hidden := range []string{"(no recent jobs)", "(no recent agents)"} {
+		if strings.Contains(outFolded, hidden) {
+			t.Fatalf("expected %q to be hidden when folded:\n%s", hidden, outFolded)
+		}
+	}
+
+	// Even when snap.Live is nil, JOBS and AGENTS idle placeholders still render.
+	snap.Live = nil
+	outNil := Render(snap, ViewState{Width: 50}, false)
+	for _, want := range []string{"JOBS · idle", "(no recent jobs)", "AGENTS · idle", "(no recent agents)"} {
+		if !strings.Contains(outNil, want) {
+			t.Fatalf("expected %q when Live is nil:\n%s", want, outNil)
+		}
 	}
 }
 
@@ -389,12 +418,14 @@ func TestRenderSectionDividersBetweenBlocks(t *testing.T) {
 		})
 	})
 
-	t.Run("jobs_and_agents_auto_hidden", func(t *testing.T) {
+	t.Run("jobs_and_agents_empty_always_visible", func(t *testing.T) {
 		snap := sampleSnapshot(now)
 		snap.Live.Jobs = nil
 		snap.Live.Agents = nil
-		assertDividers(t, snap, 5, []string{
+		assertDividers(t, snap, 7, []string{
 			"TASKS · right-sidebar (1/3)",
+			"JOBS · idle",
+			"AGENTS · idle",
 			"CHANGES & REVIEW",
 			"MODEL USAGE · 5 runs",
 			"QUOTA · agy usage (",

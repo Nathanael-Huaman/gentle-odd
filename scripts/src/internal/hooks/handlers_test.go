@@ -732,6 +732,12 @@ func TestHooksJSONIncludesAllWriteTools_JDA005(t *testing.T) {
 			t.Errorf("hooks.json PostToolUse matcher missing write tool %q", tool)
 		}
 	}
+	if !preTools["invoke_subagent"] {
+		t.Errorf("hooks.json PreToolUse matcher missing invoke_subagent")
+	}
+	if !postTools["invoke_subagent"] {
+		t.Errorf("hooks.json PostToolUse matcher missing invoke_subagent")
+	}
 
 	// Verify HandlePreToolUse enforces surfaces for replace_file_content, multi_replace_file_content, write_to_file
 	t.Setenv(runner.EnvChild, "1")
@@ -2287,5 +2293,174 @@ func TestHandleStopNonIdlePreservesWorkingAndRunningJobs(t *testing.T) {
 	}
 	if len(st.Jobs) != 1 || st.Jobs[0].Status != "done" {
 		t.Errorf("normal idle Stop did not reconcile running job to done: %+v", st.Jobs)
+	}
+}
+
+func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+
+	repo := initHookRepo(t)
+	conv := "conv-native-subagent"
+
+	// Seed a runner-launched running agent to confirm Stop preserves it.
+	if err := telemetry.StartAgent(repo, telemetry.AgentEntry{
+		ID:     "runner-ag-1",
+		Role:   "gentle-ai-explore",
+		Model:  "gemini-4-carbon-low",
+		Effort: "low",
+		Status: "running",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Async invoke_subagent: PreToolUse starts native agent -> PostToolUse sees
+	// "Created the following subagent" and keeps it running -> non-idle Stop keeps it
+	// running -> idle Stop transitions it to done.
+	preAsync := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-worker",
+				"Role":     "Sidebar Worker",
+				"Model":    "claude-sonnet-5-5-high",
+			},
+		},
+	})
+	if preAsync.Decision != "allow" {
+		t.Fatalf("expected allow for invoke_subagent, got %+v", preAsync)
+	}
+
+	st, err := telemetry.LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 2 {
+		t.Fatalf("expected 2 agents after PreToolUse, got %+v", st.Agents)
+	}
+	asyncAg := st.Agents[1]
+	if asyncAg.Role != "gentle-ai-worker" || asyncAg.Model != "claude-sonnet-5-5-high" || asyncAg.Effort != "native" || asyncAg.Status != "running" {
+		t.Fatalf("unexpected native agent entry: %+v", asyncAg)
+	}
+
+	asyncPostPayload, _ := json.Marshal(map[string]any{
+		"conversationId": conv,
+		"cwd":            repo,
+		"toolCall": map[string]any{
+			"name": "invoke_subagent",
+			"args": map[string]any{"TypeName": "gentle-ai-worker", "Role": "Sidebar Worker"},
+		},
+		"toolResponse": "Created the following subagent: conv-child-1",
+	})
+	var cliOut bytes.Buffer
+	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(asyncPostPayload), &cliOut); err != nil {
+		t.Fatalf("RunCLI post-tool-use failed: %v", err)
+	}
+
+	st, _ = telemetry.LoadRepoState(repo)
+	if st.Agents[1].Status != "running" {
+		t.Fatalf("expected async invoke_subagent to stay running after PostToolUse, got %+v", st.Agents[1])
+	}
+
+	// Non-idle Stop (waiting on subagent) must keep native agent running.
+	notIdle := false
+	_ = HandleStop(StopInput{
+		CommonInput:       CommonInput{Cwd: repo, ConversationID: conv},
+		TerminationReason: "NO_TOOL_CALL",
+		FullyIdle:         &notIdle,
+	})
+	st, _ = telemetry.LoadRepoState(repo)
+	if st.Agents[1].Status != "running" {
+		t.Fatalf("expected non-idle Stop to keep native agent running, got %+v", st.Agents[1])
+	}
+
+	// Idle Stop transitions remaining native running agents to done, preserving runner agents.
+	idle := true
+	_ = HandleStop(StopInput{
+		CommonInput:       CommonInput{Cwd: repo, ConversationID: conv},
+		TerminationReason: "NO_TOOL_CALL",
+		FullyIdle:         &idle,
+	})
+	st, _ = telemetry.LoadRepoState(repo)
+	if st.Agents[1].Status != "done" || st.Agents[1].EndedAt == nil {
+		t.Fatalf("expected idle Stop to transition native agent to done, got %+v", st.Agents[1])
+	}
+	if st.Agents[0].Status != "running" {
+		t.Fatalf("expected idle Stop to preserve runner agent, got %+v", st.Agents[0])
+	}
+
+	// 2. Synchronous completion with Role fallback and Model="inherit" fallback.
+	preSync := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			Name: "invoke_subagent",
+			Args: map[string]any{"Role": "Code Reviewer"},
+		},
+	})
+	if preSync.Decision != "allow" {
+		t.Fatalf("expected allow, got %+v", preSync)
+	}
+	syncPostPayload, _ := json.Marshal(map[string]any{
+		"conversationId": conv,
+		"cwd":            repo,
+		"toolCall": map[string]any{
+			"name": "invoke_subagent",
+			"args": map[string]any{"Role": "Code Reviewer"},
+		},
+		"toolResponse": "Completed review.",
+	})
+	cliOut.Reset()
+	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(syncPostPayload), &cliOut); err != nil {
+		t.Fatalf("RunCLI post-tool-use failed: %v", err)
+	}
+	st, _ = telemetry.LoadRepoState(repo)
+	if len(st.Agents) != 3 {
+		t.Fatalf("expected 3 agents, got %+v", st.Agents)
+	}
+	syncAg := st.Agents[2]
+	if syncAg.Role != "Code Reviewer" || syncAg.Model != "inherit" || syncAg.Effort != "native" || syncAg.Status != "done" || syncAg.EndedAt == nil {
+		t.Fatalf("unexpected sync native agent: %+v", syncAg)
+	}
+
+	// 3. Failed completion with fallback role "subagent" and error string.
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: map[string]any{}},
+	})
+	failPostPayload, _ := json.Marshal(map[string]any{
+		"conversationId": conv,
+		"cwd":            repo,
+		"toolCall": map[string]any{
+			"name": "invoke_subagent",
+			"args": map[string]any{},
+		},
+		"error": "subagent launch failed",
+	})
+	cliOut.Reset()
+	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(failPostPayload), &cliOut); err != nil {
+		t.Fatalf("RunCLI post-tool-use failed: %v", err)
+	}
+	st, _ = telemetry.LoadRepoState(repo)
+	if len(st.Agents) != 4 {
+		t.Fatalf("expected 4 agents, got %+v", st.Agents)
+	}
+	failAg := st.Agents[3]
+	if failAg.Role != "subagent" || failAg.Model != "inherit" || failAg.Status != "failed" || failAg.EndedAt == nil {
+		t.Fatalf("unexpected failed native agent: %+v", failAg)
+	}
+
+	// 4. Child process must not record parent agent telemetry.
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: "child-conv"},
+		ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: map[string]any{"TypeName": "research"}},
+	})
+	t.Setenv(runner.EnvChild, "")
+	st, _ = telemetry.LoadRepoState(repo)
+	if len(st.Agents) != 4 {
+		t.Fatalf("child invoke_subagent mutated parent agents: %+v", st.Agents)
 	}
 }

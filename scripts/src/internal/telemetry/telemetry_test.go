@@ -191,11 +191,11 @@ func TestCorruptLiveStateRecoversWith0600Permissions(t *testing.T) {
 
 func TestPruneJobsAndAgents(t *testing.T) {
 	now := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
-	tOld := now.Add(-65 * time.Second)
-	t10 := now.Add(-50 * time.Second)
-	t20 := now.Add(-40 * time.Second)
-	t30 := now.Add(-30 * time.Second)
-	t40 := now.Add(-20 * time.Second)
+	tExpired := now.Add(-24*time.Hour - time.Minute)
+	tWithin24hOld := now.Add(-23 * time.Hour)
+	t10m := now.Add(-10 * time.Minute)
+	t5m := now.Add(-5 * time.Minute)
+	t1m := now.Add(-1 * time.Minute)
 	tStaleRun := now.Add(-16 * time.Minute)
 	tStaleBg := now.Add(-31 * time.Minute)
 	tFreshRun := now.Add(-5 * time.Minute)
@@ -210,20 +210,20 @@ func TestPruneJobsAndAgents(t *testing.T) {
 			{ID: "stale-bg", Status: "bg", StartedAt: tStaleBg},
 			{ID: "fresh-run", Status: "running", StartedAt: tFreshRun},
 			{ID: "fresh-bg", Status: "bg", StartedAt: tFreshBg},
-			{ID: "old-done", Status: "done", StartedAt: tOld.Add(-time.Second), EndedAt: &tOld, ExitCode: &code0},
-			{ID: "fin-1", Status: "done", StartedAt: t10.Add(-time.Second), EndedAt: &t10, ExitCode: &code0},
-			{ID: "fin-2", Status: "failed", StartedAt: t20.Add(-time.Second), EndedAt: &t20, ExitCode: &code1},
-			{ID: "fin-3", Status: "done", StartedAt: t30.Add(-time.Second), EndedAt: &t30, ExitCode: &code0},
-			{ID: "fin-4", Status: "done", StartedAt: t40.Add(-time.Second), EndedAt: &t40, ExitCode: &code0},
+			{ID: "expired-24h", Status: "done", StartedAt: tExpired.Add(-time.Second), EndedAt: &tExpired, ExitCode: &code0},
+			{ID: "fin-1", Status: "done", StartedAt: tWithin24hOld.Add(-time.Second), EndedAt: &tWithin24hOld, ExitCode: &code0},
+			{ID: "fin-2", Status: "failed", StartedAt: t10m.Add(-time.Second), EndedAt: &t10m, ExitCode: &code1},
+			{ID: "fin-3", Status: "done", StartedAt: t5m.Add(-time.Second), EndedAt: &t5m, ExitCode: &code0},
+			{ID: "fin-4", Status: "done", StartedAt: t1m.Add(-time.Second), EndedAt: &t1m, ExitCode: &code0},
 		},
 		Agents: []AgentEntry{
 			{ID: "ag-stale", Status: "running", StartedAt: now.Add(-31 * time.Minute)},
 			{ID: "ag-active", Status: "running", StartedAt: now.Add(-20 * time.Minute)},
-			{ID: "ag-old", Status: "done", StartedAt: tOld.Add(-time.Second), EndedAt: &tOld, ExitCode: &code0},
-			{ID: "ag-1", Status: "done", StartedAt: t10.Add(-time.Second), EndedAt: &t10, ExitCode: &code0},
-			{ID: "ag-2", Status: "failed", StartedAt: t20.Add(-time.Second), EndedAt: &t20, ExitCode: &code1},
-			{ID: "ag-3", Status: "done", StartedAt: t30.Add(-time.Second), EndedAt: &t30, ExitCode: &code0},
-			{ID: "ag-4", Status: "done", StartedAt: t40.Add(-time.Second), EndedAt: &t40, ExitCode: &code0},
+			{ID: "ag-expired-24h", Status: "done", StartedAt: tExpired.Add(-time.Second), EndedAt: &tExpired, ExitCode: &code0},
+			{ID: "ag-1", Status: "done", StartedAt: tWithin24hOld.Add(-time.Second), EndedAt: &tWithin24hOld, ExitCode: &code0},
+			{ID: "ag-2", Status: "failed", StartedAt: t10m.Add(-time.Second), EndedAt: &t10m, ExitCode: &code1},
+			{ID: "ag-3", Status: "done", StartedAt: t5m.Add(-time.Second), EndedAt: &t5m, ExitCode: &code0},
+			{ID: "ag-4", Status: "done", StartedAt: t1m.Add(-time.Second), EndedAt: &t1m, ExitCode: &code0},
 		},
 		Models: map[string]ModelUsageEntry{},
 	}
@@ -248,6 +248,101 @@ func TestPruneJobsAndAgents(t *testing.T) {
 		if !wantAgents[a.ID] {
 			t.Errorf("unexpected agent kept: %+v", a)
 		}
+	}
+
+	// Verify fewer than 3 finished entries within 24h (all >60s old) are all retained,
+	// while entries >24h old are pruned even if total finished < 3.
+	stFew := &RepoLiveState{
+		Version: LiveStateVersion,
+		Jobs: []JobEntry{
+			{ID: "too-old", Status: "done", StartedAt: tExpired.Add(-time.Second), EndedAt: &tExpired, ExitCode: &code0},
+			{ID: "kept-10m", Status: "done", StartedAt: t10m.Add(-time.Second), EndedAt: &t10m, ExitCode: &code0},
+			{ID: "kept-23h", Status: "failed", StartedAt: tWithin24hOld.Add(-time.Second), EndedAt: &tWithin24hOld, ExitCode: &code1},
+		},
+		Agents: []AgentEntry{
+			{ID: "ag-too-old", Status: "done", StartedAt: tExpired.Add(-time.Second), EndedAt: &tExpired, ExitCode: &code0},
+			{ID: "ag-kept-10m", Status: "done", StartedAt: t10m.Add(-time.Second), EndedAt: &t10m, ExitCode: &code0},
+			{ID: "ag-kept-23h", Status: "failed", StartedAt: tWithin24hOld.Add(-time.Second), EndedAt: &tWithin24hOld, ExitCode: &code1},
+		},
+		Models: map[string]ModelUsageEntry{},
+	}
+	stFew.Prune(now)
+	if len(stFew.Jobs) != 2 || stFew.Jobs[0].ID != "kept-10m" || stFew.Jobs[1].ID != "kept-23h" {
+		t.Fatalf("expected 2 finished jobs within 24h retained, got %+v", stFew.Jobs)
+	}
+	if len(stFew.Agents) != 2 || stFew.Agents[0].ID != "ag-kept-10m" || stFew.Agents[1].ID != "ag-kept-23h" {
+		t.Fatalf("expected 2 finished agents within 24h retained, got %+v", stFew.Agents)
+	}
+}
+
+func TestFinishNativeAgentAndCompleteSessionStop(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+
+	if err := StartAgent(repo, AgentEntry{
+		ID:     "runner-1",
+		Role:   "gentle-ai-worker",
+		Model:  "claude-sonnet-5-5-high",
+		Effort: "high",
+		Status: "running",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartAgent(repo, AgentEntry{
+		ID:     "native-1",
+		Role:   "gentle-ai-explore",
+		Model:  "inherit",
+		Effort: "native",
+		Status: "running",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartAgent(repo, AgentEntry{
+		ID:     "native-2",
+		Role:   "research",
+		Model:  "flash",
+		Effort: "native",
+		Status: "running",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := FinishNativeAgent(repo, "gentle-ai-explore", "done"); err != nil {
+		t.Fatalf("FinishNativeAgent failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 3 {
+		t.Fatalf("expected 3 agents, got %+v", st.Agents)
+	}
+	if st.Agents[0].Status != "running" {
+		t.Errorf("runner agent should remain running, got %+v", st.Agents[0])
+	}
+	if st.Agents[1].Status != "done" || st.Agents[1].EndedAt == nil {
+		t.Errorf("native-1 should be done with EndedAt, got %+v", st.Agents[1])
+	}
+	if st.Agents[2].Status != "running" {
+		t.Errorf("native-2 should still be running, got %+v", st.Agents[2])
+	}
+	if len(st.Models) != 0 {
+		t.Errorf("native agent finish should not pollute Models, got %+v", st.Models)
+	}
+
+	if err := CompleteSessionStop(repo, "conv-stop"); err != nil {
+		t.Fatalf("CompleteSessionStop failed: %v", err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Agents[0].Status != "running" {
+		t.Errorf("CompleteSessionStop must preserve runner-launched running agent, got %+v", st.Agents[0])
+	}
+	if st.Agents[2].Status != "done" || st.Agents[2].EndedAt == nil {
+		t.Errorf("CompleteSessionStop must transition remaining native running agent to done, got %+v", st.Agents[2])
 	}
 }
 

@@ -243,8 +243,7 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 	headerLines := renderHeaderLines(snap, innerW, color)
 
 	// Scrollable Body Sections in exact order:
-	// 1. TASKS, 2. JOBS (auto-hidden when empty), 3. AGENTS (auto-hidden when empty),
-	// 4. CHANGES & REVIEW, 5. MODEL USAGE, 6. QUOTA.
+	// 1. TASKS, 2. JOBS, 3. AGENTS, 4. CHANGES & REVIEW, 5. MODEL USAGE, 6. QUOTA.
 	var body []string
 	appendSection := func(sec []string) {
 		if len(sec) == 0 {
@@ -435,12 +434,22 @@ func renderTasksSection(snap *Snapshot, folded bool, innerW int, color bool) []s
 }
 
 func renderJobsSection(snap *Snapshot, now time.Time, folded bool, innerW int, color bool) []string {
-	if snap.Live == nil || len(snap.Live.Jobs) == 0 {
-		return nil
+	var jobs []telemetry.JobEntry
+	if snap.Live != nil {
+		jobs = snap.Live.Jobs
+	}
+	if len(jobs) == 0 {
+		if folded {
+			return []string{sectionTitle("▸ JOBS · idle", color)}
+		}
+		return []string{
+			sectionTitle("JOBS · idle", color),
+			cliout.Style("(no recent jobs)", cliout.Dim, color),
+		}
 	}
 
 	running := 0
-	for _, j := range snap.Live.Jobs {
+	for _, j := range jobs {
 		if j.Status == "running" || j.Status == "bg" {
 			running++
 		}
@@ -455,7 +464,7 @@ func renderJobsSection(snap *Snapshot, now time.Time, folded bool, innerW int, c
 	}
 
 	lines := []string{sectionTitle(headerText, color)}
-	for _, j := range snap.Live.Jobs {
+	for _, j := range jobs {
 		label := sanitizeSingleLine(j.Label)
 		if label == "" {
 			label = sanitizeSingleLine(j.Command)
@@ -473,12 +482,22 @@ func renderJobsSection(snap *Snapshot, now time.Time, folded bool, innerW int, c
 }
 
 func renderAgentsSection(snap *Snapshot, now time.Time, folded bool, innerW int, color bool) []string {
-	if snap.Live == nil || len(snap.Live.Agents) == 0 {
-		return nil
+	var agents []telemetry.AgentEntry
+	if snap.Live != nil {
+		agents = snap.Live.Agents
+	}
+	if len(agents) == 0 {
+		if folded {
+			return []string{sectionTitle("▸ AGENTS · idle", color)}
+		}
+		return []string{
+			sectionTitle("AGENTS · idle", color),
+			cliout.Style("(no recent agents)", cliout.Dim, color),
+		}
 	}
 
 	active := 0
-	for _, a := range snap.Live.Agents {
+	for _, a := range agents {
 		if a.Status == "running" {
 			active++
 		}
@@ -493,7 +512,7 @@ func renderAgentsSection(snap *Snapshot, now time.Time, folded bool, innerW int,
 	}
 
 	lines := []string{sectionTitle(headerText, color)}
-	for _, a := range snap.Live.Agents {
+	for _, a := range agents {
 		glyph := jobStatusGlyph(a.Status, color)
 		role := shortRoleName(a.Role)
 		model := ShortModelName(a.Model)

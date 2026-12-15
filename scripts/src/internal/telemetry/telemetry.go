@@ -22,11 +22,11 @@ import (
 const (
 	LiveStateVersion = "gentle-odd.live/v1"
 
-	finishedRetention   = 60 * time.Second
-	maxFinishedEntries  = 3
-	staleRunningJobTTL  = 15 * time.Minute
-	staleBgJobTTL       = 30 * time.Minute
-	staleRunningAgentTT = 30 * time.Minute
+	finishedRetentionTTL = 24 * time.Hour
+	maxFinishedEntries   = 3
+	staleRunningJobTTL   = 15 * time.Minute
+	staleBgJobTTL        = 30 * time.Minute
+	staleRunningAgentTT  = 30 * time.Minute
 
 	lockTimeout  = 2 * time.Second
 	quotaTimeout = 8 * time.Second
@@ -265,7 +265,7 @@ func pruneJobs(jobs []JobEntry, now time.Time) []JobEntry {
 			if j.EndedAt != nil {
 				end = *j.EndedAt
 			}
-			if !end.IsZero() && now.Sub(end) <= finishedRetention {
+			if !end.IsZero() && now.Sub(end) <= finishedRetentionTTL {
 				finished = append(finished, finishedItem{idx: i, endedAt: end, started: j.StartedAt})
 			}
 		}
@@ -313,7 +313,7 @@ func pruneAgents(agents []AgentEntry, now time.Time) []AgentEntry {
 			if a.EndedAt != nil {
 				end = *a.EndedAt
 			}
-			if !end.IsZero() && now.Sub(end) <= finishedRetention {
+			if !end.IsZero() && now.Sub(end) <= finishedRetentionTTL {
 				finished = append(finished, finishedItem{idx: i, endedAt: end, started: a.StartedAt})
 			}
 		}
@@ -565,7 +565,8 @@ func FinishJob(repoRoot, matchLabelOrCmd, status string, exitCode *int, taskID, 
 	})
 }
 
-// CompleteSessionStop sets session state to idle and reconciles any leftover running jobs to done.
+// CompleteSessionStop sets session state to idle and reconciles any leftover running jobs
+// and native invoke_subagent entries to done, preserving runner-launched agents.
 func CompleteSessionStop(repoRoot, conversationID string) error {
 	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
 		st.Session.State = "idle"
@@ -581,6 +582,46 @@ func CompleteSessionStop(repoRoot, conversationID string) error {
 				st.Jobs[i].EndedAt = &end
 			}
 		}
+		for i := range st.Agents {
+			if st.Agents[i].Status == "running" && st.Agents[i].Effort == "native" {
+				st.Agents[i].Status = "done"
+				st.Agents[i].EndedAt = &end
+			}
+		}
+	})
+}
+
+// FinishNativeAgent transitions the latest matching running native subagent
+// (Effort == "native") to done or failed without altering runner model usage stats.
+func FinishNativeAgent(repoRoot, role, status string) error {
+	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+		idx := -1
+		target := strings.TrimSpace(role)
+		if target != "" {
+			for i := len(st.Agents) - 1; i >= 0; i-- {
+				if st.Agents[i].Status == "running" && st.Agents[i].Effort == "native" && st.Agents[i].Role == target {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx < 0 {
+			for i := len(st.Agents) - 1; i >= 0; i-- {
+				if st.Agents[i].Status == "running" && st.Agents[i].Effort == "native" {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx < 0 {
+			return
+		}
+		if strings.TrimSpace(status) == "" {
+			status = "done"
+		}
+		end := now
+		st.Agents[idx].Status = status
+		st.Agents[idx].EndedAt = &end
 	})
 }
 

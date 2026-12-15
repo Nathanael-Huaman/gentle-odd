@@ -590,6 +590,16 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 				})
 			}
 		}
+		if tool == "invoke_subagent" && out.Decision == "allow" {
+			roleName, modelName := extractNativeAgentParams(in.ToolCall.Args)
+			_ = telemetry.StartAgent(repoRoot, telemetry.AgentEntry{
+				Role:      roleName,
+				Model:     modelName,
+				Effort:    "native",
+				Status:    "running",
+				StartedAt: time.Now().UTC(),
+			})
+		}
 	}
 	return out
 }
@@ -866,6 +876,9 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 				recordPostToolJob(repoRoot, cmdLine, in.Error, extra)
 			}
 		}
+		if tool == "invoke_subagent" {
+			recordPostToolNativeAgent(repoRoot, in.ToolCall.Args, in.Error, extra)
+		}
 	}
 
 	return map[string]any{}
@@ -1085,4 +1098,45 @@ func recordPostToolJob(repoRoot, cmdLine, errStr string, extra postToolUseExtra)
 		}
 	}
 	_ = telemetry.FinishJob(repoRoot, cmdLine, status, &code, "", "")
+}
+
+func extractStringArg(args map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if v, ok := args[key]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func extractNativeAgentParams(args map[string]any) (role, model string) {
+	role = extractStringArg(args, "TypeName", "typeName", "type_name", "Role", "role")
+	if role == "" {
+		role = "subagent"
+	}
+	model = extractStringArg(args, "Model", "model")
+	if model == "" {
+		model = "inherit"
+	}
+	return role, model
+}
+
+func recordPostToolNativeAgent(repoRoot string, args map[string]any, errStr string, extra postToolUseExtra) {
+	outText := extra.combinedText()
+	hasErr := strings.TrimSpace(errStr) != "" ||
+		(extra.ExitCode != nil && *extra.ExitCode != 0) ||
+		(extra.ExitCodeSnake != nil && *extra.ExitCodeSnake != 0)
+
+	if !hasErr && strings.Contains(strings.ToLower(outText), "created the following subagent") {
+		return
+	}
+
+	status := "done"
+	if hasErr {
+		status = "failed"
+	}
+	roleName, _ := extractNativeAgentParams(args)
+	_ = telemetry.FinishNativeAgent(repoRoot, roleName, status)
 }
