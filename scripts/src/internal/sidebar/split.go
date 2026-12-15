@@ -27,7 +27,7 @@ func RunSplit(args []string) error {
 	return RunSplitCLI(args, os.Stdout)
 }
 
-// RunSplitCLI opens a right-hand tmux split pane running `gentle-odd sidebar` when inside $TMUX
+// RunSplitCLI opens a right-hand split pane running `gentle-odd sidebar` in tmux or macOS Ghostty
 // (unless --print-only is set), or prints copyable terminal split instructions otherwise.
 func RunSplitCLI(args []string, stdout io.Writer) error {
 	if stdout == nil {
@@ -36,7 +36,8 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("split", flag.ContinueOnError)
 	cwdFlag := fs.String("cwd", "", "workspace directory")
 	widthFlag := fs.Int("width", DefaultWidth, "right sidebar width in columns (38-64)")
-	printOnly := fs.Bool("print-only", false, "print copyable split commands instead of executing tmux")
+	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "right sidebar width ratio percentage (20-50, used when --width is omitted)")
+	printOnly := fs.Bool("print-only", false, "print copyable split commands instead of executing tmux or osascript")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -45,47 +46,26 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	dir := strings.TrimSpace(*cwdFlag)
-	if dir == "" {
-		if wd, err := os.Getwd(); err == nil && wd != "" {
-			dir = wd
-		} else {
-			dir = "."
+	widthSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "width" {
+			widthSet = true
 		}
-	}
-	absCwd, err := filepath.Abs(dir)
-	if err != nil {
-		absCwd = filepath.Clean(dir)
-	} else {
-		absCwd = filepath.Clean(absCwd)
-	}
+	})
 
+	absCwd := resolveAbsCwd(*cwdFlag)
 	width := ClampWidth(*widthFlag)
 	widthStr := strconv.Itoa(width)
-
-	selfBin := "gentle-odd"
-	if exe, exeErr := splitExecutableFn(); exeErr == nil && strings.TrimSpace(exe) != "" {
-		selfBin = filepath.Clean(strings.TrimSpace(exe))
-	}
-
+	selfBin := resolveSelfBin()
 	color := splitColorEnabled(*noColor, stdout)
 
-	tmuxCwd := strings.ReplaceAll(absCwd, "#", "##")
-	sidebarCmdDisplay := fmt.Sprintf("%s sidebar --cwd %s --width %s", shellQuote(selfBin), shellQuote(absCwd), widthStr)
+	tmuxCwd := tmuxSafeCwd(absCwd)
+	sidebarCmdDisplay := buildSidebarCommand(selfBin, absCwd, true, width)
 	tmuxCmdDisplay := fmt.Sprintf("tmux split-window -h -d -l %s -c %s %s", widthStr, shellQuote(tmuxCwd), sidebarCmdDisplay)
 
 	if !*printOnly && strings.TrimSpace(os.Getenv("TMUX")) != "" {
-		tmuxArgs := []string{
-			"split-window", "-h", "-d", "-l", widthStr, "-c", tmuxCwd,
-			selfBin, "sidebar", "--cwd", absCwd, "--width", widthStr,
-		}
-		out, execErr := splitExecFn("tmux", tmuxArgs...)
-		if execErr != nil {
-			detail := sanitizeSingleLine(strings.TrimSpace(string(out)))
-			if detail != "" {
-				return fmt.Errorf("tmux split-window failed: %w (%s)", execErr, detail)
-			}
-			return fmt.Errorf("tmux split-window failed: %w", execErr)
+		if _, execErr := openTmuxSplit(absCwd, selfBin, width, false); execErr != nil {
+			return execErr
 		}
 
 		box := cliout.RenderBox("Gentle ODD · Sidebar Split", [][]cliout.Row{
@@ -100,6 +80,30 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 		return writeErr
 	}
 
+	if !*printOnly && isGhosttyEnv() {
+		layout := resolveGhosttyLayout(widthSet, *widthFlag, *ratioFlag)
+		ghosttySidebarCmd := buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols)
+		if _, execErr := openGhosttySplit(absCwd, ghosttySidebarCmd, layout.ResizePx); execErr != nil {
+			return execErr
+		}
+
+		box := cliout.RenderBox("Gentle ODD · Sidebar Split", [][]cliout.Row{
+			{
+				{Label: "Status", Value: cliout.StatusBadge("ok", color) + " (right pane opened, focus kept on left)"},
+				{Label: "Backend", Value: "Ghostty (AppleScript)"},
+				{Label: "Layout", Value: layout.summary()},
+				{Label: "Directory", Value: cliout.Style(absCwd, cliout.Cyan, color)},
+				{Label: "Command", Value: cliout.Style(ghosttySidebarCmd, cliout.Dim, color)},
+			},
+		}, color)
+		_, writeErr := fmt.Fprint(stdout, box)
+		return writeErr
+	}
+
+	startCmdDisplay := fmt.Sprintf("%s start --cwd %s", shellQuote(selfBin), shellQuote(absCwd))
+	if widthSet {
+		startCmdDisplay = fmt.Sprintf("%s --width %d", startCmdDisplay, width)
+	}
 	zellijCmdDisplay := fmt.Sprintf("zellij action new-pane --direction right --cwd %s -- %s", shellQuote(absCwd), sidebarCmdDisplay)
 	statuslineSnippet := fmt.Sprintf("~/.gemini/antigravity-cli/settings.json:\n{\"statusLine\": {\"command\": \"%s statusline\"}}", escapeJSONString(selfBin))
 
@@ -109,8 +113,9 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 			{Label: "Width", Value: fmt.Sprintf("%d cols", width)},
 		},
 		{
+			{Label: "Session launch", Value: cliout.Style(startCmdDisplay, cliout.Cyan, color)},
 			{Label: "tmux", Value: cliout.Style(tmuxCmdDisplay, cliout.Cyan, color)},
-			{Label: "Ghostty / iTerm2 / Warp", Value: "Split right (Cmd+D) and run:\n" + cliout.Style(sidebarCmdDisplay, cliout.Cyan, color)},
+			{Label: "Ghostty / iTerm2 / Warp", Value: "Ghostty splits natively via `gentle-odd split` / `gentle-odd start`, or split right (Cmd+D) and run:\n" + cliout.Style(sidebarCmdDisplay, cliout.Cyan, color)},
 			{Label: "Zellij", Value: cliout.Style(zellijCmdDisplay, cliout.Cyan, color)},
 		},
 		{
@@ -119,6 +124,54 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 	}, color)
 	_, writeErr := fmt.Fprint(stdout, box)
 	return writeErr
+}
+
+func resolveAbsCwd(raw string) string {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		if wd, err := os.Getwd(); err == nil && wd != "" {
+			dir = wd
+		} else {
+			dir = "."
+		}
+	}
+	absCwd, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	return filepath.Clean(absCwd)
+}
+
+func resolveSelfBin() string {
+	if exe, exeErr := splitExecutableFn(); exeErr == nil && strings.TrimSpace(exe) != "" {
+		return filepath.Clean(strings.TrimSpace(exe))
+	}
+	return "gentle-odd"
+}
+
+func tmuxSafeCwd(absCwd string) string {
+	return strings.ReplaceAll(absCwd, "#", "##")
+}
+
+func openTmuxSplit(absCwd, selfBin string, width int, capturePaneID bool) (string, error) {
+	widthStr := strconv.Itoa(ClampWidth(width))
+	tmuxCwd := tmuxSafeCwd(absCwd)
+	tmuxArgs := []string{"split-window", "-h", "-d"}
+	if capturePaneID {
+		tmuxArgs = append(tmuxArgs, "-P", "-F", "#{pane_id}")
+	}
+	tmuxArgs = append(tmuxArgs, "-l", widthStr, "-c", tmuxCwd,
+		selfBin, "sidebar", "--cwd", absCwd, "--width", widthStr,
+	)
+	out, execErr := splitExecFn("tmux", tmuxArgs...)
+	if execErr != nil {
+		detail := sanitizeSingleLine(strings.TrimSpace(string(out)))
+		if detail != "" {
+			return "", fmt.Errorf("tmux split-window failed: %w (%s)", execErr, detail)
+		}
+		return "", fmt.Errorf("tmux split-window failed: %w", execErr)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func splitColorEnabled(noColorFlag bool, stdout io.Writer) bool {

@@ -372,20 +372,22 @@ func TestRunSplitCLI_PrintOnlyAndOutsideTmux(t *testing.T) {
 		"settings.json",
 		"--width 64",
 		"sidebar",
+		"gentle-odd start",
 	} {
 		if !strings.Contains(joinedSpaced, want) {
 			t.Errorf("print-only box values missing %q:\n%s", want, text)
 		}
 	}
 
-	// Case 2: outside TMUX without --print-only falls back to instructions box.
+	// Case 2: outside TMUX and Ghostty without --print-only falls back to instructions box.
 	t.Setenv("TMUX", "")
+	t.Setenv("TERM_PROGRAM", "")
 	out.Reset()
 	if err := RunSplitCLI([]string{"--cwd", dir, "--width", "20", "--no-color"}, &out); err != nil {
 		t.Fatalf("RunSplitCLI outside tmux failed: %v", err)
 	}
 	if execCalled {
-		t.Fatal("splitExecFn must NOT be called when TMUX is empty")
+		t.Fatal("splitExecFn must NOT be called when TMUX is empty and not in Ghostty")
 	}
 	if !strings.Contains(boxColumnText(out.String(), " "), "--width 38") {
 		t.Errorf("expected width clamped to 38, got:\n%s", out.String())
@@ -502,6 +504,179 @@ func TestRunSplitCLI_EscapesTmuxFormatHashInCwd(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotArgs, wantArgs) {
 		t.Fatalf("tmux args =\n  %#v\nwant:\n  %#v", gotArgs, wantArgs)
+	}
+}
+
+func TestRunSplitCLI_GhosttyAndRatioAndSafeAppleScript(t *testing.T) {
+	base := t.TempDir()
+	// Include quotes and spaces to prove zero interpolation into AppleScript source.
+	trickyDir := filepath.Join(base, `proj "quoted" dir`)
+	if err := os.MkdirAll(trickyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	absDir, err := filepath.Abs(trickyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origExec := splitExecFn
+	origSelf := splitExecutableFn
+	origGOOS := splitGOOSFn
+	origCols := splitTermColsFn
+	t.Cleanup(func() {
+		splitExecFn = origExec
+		splitExecutableFn = origSelf
+		splitGOOSFn = origGOOS
+		splitTermColsFn = origCols
+	})
+
+	var gotName string
+	var gotArgs []string
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		return []byte("ghostty-term-9\n"), nil
+	}
+	splitExecutableFn = func() (string, error) {
+		return "/opt/bin/gentle-odd", nil
+	}
+	splitGOOSFn = func() string { return "darwin" }
+	splitTermColsFn = func() int { return 214 }
+
+	t.Setenv("TMUX", "")
+	t.Setenv("TERM_PROGRAM", " Ghostty ")
+	t.Setenv("PATH", "/opt/homebrew/bin:/usr/bin")
+
+	// 1. Default ratio 33% on 214 cols -> 70 cols right, resizePx = (107-70)*8 = 296, no --width in sidebarCmd.
+	var out bytes.Buffer
+	if err := RunSplitCLI([]string{"--cwd", trickyDir, "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI in Ghostty failed: %v", err)
+	}
+	if gotName != "osascript" {
+		t.Fatalf("exec binary = %q, want osascript", gotName)
+	}
+	if len(gotArgs) < 7 || gotArgs[0] != "-e" || gotArgs[2] != "--" {
+		t.Fatalf("unexpected osascript arg structure: %#v", gotArgs)
+	}
+	script := gotArgs[1]
+	if strings.Contains(script, absDir) || strings.Contains(script, "296") || strings.Contains(script, "quoted") {
+		t.Fatalf("dynamic arguments must NEVER be interpolated into AppleScript source:\n%s", script)
+	}
+	if !strings.Contains(script, "on run argv") || !strings.Contains(script, "split leftTerm direction right with configuration cfg") {
+		t.Fatalf("AppleScript missing expected static structure:\n%s", script)
+	}
+	if gotArgs[3] != absDir {
+		t.Errorf("argv[1] workDir = %q, want %q", gotArgs[3], absDir)
+	}
+	wantCmd := "/opt/bin/gentle-odd sidebar --cwd " + shellQuote(absDir)
+	if gotArgs[4] != wantCmd {
+		t.Errorf("argv[2] sidebarCmd = %q, want %q", gotArgs[4], wantCmd)
+	}
+	if gotArgs[5] != "296" {
+		t.Errorf("argv[3] resizePx = %q, want 296", gotArgs[5])
+	}
+	if gotArgs[6] != "/opt/homebrew/bin:/usr/bin" {
+		t.Errorf("argv[4] pathEnv = %q, want /opt/homebrew/bin:/usr/bin", gotArgs[6])
+	}
+
+	box := out.String()
+	for _, want := range []string{
+		"Gentle ODD · Sidebar Split",
+		"Ghostty (AppleScript)",
+		"~67% left / ~33% right",
+		"70 cols",
+	} {
+		if !strings.Contains(box, want) {
+			t.Errorf("Ghostty confirmation box missing %q:\n%s", want, box)
+		}
+	}
+
+	// 2. Explicit --width 50 overrides ratio and appends --width 50 to sidebar command; resizePx = (107-50)*8 = 456.
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", trickyDir, "--width", "50", "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI --width 50 in Ghostty failed: %v", err)
+	}
+	if !strings.Contains(gotArgs[4], "--width 50") {
+		t.Errorf("expected explicit --width 50 in sidebarCmd, got %q", gotArgs[4])
+	}
+	if gotArgs[5] != "456" {
+		t.Errorf("resizePx for --width 50 = %q, want 456", gotArgs[5])
+	}
+
+	// 3. Ratio clamping (10 -> 20, 80 -> 50) and cols <= 0 fallback to 214.
+	splitTermColsFn = func() int { return 0 }
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", trickyDir, "--ratio", "10", "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI --ratio 10 failed: %v", err)
+	}
+	// 214 * 20 / 100 = 42; (107 - 42) * 8 = 520.
+	if gotArgs[5] != "520" {
+		t.Errorf("resizePx for clamped --ratio 20 on fallback 214 cols = %q, want 520", gotArgs[5])
+	}
+
+	splitTermColsFn = func() int { return 200 }
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", trickyDir, "--ratio", "80", "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI --ratio 80 failed: %v", err)
+	}
+	// Clamped to 50% -> 100 cols == halfCols -> resizePx = 0.
+	if gotArgs[5] != "0" {
+		t.Errorf("resizePx for clamped --ratio 50 = %q, want 0", gotArgs[5])
+	}
+
+	// 4. Non-darwin GOOS falls back to instructions box without calling osascript.
+	splitGOOSFn = func() string { return "linux" }
+	calledOnLinux := false
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		calledOnLinux = true
+		return nil, nil
+	}
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", trickyDir, "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI on linux failed: %v", err)
+	}
+	if calledOnLinux {
+		t.Fatal("osascript must NOT be called when GOOS != darwin")
+	}
+
+	// 5. osascript failure propagates cleanly.
+	splitGOOSFn = func() string { return "darwin" }
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		return []byte("Ghostty got an error: AppleEvent handler failed"), errors.New("exit status 1")
+	}
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", trickyDir, "--no-color"}, &out); err == nil {
+		t.Fatal("expected error when osascript fails")
+	} else if !strings.Contains(err.Error(), "AppleEvent handler failed") {
+		t.Errorf("expected osascript stderr detail in error, got: %v", err)
+	}
+}
+
+func TestRunSplitCLI_TmuxPreferredInsideGhostty(t *testing.T) {
+	dir := t.TempDir()
+	origExec := splitExecFn
+	origGOOS := splitGOOSFn
+	t.Cleanup(func() {
+		splitExecFn = origExec
+		splitGOOSFn = origGOOS
+	})
+
+	var gotName string
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		gotName = name
+		return nil, nil
+	}
+	splitGOOSFn = func() string { return "darwin" }
+
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,7,0")
+	t.Setenv("TERM_PROGRAM", "ghostty")
+
+	var out bytes.Buffer
+	if err := RunSplitCLI([]string{"--cwd", dir, "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI failed: %v", err)
+	}
+	if gotName != "tmux" {
+		t.Fatalf("expected tmux to take precedence over Ghostty when $TMUX is set, got %q", gotName)
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -42,6 +43,8 @@ func main() {
 		err = sidebar.RunStatusline(os.Args[2:])
 	case "split":
 		err = sidebar.RunSplit(os.Args[2:])
+	case "start":
+		err = sidebar.RunStart(os.Args[2:])
 	case "hook":
 		err = hooks.RunCLI(os.Args[2:], os.Stdin, os.Stdout)
 	case "profile":
@@ -57,6 +60,14 @@ func main() {
 	}
 
 	if err != nil {
+		var exitErr *sidebar.ExitError
+		if errors.As(err, &exitErr) {
+			code := exitErr.ExitCode()
+			if code == 0 {
+				code = 1
+			}
+			os.Exit(code)
+		}
 		fmt.Fprintf(os.Stderr, "gentle-odd error: %v\n", err)
 		os.Exit(1)
 	}
@@ -67,8 +78,9 @@ func printUsage() {
 
 Usage:
   gentle-odd [ui|tui] [--cwd <dir>] [--snapshot]
+  gentle-odd start [--cwd <dir>] [--width <38-64>] [--ratio <20-50>] [--keep-sidebar] [--no-sidebar] [--print-only] [--no-color] [-- <agy args...>]
   gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--snapshot] [--json] [--no-color] [--refresh <ms>]
-  gentle-odd split [--cwd <dir>] [--width <38-64>] [--print-only] [--no-color]
+  gentle-odd split [--cwd <dir>] [--width <38-64>] [--ratio <20-50>] [--print-only] [--no-color]
   gentle-odd statusline [--cwd <dir>] [--json] [--no-color]
   gentle-odd hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>
   gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role|duplicate|rename|delete|export|import> [--pretty|--json] [flags]

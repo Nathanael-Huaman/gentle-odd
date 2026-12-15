@@ -55,9 +55,10 @@ The installer:
 gentle-odd
 gentle-odd [ui|tui] [--cwd <repo>] [--snapshot]
 
-# Live right-hand terminal sidebar, split pane launcher, and agy statusLine bridge
+# Live right-hand terminal sidebar, split pane launcher, one-command session launcher, and agy statusLine bridge
+gentle-odd start [--cwd <repo>] [--width <38-64>] [--ratio <20-50>] [--keep-sidebar] [--no-sidebar] [--print-only] [--no-color] [-- <agy args...>]
 gentle-odd sidebar|hud [--cwd <repo>] [--width <38-64>] [--snapshot] [--json] [--no-color] [--refresh <ms>]
-gentle-odd split [--cwd <repo>] [--width <38-64>] [--print-only] [--no-color]
+gentle-odd split [--cwd <repo>] [--width <38-64>] [--ratio <20-50>] [--print-only] [--no-color]
 gentle-odd statusline [--cwd <repo>] [--json] [--no-color]
 # TUI gestures:
 # - Modes tab: Enter/←→ adjust the focused setting; c/d duplicate the active profile,
@@ -142,10 +143,17 @@ gentle-odd version
 
 `gentle-odd sidebar` renders a live right-hand terminal panel (narrow `38–64` column rail, default `50`) showing repo/branch/state/ctx, active `odd/tasks/*.md` tasks, running/recent shell jobs (`JOBS`), subagents (`AGENTS`), working-tree diff & RDD status (`CHANGES & REVIEW`), per-model token & cache-hit stats (`MODEL USAGE`), and cached `agy usage` windows (`QUOTA`) with sleek horizontal `━`/`─` bars (`1–6` fold sections, `↑`/`↓`/`j`/`k` scroll, `r` refresh, `q` quit).
 
-Launch a right-hand split pane automatically inside `tmux` (keeping focus on your left `agy` pane), or print exact copyable commands for `tmux`, Ghostty, iTerm2, Warp, and Zellij:
+Launch `agy` (left) together with a live `gentle-odd sidebar` right pane in one command inside macOS Ghostty 1.3+ (via AppleScript, defaulting to a `~67% / ~33%` layout) or `tmux` — auto-closing the sidebar pane when `agy` exits unless `--keep-sidebar` is passed:
 
 ```bash
-gentle-odd split [--cwd <repo>] [--width 50]
+gentle-odd start [--cwd <repo>] [--ratio 33] [--keep-sidebar] [-- <agy args...>]
+gentle-odd start --print-only
+```
+
+Or open only the right-hand split pane automatically inside `tmux` or macOS Ghostty (keeping focus on your left `agy` pane), or print exact copyable commands for `tmux`, Ghostty, iTerm2, Warp, and Zellij:
+
+```bash
+gentle-odd split [--cwd <repo>] [--ratio 33] [--width 50]
 gentle-odd split --print-only
 ```
 
