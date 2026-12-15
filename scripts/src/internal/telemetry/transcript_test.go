@@ -546,3 +546,199 @@ func TestSyncSessionTranscriptsModelSwitchMalformedLineAndPreservesActiveModel(t
 		t.Errorf("CountedModels = %v, want 2 models", cur.CountedModels)
 	}
 }
+
+func TestSyncSessionTranscriptsUpsertsAndTracksNativeSubagentStatus(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "12345678-aaaa-bbbb-cccc-111111111111"
+	subDoneID := "8dfd7320-3df9-4e64-9ac5-1122f8a32c74"
+	subActiveID := "9abc1234-3df9-4e64-9ac5-223344556677"
+	subFallbackID := "7def5678-3df9-4e64-9ac5-334455667788"
+	runnerID := "deadbeef-3df9-4e64-9ac5-445566778899"
+
+	base := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+	ts := func(offsetSec int) string {
+		return base.Add(time.Duration(offsetSec) * time.Second).Format(time.RFC3339)
+	}
+
+	// Parent transcript calls invoke_subagent WITHOUT any PreToolUse StartAgent entry.
+	writeTranscriptLines(t, brainTranscriptPath(brain, parentID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":400,"output_tokens":80,"cache_read_tokens":1200,"created_at":"%s","tool_calls":[{"id":"tc-1","name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore","Role":"Codebase Explorer","Model":"inherit"}}]}`, ts(0)),
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","tool_call_id":"tc-1","created_at":"%s","content":"Created the following subagent: {\"conversationId\":\"%s\"}"}`, ts(1), subDoneID),
+		fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":200,"output_tokens":40,"cache_read_tokens":800,"created_at":"%s","tool_calls":[{"id":"tc-2","name":"invoke_subagent","arguments_json":"{\"TypeName\":\"gentle-ai-worker\",\"Model\":\"inherit\"}"}]}`, ts(60)),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","tool_call_id":"tc-2","created_at":"%s","content":"Created the following subagent: conversationId: %s"}`, ts(61), subActiveID),
+		// Runner command output MUST NEVER upsert or touch AgentEntry.
+		fmt.Sprintf(`{"step_index":4,"type":"GENERIC","status":"DONE","created_at":"%s","content":"Command exited with code 0.\n\nCommand output:\n{\"conversation_id\":\"%s\",\"response\":\"ok\"}"}`, ts(120), runnerID),
+	)
+
+	// subDoneID executes a tool first (status=DONE with tool_calls -> still running), then terminal PLANNER_RESPONSE (no tool_calls).
+	writeTranscriptLines(t, brainTranscriptPath(brain, subDoneID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":300,"output_tokens":60,"cache_read_tokens":900,"created_at":"%s","tool_calls":[{"name":"read_file"}]}`, ts(2)),
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","created_at":"%s","content":"file contents"}`, ts(5)),
+		fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":150,"output_tokens":40,"cache_read_tokens":1050,"created_at":"%s"}`, ts(10)),
+	)
+
+	// subActiveID only has a PLANNER_RESPONSE with pending tool_calls -> must remain "running".
+	writeTranscriptLines(t, brainTranscriptPath(brain, subActiveID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":250,"output_tokens":50,"cache_read_tokens":500,"created_at":"%s","tool_calls":[{"name":"grep_search"}]}`, ts(65)),
+	)
+
+	// Runner transcript exists on disk, must stay ignored.
+	writeTranscriptLines(t, brainTranscriptPath(brain, runnerID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"claude-sonnet-5-5-high","input_tokens":9000,"output_tokens":900,"created_at":"%s"}`, ts(125)),
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 2 {
+		t.Fatalf("expected 2 upserted native agents (zero runner agents), got %d: %+v", len(st.Agents), st.Agents)
+	}
+
+	byConv := map[string]AgentEntry{}
+	for _, ag := range st.Agents {
+		byConv[ag.ConversationID] = ag
+	}
+
+	doneAg, ok := byConv[subDoneID]
+	if !ok {
+		t.Fatalf("missing upserted agent for %s", subDoneID)
+	}
+	if doneAg.ID != "native-"+subDoneID[:8] {
+		t.Errorf("doneAg.ID = %q, want %q", doneAg.ID, "native-"+subDoneID[:8])
+	}
+	if doneAg.Role != "gentle-ai-explore" || doneAg.Effort != "native" {
+		t.Errorf("doneAg Role/Effort = %q/%q, want gentle-ai-explore/native", doneAg.Role, doneAg.Effort)
+	}
+	if doneAg.Model != "gemini-4-carbon-low" {
+		t.Errorf("doneAg.Model = %q, want gemini-4-carbon-low", doneAg.Model)
+	}
+	if doneAg.Status != "done" || doneAg.EndedAt == nil || doneAg.ExitCode == nil || *doneAg.ExitCode != 0 {
+		t.Errorf("expected doneAg status=done with EndedAt and ExitCode=0, got status=%q ended=%v exit=%v", doneAg.Status, doneAg.EndedAt, doneAg.ExitCode)
+	}
+	if doneAg.Usage.InputTokens != 450 || doneAg.Usage.OutputTokens != 100 || doneAg.Usage.CacheReadTokens != 1950 {
+		t.Errorf("doneAg.Usage = %+v, unexpected", doneAg.Usage)
+	}
+
+	activeAg, ok := byConv[subActiveID]
+	if !ok {
+		t.Fatalf("missing upserted agent for %s", subActiveID)
+	}
+	if activeAg.Role != "gentle-ai-worker" || activeAg.Model != "gemini-4-flash" {
+		t.Errorf("activeAg Role/Model = %q/%q, want gentle-ai-worker/gemini-4-flash", activeAg.Role, activeAg.Model)
+	}
+	if activeAg.Status != "running" || activeAg.EndedAt != nil {
+		t.Errorf("subagent with pending tool_calls must stay running with nil EndedAt, got status=%q ended=%v", activeAg.Status, activeAg.EndedAt)
+	}
+
+	// Now append a terminal PLANNER_RESPONSE (with 0 tokens) to subActiveID -> must transition to "done".
+	f, err := os.OpenFile(brainTranscriptPath(brain, subActiveID), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","created_at":"%s"}`+"\n", ts(80))); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// Also append a subagent result line WITHOUT preceding tool_calls in the new read window -> fallback role "subagent".
+	pf, err := os.OpenFile(brainTranscriptPath(brain, parentID), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pf.WriteString(fmt.Sprintf(`{"step_index":5,"type":"GENERIC","status":"DONE","created_at":"%s","content":"Created the following subagent: conversationId: %s"}`+"\n", ts(180), subFallbackID)); err != nil {
+		pf.Close()
+		t.Fatal(err)
+	}
+	pf.Close()
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, subFallbackID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-high","input_tokens":50,"output_tokens":10,"cache_read_tokens":100,"created_at":"%s"}`, ts(185)),
+	)
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("second SyncSessionTranscripts failed: %v", err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 3 {
+		t.Fatalf("expected 3 native agents, got %d: %+v", len(st.Agents), st.Agents)
+	}
+	byConv = map[string]AgentEntry{}
+	for _, ag := range st.Agents {
+		byConv[ag.ConversationID] = ag
+	}
+	if ag := byConv[subActiveID]; ag.Status != "done" || ag.EndedAt == nil || ag.ExitCode == nil || *ag.ExitCode != 0 {
+		t.Errorf("expected subActiveID to transition to done, got %+v", ag)
+	}
+	if ag := byConv[subFallbackID]; ag.Role != "subagent" || ag.Model != "gemini-4-hydrogen-high" || ag.Status != "done" {
+		t.Errorf("expected fallback role 'subagent' with resolved model and done status, got %+v", ag)
+	}
+	if _, ok := st.Models["claude-sonnet-5-5-high"]; ok {
+		t.Error("runner model must never be recorded")
+	}
+}
+
+func TestSyncSessionTranscriptsDeduplicatesPreToolUseNativeAgent(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "22222222-aaaa-bbbb-cccc-111111111111"
+	subID := "33333333-aaaa-bbbb-cccc-222222222222"
+	nowTS := time.Now().UTC().Add(-1 * time.Minute).Truncate(time.Second).Format(time.RFC3339)
+
+	// PreToolUse already created an unattached native AgentEntry without ConversationID.
+	if err := StartAgent(repo, AgentEntry{
+		ID:     "pretool-native-1",
+		Role:   "gentle-ai-explore",
+		Model:  "inherit",
+		Effort: "native",
+		Status: "running",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, parentID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":300,"tool_calls":[{"name":"invoke_subagent","arguments":{"TypeName":"gentle-ai-explore"}}]}`,
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","content":"Created the following subagent: conversationId: %s"}`, subID),
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, subID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":200,"output_tokens":40,"cache_read_tokens":600,"created_at":"%s"}`, nowTS),
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 {
+		t.Fatalf("expected deduplication into 1 agent (no duplicate upsert), got %d: %+v", len(st.Agents), st.Agents)
+	}
+	ag := st.Agents[0]
+	if ag.ID != "pretool-native-1" {
+		t.Errorf("expected existing PreToolUse entry ID preserved, got %q", ag.ID)
+	}
+	if ag.ConversationID != subID {
+		t.Errorf("ConversationID = %q, want %q", ag.ConversationID, subID)
+	}
+	if ag.Model != "gemini-4-carbon-low" || ag.Status != "done" || ag.EndedAt == nil {
+		t.Errorf("expected resolved model and done status, got %+v", ag)
+	}
+	if ag.Usage.InputTokens != 200 || ag.Usage.OutputTokens != 40 || ag.Usage.CacheReadTokens != 600 {
+		t.Errorf("unexpected agent usage: %+v", ag.Usage)
+	}
+}

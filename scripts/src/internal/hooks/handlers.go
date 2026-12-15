@@ -139,29 +139,56 @@ func RunCLI(args []string, r io.Reader, w io.Writer) error {
 	case "session-start":
 		var in CommonInput
 		_ = json.Unmarshal(raw, &in)
+		applyCommonSnakeFallback(raw, &in)
 		out = HandleSessionStart(in)
 	case "pre-invocation":
 		var in PreInvocationInput
 		_ = json.Unmarshal(raw, &in)
+		applyCommonSnakeFallback(raw, &in.CommonInput)
 		out = HandlePreInvocation(in)
 	case "pre-tool-use":
 		var in PreToolUseInput
 		_ = json.Unmarshal(raw, &in)
+		applyCommonSnakeFallback(raw, &in.CommonInput)
 		out = HandlePreToolUse(in)
 	case "post-tool-use":
 		var in PostToolUseInput
 		_ = json.Unmarshal(raw, &in)
+		applyCommonSnakeFallback(raw, &in.CommonInput)
 		var extra postToolUseExtra
 		_ = json.Unmarshal(raw, &extra)
 		out = handlePostToolUseWithExtra(in, extra)
 	case "stop":
 		var in StopInput
 		_ = json.Unmarshal(raw, &in)
+		applyCommonSnakeFallback(raw, &in.CommonInput)
 		out = HandleStop(in)
 	default:
 		return fmt.Errorf("unknown hook event %q", args[0])
 	}
 	return json.NewEncoder(w).Encode(out)
+}
+
+func applyCommonSnakeFallback(raw []byte, c *CommonInput) {
+	if c == nil || len(raw) == 0 {
+		return
+	}
+	if strings.TrimSpace(c.ConversationID) != "" && strings.TrimSpace(c.TranscriptPath) != "" {
+		return
+	}
+	var fb struct {
+		ConversationID string `json:"conversation_id"`
+		TranscriptPath string `json:"transcript_path"`
+	}
+	if err := json.Unmarshal(raw, &fb); err != nil {
+		return
+	}
+	if strings.TrimSpace(c.ConversationID) == "" && strings.TrimSpace(fb.ConversationID) != "" {
+		c.ConversationID = strings.TrimSpace(fb.ConversationID)
+	}
+	if strings.TrimSpace(c.TranscriptPath) == "" && strings.TrimSpace(fb.TranscriptPath) != "" {
+		c.TranscriptPath = strings.TrimSpace(fb.TranscriptPath)
+	}
 }
 
 func checkEngramHealth() string {
@@ -257,6 +284,7 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 				s.ActiveModel = strings.TrimSpace(in.ModelName)
 			}
 		})
+		_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
 	}
 
 	return InjectStepsOutput{
@@ -579,6 +607,7 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 				s.ConversationID = in.ConversationID
 			}
 		})
+		_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
 		if tool == "run_command" && out.Decision == "allow" {
 			cmdLine := extractCommandArg(in.ToolCall.Args)
 			if cmdLine != "" && !shouldSkipTelemetryJob(cmdLine) {
@@ -870,6 +899,7 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 				s.ConversationID = in.ConversationID
 			}
 		})
+		_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
 		if tool == "run_command" {
 			cmdLine := extractCommandArg(in.ToolCall.Args)
 			if cmdLine != "" && !shouldSkipTelemetryJob(cmdLine) {
@@ -879,6 +909,7 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 		if tool == "invoke_subagent" {
 			recordPostToolNativeAgent(repoRoot, in.ToolCall.Args, in.Error, extra)
 		}
+		_ = telemetry.SyncSessionTranscripts(repoRoot)
 	}
 
 	return map[string]any{}
@@ -924,6 +955,7 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 				s.ActiveModel = strings.TrimSpace(in.ModelName)
 			}
 		})
+		_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
 	}
 
 	if len(msgs) == 0 {
@@ -942,9 +974,13 @@ func HandleStop(in StopInput) StopOutput {
 		return StopOutput{Decision: "stop"}
 	}
 	recordStopTelemetry := func() {
-		if !isAnyChild(in.CommonInput) && !in.ContinuationActive && (in.FullyIdle == nil || *in.FullyIdle) {
+		if !isAnyChild(in.CommonInput) {
 			repoRoot := resolveTelemetryRepoRoot(resolveWorkingDir(in.CommonInput))
-			_ = telemetry.CompleteSessionStop(repoRoot, in.ConversationID)
+			_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
+			if !in.ContinuationActive && (in.FullyIdle == nil || *in.FullyIdle) {
+				_ = telemetry.CompleteSessionStop(repoRoot, in.ConversationID)
+				_ = telemetry.SyncSessionTranscripts(repoRoot)
+			}
 		}
 	}
 	// Never interrupt a turn waiting on active background tasks or subagents.
@@ -1125,6 +1161,11 @@ func extractNativeAgentParams(args map[string]any) (role, model string) {
 
 func recordPostToolNativeAgent(repoRoot string, args map[string]any, errStr string, extra postToolUseExtra) {
 	outText := extra.combinedText()
+	roleName, _ := extractNativeAgentParams(args)
+	if subConvID := telemetry.ExtractSubagentConversationID(outText); subConvID != "" {
+		_ = telemetry.AttachNativeAgentConversation(repoRoot, roleName, subConvID)
+	}
+
 	hasErr := strings.TrimSpace(errStr) != "" ||
 		(extra.ExitCode != nil && *extra.ExitCode != 0) ||
 		(extra.ExitCodeSnake != nil && *extra.ExitCodeSnake != 0)
@@ -1137,6 +1178,5 @@ func recordPostToolNativeAgent(repoRoot string, args map[string]any, errStr stri
 	if hasErr {
 		status = "failed"
 	}
-	roleName, _ := extractNativeAgentParams(args)
 	_ = telemetry.FinishNativeAgent(repoRoot, roleName, status)
 }

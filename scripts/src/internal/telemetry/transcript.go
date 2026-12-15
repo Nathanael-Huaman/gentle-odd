@@ -287,46 +287,51 @@ func findNativeAgentIndex(agents []AgentEntry, targetRole string) int {
 				return i
 			}
 		}
-		for i := len(agents) - 1; i >= 0; i-- {
-			if agents[i].Effort == "native" && agents[i].Role == targetRole {
-				return i
-			}
-		}
 	}
 	for i := len(agents) - 1; i >= 0; i-- {
 		if agents[i].Effort == "native" && agents[i].ConversationID == "" {
 			return i
 		}
 	}
-	for i := len(agents) - 1; i >= 0; i-- {
-		if agents[i].Effort == "native" {
-			return i
-		}
-	}
 	return -1
+}
+
+type discoveredSubagent struct {
+	convID    string
+	role      string
+	model     string
+	startedAt time.Time
 }
 
 type syncCandidate struct {
 	convID       string
 	explicitPath string
 	isSubagent   bool
+	meta         discoveredSubagent
+}
+
+type transcriptToolCall struct {
+	ID            string          `json:"id"`
+	Name          string          `json:"name"`
+	Args          map[string]any  `json:"args"`
+	Arguments     json.RawMessage `json:"arguments"`
+	ArgumentsJSON string          `json:"arguments_json"`
 }
 
 type transcriptLine struct {
-	Type            string `json:"type"`
-	StepIndex       int    `json:"step_index"`
-	Status          string `json:"status"`
-	Model           string `json:"model"`
-	InputTokens     int64  `json:"input_tokens"`
-	OutputTokens    int64  `json:"output_tokens"`
-	ThinkingTokens  int64  `json:"thinking_tokens"`
-	CacheReadTokens int64  `json:"cache_read_tokens"`
-	TotalTokens     int64  `json:"total_tokens"`
-	CreatedAt       string `json:"created_at"`
-	Content         string `json:"content"`
-	ToolCalls       []struct {
-		Name string `json:"name"`
-	} `json:"tool_calls"`
+	Type            string               `json:"type"`
+	StepIndex       int                  `json:"step_index"`
+	Status          string               `json:"status"`
+	Model           string               `json:"model"`
+	InputTokens     int64                `json:"input_tokens"`
+	OutputTokens    int64                `json:"output_tokens"`
+	ThinkingTokens  int64                `json:"thinking_tokens"`
+	CacheReadTokens int64                `json:"cache_read_tokens"`
+	TotalTokens     int64                `json:"total_tokens"`
+	CreatedAt       string               `json:"created_at"`
+	Content         string               `json:"content"`
+	ToolCallID      string               `json:"tool_call_id"`
+	ToolCalls       []transcriptToolCall `json:"tool_calls"`
 }
 
 type transcriptStepDelta struct {
@@ -336,13 +341,17 @@ type transcriptStepDelta struct {
 }
 
 type candidateSyncResult struct {
-	convID             string
-	path               string
-	isSubagent         bool
-	expectedPrevOffset int64
-	newOffset          int64
-	reset              bool
-	steps              []transcriptStepDelta
+	convID                  string
+	path                    string
+	isSubagent              bool
+	meta                    discoveredSubagent
+	expectedPrevOffset      int64
+	newOffset               int64
+	reset                   bool
+	steps                   []transcriptStepDelta
+	firstEventAt            time.Time
+	lastEventAt             time.Time
+	hasTerminalPlannerReply bool
 }
 
 // SyncSessionTranscripts incrementally syncs PLANNER_RESPONSE token usage from the active
@@ -364,7 +373,7 @@ func SyncSessionTranscripts(repoRoot string) error {
 	}
 
 	var results []candidateSyncResult
-	var discoveredSubagents []string
+	var discoveredSubagents []discoveredSubagent
 
 	for i := 0; i < len(queue); i++ {
 		cand := queue[i]
@@ -401,28 +410,35 @@ func SyncSessionTranscripts(repoRoot string) error {
 			continue
 		}
 
-		newOffset, steps, subIDs, err := scanTranscriptRange(resolvedPath, startOffset, lastStep, !cand.isSubagent, parentID)
+		scanRes, err := scanTranscriptRange(resolvedPath, startOffset, lastStep, !cand.isSubagent, parentID)
 		if err != nil {
 			continue
 		}
+		if scanRes.lastEventAt.IsZero() {
+			scanRes.lastEventAt = info.ModTime().UTC()
+		}
 
-		for _, subID := range subIDs {
-			discoveredSubagents = append(discoveredSubagents, subID)
-			if !seen[subID] {
-				seen[subID] = true
-				queue = append(queue, syncCandidate{convID: subID, isSubagent: true})
+		for _, sub := range scanRes.discovered {
+			discoveredSubagents = append(discoveredSubagents, sub)
+			if !seen[sub.convID] {
+				seen[sub.convID] = true
+				queue = append(queue, syncCandidate{convID: sub.convID, isSubagent: true, meta: sub})
 			}
 		}
 
-		if newOffset > startOffset || reset || len(steps) > 0 {
+		if scanRes.newOffset > startOffset || reset || len(scanRes.steps) > 0 {
 			results = append(results, candidateSyncResult{
-				convID:             cand.convID,
-				path:               resolvedPath,
-				isSubagent:         cand.isSubagent,
-				expectedPrevOffset: expectedPrevOffset,
-				newOffset:          newOffset,
-				reset:              reset,
-				steps:              steps,
+				convID:                  cand.convID,
+				path:                    resolvedPath,
+				isSubagent:              cand.isSubagent,
+				meta:                    cand.meta,
+				expectedPrevOffset:      expectedPrevOffset,
+				newOffset:               scanRes.newOffset,
+				reset:                   reset,
+				steps:                   scanRes.steps,
+				firstEventAt:            scanRes.firstEventAt,
+				lastEventAt:             scanRes.lastEventAt,
+				hasTerminalPlannerReply: scanRes.hasTerminalPlannerReply,
 			})
 		}
 	}
@@ -432,14 +448,15 @@ func SyncSessionTranscripts(repoRoot string) error {
 	}
 
 	return updateRepoState(repoRoot, func(live *RepoLiveState, now time.Time) {
-		for _, subID := range discoveredSubagents {
-			if _, exists := live.TranscriptCursors[subID]; !exists {
-				live.TranscriptCursors[subID] = TranscriptCursor{
+		for _, sub := range discoveredSubagents {
+			if _, exists := live.TranscriptCursors[sub.convID]; !exists {
+				live.TranscriptCursors[sub.convID] = TranscriptCursor{
 					LastStepIndex: -1,
 					IsSubagent:    true,
 					UpdatedAt:     now,
 				}
 			}
+			upsertOrUpdateNativeAgent(live, sub.convID, sub.role, sub.model, sub.startedAt, time.Time{}, TokenUsage{}, false, now)
 		}
 		for _, res := range results {
 			applyCandidateSyncResult(live, res, now)
@@ -481,6 +498,12 @@ func collectSyncCandidates(st *RepoLiveState) ([]syncCandidate, string) {
 			candidates = append(candidates, syncCandidate{
 				convID:     ag.ConversationID,
 				isSubagent: true,
+				meta: discoveredSubagent{
+					convID:    ag.ConversationID,
+					role:      ag.Role,
+					model:     ag.Model,
+					startedAt: ag.StartedAt,
+				},
 			})
 		}
 	}
@@ -490,30 +513,51 @@ func collectSyncCandidates(st *RepoLiveState) ([]syncCandidate, string) {
 			candidates = append(candidates, syncCandidate{
 				convID:     id,
 				isSubagent: true,
+				meta: discoveredSubagent{
+					convID: id,
+					role:   "subagent",
+					model:  cur.LastModel,
+				},
 			})
 		}
 	}
 	return candidates, parentID
 }
 
-func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverSubagents bool, parentID string) (int64, []transcriptStepDelta, []string, error) {
+type transcriptScanResult struct {
+	newOffset               int64
+	steps                   []transcriptStepDelta
+	discovered              []discoveredSubagent
+	firstEventAt            time.Time
+	lastEventAt             time.Time
+	hasTerminalPlannerReply bool
+}
+
+type pendingSubagentCall struct {
+	callID    string
+	role      string
+	model     string
+	startedAt time.Time
+}
+
+func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverSubagents bool, parentID string) (transcriptScanResult, error) {
+	out := transcriptScanResult{newOffset: startOffset}
 	f, err := os.Open(path)
 	if err != nil {
-		return startOffset, nil, nil, err
+		return out, err
 	}
 	defer f.Close()
 
 	if startOffset > 0 {
 		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
-			return startOffset, nil, nil, err
+			return out, err
 		}
 	}
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	offset := startOffset
-	var steps []transcriptStepDelta
-	var subIDs []string
 	subSeen := map[string]bool{}
+	var pendingCalls []pendingSubagentCall
 
 	for {
 		lineBytes, complete, tooLong, nRead, err := readLineBounded(reader, maxTranscriptLineBytes)
@@ -528,31 +572,76 @@ func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverS
 			if len(trimmed) > 0 {
 				var line transcriptLine
 				if jsonErr := json.Unmarshal(trimmed, &line); jsonErr == nil {
-					if line.Type == "PLANNER_RESPONSE" && line.Model != "" && line.StepIndex > lastStep &&
-						(line.InputTokens+line.OutputTokens+line.CacheReadTokens+line.ThinkingTokens > 0) {
-						total := line.TotalTokens
-						if total <= 0 {
-							total = line.InputTokens + line.OutputTokens
+					lineTime, hasTime := parseTranscriptTime(line.CreatedAt)
+					if hasTime {
+						if out.firstEventAt.IsZero() {
+							out.firstEventAt = lineTime
 						}
-						steps = append(steps, transcriptStepDelta{
-							stepIndex: line.StepIndex,
-							model:     line.Model,
-							usage: TokenUsage{
-								InputTokens:     line.InputTokens,
-								OutputTokens:    line.OutputTokens,
-								ThinkingTokens:  line.ThinkingTokens,
-								CacheReadTokens: line.CacheReadTokens,
-								TotalTokens:     total,
-							},
-						})
-						lastStep = line.StepIndex
+						out.lastEventAt = lineTime
+					}
+
+					if line.Type == "PLANNER_RESPONSE" {
+						lineStatus := strings.TrimSpace(line.Status)
+						if strings.EqualFold(lineStatus, "DONE") && len(line.ToolCalls) == 0 {
+							out.hasTerminalPlannerReply = true
+						} else if len(line.ToolCalls) > 0 || (lineStatus != "" && !strings.EqualFold(lineStatus, "DONE")) {
+							out.hasTerminalPlannerReply = false
+						}
+
+						if line.Model != "" && line.StepIndex > lastStep &&
+							(line.InputTokens+line.OutputTokens+line.CacheReadTokens+line.ThinkingTokens > 0) {
+							total := line.TotalTokens
+							if total <= 0 {
+								total = line.InputTokens + line.OutputTokens
+							}
+							out.steps = append(out.steps, transcriptStepDelta{
+								stepIndex: line.StepIndex,
+								model:     line.Model,
+								usage: TokenUsage{
+									InputTokens:     line.InputTokens,
+									OutputTokens:    line.OutputTokens,
+									ThinkingTokens:  line.ThinkingTokens,
+									CacheReadTokens: line.CacheReadTokens,
+									TotalTokens:     total,
+								},
+							})
+							lastStep = line.StepIndex
+						}
+					}
+
+					if discoverSubagents && len(line.ToolCalls) > 0 {
+						for _, tc := range line.ToolCalls {
+							if strings.EqualFold(strings.TrimSpace(tc.Name), "invoke_subagent") {
+								callID, role, model := extractSubagentCallMeta(tc)
+								pendingCalls = append(pendingCalls, pendingSubagentCall{
+									callID:    callID,
+									role:      role,
+									model:     model,
+									startedAt: lineTime,
+								})
+							}
+						}
 					}
 
 					if discoverSubagents && isNativeSubagentResultLine(line) {
 						for _, subID := range extractAllSubagentConversationIDs(line.Content) {
 							if subID != parentID && !subSeen[subID] {
 								subSeen[subID] = true
-								subIDs = append(subIDs, subID)
+								matched, ok := popPendingSubagentCall(&pendingCalls, line.ToolCallID)
+								meta := discoveredSubagent{
+									convID:    subID,
+									role:      "subagent",
+									model:     "inherit",
+									startedAt: lineTime,
+								}
+								if ok {
+									meta.role = matched.role
+									meta.model = matched.model
+									if !matched.startedAt.IsZero() {
+										meta.startedAt = matched.startedAt
+									}
+								}
+								out.discovered = append(out.discovered, meta)
 							}
 						}
 					}
@@ -565,7 +654,96 @@ func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverS
 		}
 	}
 
-	return offset, steps, subIDs, nil
+	out.newOffset = offset
+	return out, nil
+}
+
+func parseTranscriptTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func parseToolCallArgs(tc transcriptToolCall) map[string]any {
+	if len(tc.Args) > 0 {
+		return tc.Args
+	}
+	if raw := strings.TrimSpace(tc.ArgumentsJSON); raw != "" {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(raw), &m); err == nil && len(m) > 0 {
+			return m
+		}
+	}
+	raw := bytes.TrimSpace(tc.Arguments)
+	if len(raw) == 0 {
+		return nil
+	}
+	if raw[0] == '{' {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err == nil && len(m) > 0 {
+			return m
+		}
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(s)), &m); err == nil && len(m) > 0 {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+func firstStringValue(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func extractSubagentCallMeta(tc transcriptToolCall) (callID, role, model string) {
+	args := parseToolCallArgs(tc)
+	role = firstStringValue(args, "TypeName", "typeName", "type_name", "Role", "role")
+	if role == "" {
+		role = "subagent"
+	}
+	model = firstStringValue(args, "Model", "model")
+	if model == "" {
+		model = "inherit"
+	}
+	return strings.TrimSpace(tc.ID), role, model
+}
+
+func popPendingSubagentCall(pending *[]pendingSubagentCall, toolCallID string) (pendingSubagentCall, bool) {
+	calls := *pending
+	if len(calls) == 0 {
+		return pendingSubagentCall{}, false
+	}
+	if id := strings.TrimSpace(toolCallID); id != "" {
+		for i, c := range calls {
+			if c.callID == id {
+				*pending = append(calls[:i], calls[i+1:]...)
+				return c, true
+			}
+		}
+	}
+	first := calls[0]
+	*pending = calls[1:]
+	return first, true
 }
 
 func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, complete bool, tooLong bool, nRead int64, err error) {
@@ -642,7 +820,6 @@ func applyCandidateSyncResult(st *RepoLiveState, res candidateSyncResult, now ti
 	}
 
 	var subDelta TokenUsage
-	subApplied := false
 
 	for _, step := range res.steps {
 		if step.stepIndex <= cur.LastStepIndex {
@@ -660,7 +837,6 @@ func applyCandidateSyncResult(st *RepoLiveState, res candidateSyncResult, now ti
 
 		if res.isSubagent {
 			addTokenUsage(&subDelta, step.usage)
-			subApplied = true
 		}
 
 		cur.LastStepIndex = step.stepIndex
@@ -684,17 +860,148 @@ func applyCandidateSyncResult(st *RepoLiveState, res candidateSyncResult, now ti
 		return
 	}
 
-	if subApplied {
-		for i := range st.Agents {
-			if st.Agents[i].ConversationID != res.convID {
-				continue
-			}
-			if cur.LastModel != "" && (strings.TrimSpace(st.Agents[i].Model) == "" || strings.EqualFold(strings.TrimSpace(st.Agents[i].Model), "inherit")) {
-				st.Agents[i].Model = cur.LastModel
-			}
-			addTokenUsage(&st.Agents[i].Usage, subDelta)
+	resolvedModel := cur.LastModel
+	if resolvedModel == "" {
+		resolvedModel = res.meta.model
+	}
+	startedAt := res.meta.startedAt
+	if startedAt.IsZero() {
+		startedAt = res.firstEventAt
+	}
+	upsertOrUpdateNativeAgent(
+		st,
+		res.convID,
+		res.meta.role,
+		resolvedModel,
+		startedAt,
+		res.lastEventAt,
+		subDelta,
+		res.hasTerminalPlannerReply,
+		now,
+	)
+}
+
+func upsertOrUpdateNativeAgent(
+	st *RepoLiveState,
+	convID, role, model string,
+	startedAt, lastEventAt time.Time,
+	usageDelta TokenUsage,
+	hasTerminalReply bool,
+	now time.Time,
+) {
+	idx := -1
+	for i := range st.Agents {
+		if st.Agents[i].ConversationID == convID {
+			idx = i
+			break
 		}
 	}
+	if idx < 0 {
+		idx = findUnattachedNativeAgentIndex(st.Agents, role)
+		if idx >= 0 {
+			st.Agents[idx].ConversationID = convID
+		}
+	}
+	if idx >= 0 {
+		ag := &st.Agents[idx]
+		if role != "" && role != "subagent" && (strings.TrimSpace(ag.Role) == "" || ag.Role == "subagent") {
+			ag.Role = role
+		}
+		if model != "" && !strings.EqualFold(model, "inherit") &&
+			(strings.TrimSpace(ag.Model) == "" || strings.EqualFold(strings.TrimSpace(ag.Model), "inherit")) {
+			ag.Model = model
+		}
+		addTokenUsage(&ag.Usage, usageDelta)
+		if hasTerminalReply {
+			if ag.Status != "done" && ag.Status != "failed" {
+				ag.Status = "done"
+			}
+			if ag.EndedAt == nil {
+				end := lastEventAt
+				if end.IsZero() {
+					end = now
+				}
+				ag.EndedAt = &end
+			}
+			if ag.ExitCode == nil {
+				zero := 0
+				ag.ExitCode = &zero
+			}
+		} else if strings.TrimSpace(ag.Status) == "" {
+			ag.Status = "running"
+		}
+		return
+	}
+
+	shortID := convID
+	if len(shortID) > 8 {
+		shortID = shortID[:8]
+	}
+	entryRole := strings.TrimSpace(role)
+	if entryRole == "" {
+		entryRole = "subagent"
+	}
+	entryModel := strings.TrimSpace(model)
+	if entryModel == "" {
+		entryModel = "inherit"
+	}
+	if startedAt.IsZero() {
+		startedAt = lastEventAt
+		if startedAt.IsZero() {
+			startedAt = now
+		}
+	}
+	status := "running"
+	var endedAt *time.Time
+	var exitCode *int
+	if hasTerminalReply {
+		status = "done"
+		end := lastEventAt
+		if end.IsZero() {
+			end = now
+		}
+		endedAt = &end
+		zero := 0
+		exitCode = &zero
+	}
+	st.Agents = append(st.Agents, AgentEntry{
+		ID:             "native-" + shortID,
+		Role:           entryRole,
+		Model:          entryModel,
+		Effort:         "native",
+		ConversationID: convID,
+		Status:         status,
+		StartedAt:      startedAt,
+		EndedAt:        endedAt,
+		ExitCode:       exitCode,
+		Usage:          usageDelta,
+	})
+}
+
+func findUnattachedNativeAgentIndex(agents []AgentEntry, targetRole string) int {
+	role := strings.TrimSpace(targetRole)
+	if role != "" && role != "subagent" {
+		for i := range agents {
+			if agents[i].Effort == "native" && agents[i].ConversationID == "" && agents[i].Role == role {
+				return i
+			}
+		}
+	}
+	unattachedIdx := -1
+	unattachedCount := 0
+	for i := range agents {
+		if agents[i].Effort == "native" && agents[i].ConversationID == "" {
+			unattachedIdx = i
+			unattachedCount++
+		}
+	}
+	if unattachedCount == 1 {
+		existingRole := strings.TrimSpace(agents[unattachedIdx].Role)
+		if role == "" || role == "subagent" || existingRole == "" || existingRole == "subagent" || existingRole == role {
+			return unattachedIdx
+		}
+	}
+	return -1
 }
 
 func addTokenUsage(dst *TokenUsage, delta TokenUsage) {

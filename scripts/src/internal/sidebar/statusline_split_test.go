@@ -533,3 +533,43 @@ func TestRenderStatusline_SanitizesUnsafeFields(t *testing.T) {
 		}
 	}
 }
+
+func TestRunStatuslineCLI_ForwardsSessionAndTranscriptMetadata(t *testing.T) {
+	isolateStatuslineEnv(t)
+	brain := t.TempDir()
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", brain)
+
+	repoDir := initTestGitRepoForStatusline(t, "feat/transcript-sync")
+	convID := "c1234567-1111-2222-3333-444444444444"
+	tPath := filepath.Join(brain, convID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(tPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tPath, []byte(`{"step_index":0}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := `{
+		"model": {"id": "gemini-4-neon-high"},
+		"context_pct": 25,
+		"session_id": "` + convID + `",
+		"transcript_path": "` + filepath.ToSlash(tPath) + `",
+		"workspace": {"current_dir": "` + filepath.ToSlash(repoDir) + `"}
+	}`
+
+	var out bytes.Buffer
+	if err := RunStatuslineCLI([]string{"--no-color"}, strings.NewReader(payload), &out); err != nil {
+		t.Fatalf("RunStatuslineCLI failed: %v", err)
+	}
+
+	live, err := telemetry.LoadRepoState(repoDir)
+	if err != nil {
+		t.Fatalf("LoadRepoState failed: %v", err)
+	}
+	if live.Session.ConversationID != convID {
+		t.Errorf("Session.ConversationID = %q, want %q", live.Session.ConversationID, convID)
+	}
+	if live.Session.TranscriptPath != filepath.Clean(tPath) {
+		t.Errorf("Session.TranscriptPath = %q, want %q", live.Session.TranscriptPath, filepath.Clean(tPath))
+	}
+}

@@ -36,15 +36,23 @@ type StatuslineData struct {
 }
 
 type statuslineInput struct {
-	Model        string
-	ContextPct   int
-	WorkspaceDir string
+	Model          string
+	ContextPct     int
+	WorkspaceDir   string
+	ConversationID string
+	TranscriptPath string
 }
 
 type rawStatuslinePayload struct {
 	Model          json.RawMessage   `json:"model"`
 	ModelID        string            `json:"model_id"`
 	ModelName      string            `json:"model_name"`
+	ConversationID string            `json:"conversation_id"`
+	ConvIDCamel    string            `json:"conversationId"`
+	SessionID      string            `json:"session_id"`
+	SessionIDCamel string            `json:"sessionId"`
+	TranscriptPath string            `json:"transcript_path"`
+	TranscriptCaml string            `json:"transcriptPath"`
 	ContextWindow  *rawContextWindow `json:"context_window"`
 	Context        *rawContextWindow `json:"context"`
 	ContextPct     *float64          `json:"context_pct"`
@@ -111,6 +119,9 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 	if parsed.Model != "" || parsed.ContextPct >= 0 {
 		_ = telemetry.RecordStatusline(repoRoot, parsed.Model, parsed.ContextPct)
 	}
+	if parsed.ConversationID != "" || parsed.TranscriptPath != "" {
+		_ = telemetry.RecordSessionTranscript(repoRoot, parsed.ConversationID, parsed.TranscriptPath)
+	}
 
 	eff := profiles.ResolveEffectiveMode(repoRoot)
 	mode := sanitizeSingleLine(strings.TrimSpace(eff.Mode))
@@ -174,7 +185,18 @@ func parseStatuslineJSON(raw []byte) statuslineInput {
 	out.Model = extractStatuslineModel(payload.Model, payload.ModelID, payload.ModelName)
 	out.ContextPct = extractStatuslineContextPct(&payload)
 	out.WorkspaceDir = extractStatuslineWorkspace(&payload)
+	out.ConversationID = firstNonEmptyTrimmed(payload.ConversationID, payload.ConvIDCamel, payload.SessionID, payload.SessionIDCamel)
+	out.TranscriptPath = firstNonEmptyTrimmed(payload.TranscriptPath, payload.TranscriptCaml)
 	return out
+}
+
+func firstNonEmptyTrimmed(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func extractStatuslineModel(rawModel json.RawMessage, modelID, modelName string) string {

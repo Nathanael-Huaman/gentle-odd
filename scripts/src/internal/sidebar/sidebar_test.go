@@ -933,3 +933,64 @@ func TestRenderChangesSectionDiffVariants(t *testing.T) {
 	})
 }
 
+func TestCollectSnapshotSyncsLiveParentAndNativeSubagentTranscripts(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	brain := t.TempDir()
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", brain)
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+
+	repo := t.TempDir()
+	parentID := "aaaa0000-1111-2222-3333-444444444444"
+	subID := "bbbb0000-1111-2222-3333-555555555555"
+
+	parentTP := filepath.Join(brain, parentID, ".system_generated", "logs", "transcript.jsonl")
+	subTP := filepath.Join(brain, subID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(parentTP), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(subTP), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-10 * time.Second).Format(time.RFC3339)
+
+	parentData := `{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":1000,"output_tokens":200,"cache_read_tokens":3000,"created_at":"` + ts + `","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore","Model":"inherit"}}]}` + "\n" +
+		`{"step_index":1,"type":"GENERIC","status":"DONE","created_at":"` + ts + `","content":"Created the following subagent: conversationId: ` + subID + `"}` + "\n"
+	if err := os.WriteFile(parentTP, []byte(parentData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subData := `{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":500,"output_tokens":100,"cache_read_tokens":1500,"created_at":"` + ts + `"}` + "\n"
+	if err := os.WriteFile(subTP, []byte(subData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := telemetry.RecordSessionTranscript(repo, parentID, parentTP); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := CollectSnapshot(context.Background(), repo, CollectOptions{
+		CacheOnlyQuota: true,
+		Now:            now,
+	})
+	rendered := Render(snap, ViewState{Width: 50}, false)
+
+	// AGENTS must show the native subagent with real resolved model (never "inherit").
+	if strings.Contains(rendered, "inherit") {
+		t.Fatalf("rendered sidebar must resolve 'inherit' to real model:\n%s", rendered)
+	}
+	for _, want := range []string{
+		"explore · carbon-low",
+		"MODEL USAGE · 2 runs · cache hit 75%",
+		"neon-high (1×)",
+		"in 1k · out 200 · cache 75%",
+		"carbon-low (1×)",
+		"in 500 · out 100 · cache 75%",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered sidebar missing %q:\n%s", want, rendered)
+		}
+	}
+}
+

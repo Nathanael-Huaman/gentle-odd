@@ -203,6 +203,7 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 	snap.CollectedAt = now
 	snap.RepoRoot = repoRoot
 
+	_ = telemetry.SyncSessionTranscripts(repoRoot)
 	live, _ := telemetry.LoadRepoState(repoRoot)
 	if live != nil {
 		live.Prune(now)

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/rdd"
@@ -2477,5 +2478,167 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 	st, _ = telemetry.LoadRepoState(repo)
 	if len(st.Agents) != 4 {
 		t.Fatalf("child invoke_subagent mutated parent agents: %+v", st.Agents)
+	}
+}
+
+func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	brain := t.TempDir()
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", brain)
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	parentID := "aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee"
+	subID := "bbbb2222-cccc-dddd-eeee-ffffffffffff"
+	nowTS := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second).Format(time.RFC3339)
+
+	parentTP := filepath.Join(brain, parentID, ".system_generated", "logs", "transcript.jsonl")
+	subTP := filepath.Join(brain, subID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(parentTP), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(subTP), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	parentLines := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"check code"}` + "\n" +
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":500,"output_tokens":100,"cache_read_tokens":1500,"created_at":"` + nowTS + `","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore","Model":"inherit"}}]}` + "\n"
+	if err := os.WriteFile(parentTP, []byte(parentLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subLines := `{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":200,"output_tokens":50,"cache_read_tokens":600,"created_at":"` + nowTS + `"}` + "\n"
+	if err := os.WriteFile(subTP, []byte(subLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. SessionStart persists TranscriptPath + ConversationID (including snake_case via RunCLI).
+	ssPayload, _ := json.Marshal(map[string]any{
+		"conversation_id": parentID,
+		"transcript_path": parentTP,
+		"cwd":             repo,
+	})
+	var cliOut bytes.Buffer
+	if err := RunCLI([]string{"session-start"}, bytes.NewReader(ssPayload), &cliOut); err != nil {
+		t.Fatalf("RunCLI session-start failed: %v", err)
+	}
+	st, err := telemetry.LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ConversationID != parentID || st.Session.TranscriptPath != parentTP {
+		t.Fatalf("SessionStart failed to persist TranscriptPath/ConversationID: %+v", st.Session)
+	}
+
+	// 1b. PreInvocation also persists TranscriptPath on a fresh repo.
+	repoPre := initHookRepo(t)
+	_ = HandlePreInvocation(PreInvocationInput{
+		CommonInput: CommonInput{Cwd: repoPre, ConversationID: parentID, TranscriptPath: parentTP},
+	})
+	stPre, err := telemetry.LoadRepoState(repoPre)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stPre.Session.ConversationID != parentID || stPre.Session.TranscriptPath != parentTP {
+		t.Fatalf("PreInvocation failed to persist TranscriptPath/ConversationID: %+v", stPre.Session)
+	}
+
+	// 2. PreToolUse starts native agent, then async PostToolUse attaches subConvID and syncs transcripts.
+	preOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: parentID, TranscriptPath: parentTP},
+		ToolCall: ToolCallPayload{
+			Name: "invoke_subagent",
+			Args: map[string]any{"TypeName": "gentle-ai-explore", "Model": "inherit"},
+		},
+	})
+	if preOut.Decision != "allow" {
+		t.Fatalf("expected allow, got %+v", preOut)
+	}
+
+	asyncPost, _ := json.Marshal(map[string]any{
+		"conversationId": parentID,
+		"transcriptPath": parentTP,
+		"cwd":            repo,
+		"toolCall": map[string]any{
+			"name": "invoke_subagent",
+			"args": map[string]any{"TypeName": "gentle-ai-explore", "Model": "inherit"},
+		},
+		"toolResponse": `Created the following subagent: { "conversationId": "` + subID + `" }`,
+	})
+	cliOut.Reset()
+	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(asyncPost), &cliOut); err != nil {
+		t.Fatalf("RunCLI post-tool-use failed: %v", err)
+	}
+
+	st, err = telemetry.LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 {
+		t.Fatalf("expected 1 deduplicated native agent, got %+v", st.Agents)
+	}
+	if st.Agents[0].ConversationID != subID {
+		t.Errorf("Agent.ConversationID = %q, want %q", st.Agents[0].ConversationID, subID)
+	}
+	if st.Agents[0].Model != "gemini-4-carbon-low" {
+		t.Errorf("Agent.Model = %q, want gemini-4-carbon-low", st.Agents[0].Model)
+	}
+	if st.Models["gemini-4-neon-high"].Usage.InputTokens != 500 || st.Models["gemini-4-carbon-low"].Usage.InputTokens != 200 {
+		t.Errorf("expected both parent and subagent model usage synced on PostToolUse, got %+v", st.Models)
+	}
+
+	// 3. Append final turn to parent and run Stop -> syncs final usage.
+	pf, err := os.OpenFile(parentTP, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pf.WriteString(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":25,"cache_read_tokens":400,"created_at":"` + nowTS + `"}` + "\n"); err != nil {
+		pf.Close()
+		t.Fatal(err)
+	}
+	pf.Close()
+
+	stopOut := HandleStop(StopInput{
+		CommonInput:       CommonInput{Cwd: repo, ConversationID: parentID, TranscriptPath: parentTP},
+		TerminationReason: "NO_TOOL_CALL",
+	})
+	if stopOut.Decision != "stop" {
+		t.Fatalf("expected stop, got %+v", stopOut)
+	}
+	st, err = telemetry.LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Models["gemini-4-neon-high"].Usage.InputTokens != 600 || st.Models["gemini-4-neon-high"].Usage.CacheReadTokens != 1900 {
+		t.Errorf("expected Stop to sync final parent transcript delta, got %+v", st.Models["gemini-4-neon-high"])
+	}
+
+	// 4. PreToolUse and Stop also persist TranscriptPath when starting from a fresh repo.
+	repoFresh := initHookRepo(t)
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repoFresh, ConversationID: parentID, TranscriptPath: parentTP},
+		ToolCall:    ToolCallPayload{Name: "read_file"},
+	})
+	stFresh, err := telemetry.LoadRepoState(repoFresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stFresh.Session.TranscriptPath != parentTP {
+		t.Errorf("PreToolUse TranscriptPath = %q, want %q", stFresh.Session.TranscriptPath, parentTP)
+	}
+
+	repoStop := initHookRepo(t)
+	_ = HandleStop(StopInput{
+		CommonInput:       CommonInput{Cwd: repoStop, ConversationID: parentID, TranscriptPath: parentTP},
+		TerminationReason: "NO_TOOL_CALL",
+	})
+	stStop, err := telemetry.LoadRepoState(repoStop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stStop.Session.TranscriptPath != parentTP {
+		t.Errorf("Stop TranscriptPath = %q, want %q", stStop.Session.TranscriptPath, parentTP)
 	}
 }
