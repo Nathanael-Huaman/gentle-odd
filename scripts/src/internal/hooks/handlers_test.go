@@ -387,6 +387,7 @@ func TestPreToolUseParentVsChildGuards(t *testing.T) {
 }
 
 func TestEvidenceBudgetAndStopAntiLoop(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
 	t.Setenv(runner.EnvChild, "")
 	conv := "conv-budget-1"
@@ -426,6 +427,7 @@ func TestEvidenceBudgetAndStopAntiLoop(t *testing.T) {
 }
 
 func TestMetadataReadsScratchWritesAndSubagentWait(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
 	t.Setenv(runner.EnvChild, "")
 	conv := "conv-regressions-1"
@@ -600,6 +602,7 @@ func TestNativeSubagentIgnoresParentUserExplicitAndBackgroundTasks(t *testing.T)
 }
 
 func TestChildSessionStartInjectsHeadlessHygiene(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv(runner.EnvChild, "1")
 	t.Setenv(runner.EnvRole, "gentle-ai-worker")
 	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/rate-limit.js","src/auth/rate-limit.test.js"]`)
@@ -696,6 +699,7 @@ func TestNativeSubagentOutsideCwdAndLargeTranscript_JDA004(t *testing.T) {
 }
 
 func TestHooksJSONIncludesAllWriteTools_JDA005(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "hooks.json"))
 	if err != nil {
 		t.Fatalf("read hooks.json: %v", err)
