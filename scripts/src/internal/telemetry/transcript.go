@@ -565,6 +565,8 @@ func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverS
 	offset := startOffset
 	subSeen := map[string]bool{}
 	var pendingCalls []pendingSubagentCall
+	sawPlannerToolCalls := false
+	var nonSubagentCallIDs map[string]bool
 
 	for {
 		lineBytes, complete, tooLong, nRead, err := readLineBounded(reader, maxTranscriptLineBytes)
@@ -588,6 +590,9 @@ func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverS
 					}
 
 					if line.Type == "PLANNER_RESPONSE" {
+						if len(line.ToolCalls) > 0 {
+							sawPlannerToolCalls = true
+						}
 						lineStatus := strings.TrimSpace(line.Status)
 						if strings.EqualFold(lineStatus, "DONE") && len(line.ToolCalls) == 0 {
 							out.hasTerminalPlannerReply = true
@@ -626,11 +631,17 @@ func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverS
 									model:     model,
 									startedAt: lineTime,
 								})
+							} else if tcID := strings.TrimSpace(tc.ID); tcID != "" {
+								if nonSubagentCallIDs == nil {
+									nonSubagentCallIDs = map[string]bool{}
+								}
+								nonSubagentCallIDs[tcID] = true
 							}
 						}
 					}
 
-					if discoverSubagents && isNativeSubagentResultLine(line) {
+					if discoverSubagents && isNativeSubagentResultLine(line) &&
+						!shouldRejectSubagentResultByToolCalls(line.ToolCallID, sawPlannerToolCalls, pendingCalls, nonSubagentCallIDs) {
 						for _, subID := range extractAllSubagentConversationIDs(line.Content) {
 							if subID != parentID && !subSeen[subID] {
 								subSeen[subID] = true
@@ -735,6 +746,25 @@ func extractSubagentCallMeta(tc transcriptToolCall) (callID, role, model string)
 	return strings.TrimSpace(tc.ID), role, model
 }
 
+func shouldRejectSubagentResultByToolCalls(toolCallID string, sawPlannerToolCalls bool, pending []pendingSubagentCall, nonSubagentCallIDs map[string]bool) bool {
+	tcID := strings.TrimSpace(toolCallID)
+	if tcID != "" {
+		if nonSubagentCallIDs[tcID] {
+			return true
+		}
+		if sawPlannerToolCalls {
+			for _, c := range pending {
+				if c.callID == tcID {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	return sawPlannerToolCalls && len(pending) == 0
+}
+
 func popPendingSubagentCall(pending *[]pendingSubagentCall, toolCallID string) (pendingSubagentCall, bool) {
 	calls := *pending
 	if len(calls) == 0 {
@@ -747,6 +777,7 @@ func popPendingSubagentCall(pending *[]pendingSubagentCall, toolCallID string) (
 				return c, true
 			}
 		}
+		return pendingSubagentCall{}, false
 	}
 	first := calls[0]
 	*pending = calls[1:]
