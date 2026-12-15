@@ -1,0 +1,576 @@
+package sidebar
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/telemetry"
+)
+
+func TestRenderHBar(t *testing.T) {
+	cases := []struct {
+		name      string
+		pct       float64
+		mode      string
+		wantPlain string
+		wantANSI  string
+	}{
+		{"zero_quota", 0, "quota", "──────────", cliout.Dim},
+		{"ctx_34", 34, "ctx", "━━━───────", cliout.Cyan},
+		{"ctx_66", 66, "ctx", "━━━━━━━───", cliout.Amber},
+		{"ctx_85", 85, "ctx", "━━━━━━━━━─", cliout.Red},
+		{"quota_10", 10, "quota", "━─────────", cliout.Red},
+		{"quota_30", 30, "quota", "━━━───────", cliout.Amber},
+		{"quota_95", 95, "quota", "━━━━━━━━━─", cliout.Green},
+		{"quota_100", 100, "quota", "━━━━━━━━━━", cliout.Green},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plain := RenderHBar(tc.pct, 10, false, tc.mode)
+			if plain != tc.wantPlain {
+				t.Fatalf("plain RenderHBar(%v) = %q, want %q", tc.pct, plain, tc.wantPlain)
+			}
+			if cliout.VisibleLen(plain) != 10 {
+				t.Fatalf("VisibleLen(%q) = %d, want 10", plain, cliout.VisibleLen(plain))
+			}
+
+			colored := RenderHBar(tc.pct, 10, true, tc.mode)
+			if cliout.StripANSI(colored) != tc.wantPlain {
+				t.Fatalf("StripANSI(colored) = %q, want %q", cliout.StripANSI(colored), tc.wantPlain)
+			}
+			if !strings.Contains(colored, tc.wantANSI) {
+				t.Fatalf("colored RenderHBar(%v, %q) = %q, missing ANSI %q", tc.pct, tc.mode, colored, tc.wantANSI)
+			}
+		})
+	}
+}
+
+func TestFormatHelpers(t *testing.T) {
+	if got := FormatTokens(850); got != "850" {
+		t.Fatalf("FormatTokens(850) = %q, want 850", got)
+	}
+	if got := FormatTokens(5400); got != "5.4k" {
+		t.Fatalf("FormatTokens(5400) = %q, want 5.4k", got)
+	}
+	if got := FormatTokens(420000); got != "420k" {
+		t.Fatalf("FormatTokens(420000) = %q, want 420k", got)
+	}
+	if got := FormatTokens(1200000); got != "1.2M" {
+		t.Fatalf("FormatTokens(1200000) = %q, want 1.2M", got)
+	}
+
+	if got := FormatElapsed(42 * time.Second); got != "00:42" {
+		t.Fatalf("FormatElapsed(42s) = %q, want 00:42", got)
+	}
+	if got := FormatElapsed(78 * time.Second); got != "01:18" {
+		t.Fatalf("FormatElapsed(78s) = %q, want 01:18", got)
+	}
+	if got := FormatElapsed(62 * time.Minute); got != "1h02m" {
+		t.Fatalf("FormatElapsed(62m) = %q, want 1h02m", got)
+	}
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	if got := FormatResetCountdown(now.Add(3*time.Hour+48*time.Minute).Format(time.RFC3339), now); got != "reset 3h 48m" {
+		t.Fatalf("FormatResetCountdown(3h48m) = %q, want %q", got, "reset 3h 48m")
+	}
+	if got := FormatResetCountdown(now.Add(6*24*time.Hour+14*time.Hour).Format(time.RFC3339), now); got != "reset 6d 14h" {
+		t.Fatalf("FormatResetCountdown(6d14h) = %q, want %q", got, "reset 6d 14h")
+	}
+	if got := FormatResetCountdown(now.Add(-5*time.Minute).Format(time.RFC3339), now); got != "" {
+		t.Fatalf("FormatResetCountdown(past) = %q, want empty", got)
+	}
+
+	if got := ShortModelName("gemini-4-hydrogen-high"); got != "hydrogen-high" {
+		t.Fatalf("ShortModelName = %q", got)
+	}
+	if got := ShortModelName("claude-opus-5-5-high"); got != "opus-5-5-high" {
+		t.Fatalf("ShortModelName = %q", got)
+	}
+	if got := ShortModelName("claude-sonnet-5-5-high"); got != "sonnet-5-5-high" {
+		t.Fatalf("ShortModelName = %q", got)
+	}
+	if got := ShortModelName("custom-model-v1"); got != "custom-model-v1" {
+		t.Fatalf("ShortModelName = %q", got)
+	}
+}
+
+func TestParseFeatureTasks(t *testing.T) {
+	root := t.TempDir()
+	tasksDir := filepath.Join(root, "odd", "tasks")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	oldFile := filepath.Join(tasksDir, "older-feature.md")
+	if err := os.WriteFile(oldFile, []byte("## Tasks\n- [x] T1 | Old task | done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(oldFile, oldTime, oldTime)
+
+	newFile := filepath.Join(tasksDir, "right-sidebar.md")
+	content := `Objective: Build sidebar
+
+## Specs
+- S1: something
+
+## Tasks
+
+- [x] T1 | S1 | delegated (` + "`gentle-ai-worker`" + `) | Live state + usage telemetry | done (` + "`4b33bbe`" + `)
+- [ ] T2 | S2 | delegated (` + "`gentle-ai-worker`" + `) | Narrow pastel-dark renderer | in_progress
+- [ ] T3 | S3 | inline | Wire statusline and split | pending
+
+## Log
+- L1: created
+`
+	if err := os.WriteFile(newFile, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ft := ParseFeatureTasks(root)
+	if ft == nil {
+		t.Fatal("ParseFeatureTasks returned nil")
+	}
+	if ft.Feature != "right-sidebar" {
+		t.Fatalf("Feature = %q, want right-sidebar", ft.Feature)
+	}
+	if ft.Done != 1 || ft.Total != 3 || len(ft.Items) != 3 {
+		t.Fatalf("unexpected counts: done=%d total=%d items=%d", ft.Done, ft.Total, len(ft.Items))
+	}
+	if ft.Items[0].ID != "T1" || ft.Items[0].Status != "done" || ft.Items[0].Title != "Live state + usage telemetry" {
+		t.Fatalf("item 0 = %+v", ft.Items[0])
+	}
+	if ft.Items[1].ID != "T2" || ft.Items[1].Status != "in_progress" || ft.Items[1].Title != "Narrow pastel-dark renderer" {
+		t.Fatalf("item 1 = %+v", ft.Items[1])
+	}
+	if ft.Items[2].ID != "T3" || ft.Items[2].Status != "pending" || ft.Items[2].Title != "Wire statusline and split" {
+		t.Fatalf("item 2 = %+v", ft.Items[2])
+	}
+}
+
+func sampleSnapshot(now time.Time) *Snapshot {
+	end := now.Add(-12 * time.Second)
+	return &Snapshot{
+		CollectedAt:   now,
+		RepoRoot:      "/tmp/gentle-odd",
+		Mode:          "organic",
+		Profile:       "default",
+		ProfileSource: "global",
+		Git: GitSummary{
+			IsRepo:       true,
+			RepoName:     "gentle-odd",
+			Branch:       "feat/right-sidebar",
+			DirtyCount:   2,
+			AddedLines:   120,
+			DeletedLines: 14,
+			CommitsAhead: 3,
+		},
+		Live: &telemetry.RepoLiveState{
+			Session: telemetry.SessionInfo{
+				State:       "working",
+				ActiveModel: "gemini-4-hydrogen-high",
+				ContextPct:  34,
+				UpdatedAt:   now,
+			},
+			Jobs: []telemetry.JobEntry{
+				{
+					ID:        "job-1",
+					Label:     "go test -race ./internal/sidebar/...",
+					Status:    "running",
+					StartedAt: now.Add(-18 * time.Second),
+				},
+			},
+			Agents: []telemetry.AgentEntry{
+				{
+					ID:        "ag-1",
+					Role:      "gentle-ai-worker",
+					Model:     "claude-sonnet-5-5-high",
+					Status:    "done",
+					StartedAt: now.Add(-54 * time.Second),
+					EndedAt:   &end,
+				},
+			},
+			Models: map[string]telemetry.ModelUsageEntry{
+				"gemini-4-neon-high": {
+					Model: "gemini-4-neon-high",
+					Runs:  4,
+					Usage: telemetry.TokenUsage{
+						InputTokens:     420000,
+						OutputTokens:    12000,
+						CacheReadTokens: 1680000,
+						TotalTokens:     2112000,
+					},
+				},
+				"claude-opus-5-5-high": {
+					Model: "claude-opus-5-5-high",
+					Runs:  1,
+					Usage: telemetry.TokenUsage{
+						InputTokens:     100000,
+						OutputTokens:    5400,
+						CacheReadTokens: 100000,
+						TotalTokens:     205400,
+					},
+				},
+			},
+		},
+		Quota: &telemetry.QuotaSnapshot{
+			FetchedAt: now.Add(-15 * time.Second),
+			Groups: []telemetry.QuotaGroup{
+				{
+					Name: "Gemini Models",
+					Buckets: []telemetry.QuotaBucket{
+						{ID: "g-5h", Window: "5h", RemainingFraction: 0.95, ResetTime: now.Add(3*time.Hour + 48*time.Minute).Format(time.RFC3339)},
+						{ID: "g-wk", Window: "weekly", RemainingFraction: 0.97, ResetTime: now.Add(6*24*time.Hour + 14*time.Hour).Format(time.RFC3339)},
+					},
+				},
+				{
+					Name: "Claude and GPT models",
+					Buckets: []telemetry.QuotaBucket{
+						{ID: "c-5h", Window: "5h", RemainingFraction: 1.00, ResetTime: now.Add(4 * time.Hour).Format(time.RFC3339)},
+						{ID: "c-wk", Window: "weekly", RemainingFraction: 0.66, ResetTime: now.Add(4 * 24 * time.Hour).Format(time.RFC3339)},
+					},
+				},
+			},
+		},
+		Tasks: &FeatureTasks{
+			File:    "odd/tasks/right-sidebar.md",
+			Feature: "right-sidebar",
+			Done:    1,
+			Total:   3,
+			Items: []TaskItem{
+				{ID: "T1", Title: "Live state + usage telemetry", Status: "done"},
+				{ID: "T2", Title: "Narrow pastel-dark renderer", Status: "in_progress"},
+				{ID: "T3", Title: "Statusline + split + CLI", Status: "pending"},
+			},
+		},
+		RDDMode:      "on",
+		RDDBackend:   "native",
+		RDDStatus:    "acknowledged",
+		RDDLineage:   "review-bb5cdea9",
+		EngramOK:     true,
+		EngramVersion: "1.2.0",
+	}
+}
+
+func TestRenderSectionOrderAndUsageLayout(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+	out := Render(snap, ViewState{Width: 50}, false)
+
+	markers := []string{
+		"TASKS · right-sidebar (1/3)",
+		"JOBS · 1 running",
+		"AGENTS · recent",
+		"CHANGES & REVIEW",
+		"MODEL USAGE · 5 runs · cache hit 77%",
+		"QUOTA · agy usage (",
+		"1-6 fold · ↑↓ scroll · r refresh · q quit",
+	}
+
+	lastIdx := -1
+	for _, m := range markers {
+		idx := strings.Index(out, m)
+		if idx < 0 {
+			t.Fatalf("missing marker %q in output:\n%s", m, out)
+		}
+		if idx <= lastIdx {
+			t.Fatalf("section %q appeared out of order (idx=%d <= lastIdx=%d):\n%s", m, idx, lastIdx, out)
+		}
+		lastIdx = idx
+	}
+
+	// Verify 2-line model usage block with in / out / cache %
+	if !strings.Contains(out, "neon-high (4×)") {
+		t.Fatalf("missing model run line in:\n%s", out)
+	}
+	if !strings.Contains(out, "in 420k · out 12k · cache 80%") {
+		t.Fatalf("missing model token breakdown line in:\n%s", out)
+	}
+	if !strings.Contains(out, "Gemini") || !strings.Contains(out, "Claude / GPT") {
+		t.Fatalf("missing shortened quota group headers in:\n%s", out)
+	}
+	if !strings.Contains(out, "5h      ━━━━━━━━━─   95%") && !strings.Contains(out, "5h      ━━━━━━━━━━   95%") {
+		// Check 5h bar + 95% exists
+		if !strings.Contains(out, "95%") || !strings.Contains(out, "reset 3h 48m") {
+			t.Fatalf("missing quota 5h bar/reset in:\n%s", out)
+		}
+	}
+}
+
+func TestJobsAndAgentsAutoHiddenWhenEmpty(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+	snap.Live.Jobs = nil
+	snap.Live.Agents = nil
+
+	out := Render(snap, ViewState{Width: 50}, false)
+	if strings.Contains(out, "JOBS") {
+		t.Fatalf("expected JOBS to be auto-hidden when empty:\n%s", out)
+	}
+	if strings.Contains(out, "AGENTS") {
+		t.Fatalf("expected AGENTS to be auto-hidden when empty:\n%s", out)
+	}
+}
+
+func TestFoldAndScrollViewport(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+
+	var folded [6]bool
+	folded[0] = true // fold TASKS
+	folded[5] = true // fold QUOTA
+	out := Render(snap, ViewState{Width: 50, Folded: folded}, false)
+
+	if !strings.Contains(out, "▸ TASKS · right-sidebar (1/3)") {
+		t.Fatalf("expected folded TASKS summary in:\n%s", out)
+	}
+	if strings.Contains(out, "Live state + usage telemetry") {
+		t.Fatalf("expected folded TASKS body to be hidden in:\n%s", out)
+	}
+	if !strings.Contains(out, "▸ QUOTA · Gemini") {
+		t.Fatalf("expected folded QUOTA summary in:\n%s", out)
+	}
+	if strings.Contains(out, "reset 3h 48m") {
+		t.Fatalf("expected folded QUOTA body to be hidden in:\n%s", out)
+	}
+
+	// Scroll viewport test
+	scrolledTop := Render(snap, ViewState{Width: 50, Height: 14, ScrollOffset: 0}, false)
+	scrolledBot := Render(snap, ViewState{Width: 50, Height: 14, ScrollOffset: 999}, false)
+
+	topLines := strings.Split(strings.TrimSuffix(scrolledTop, "\n"), "\n")
+	botLines := strings.Split(strings.TrimSuffix(scrolledBot, "\n"), "\n")
+	if len(topLines) != 14 {
+		t.Fatalf("scrolledTop line count = %d, want 14", len(topLines))
+	}
+	if len(botLines) != 14 {
+		t.Fatalf("scrolledBot line count = %d, want 14", len(botLines))
+	}
+	// Header and footer remain pinned in both
+	if !strings.Contains(scrolledTop, "repo    gentle-odd") || !strings.Contains(scrolledBot, "repo    gentle-odd") {
+		t.Fatalf("header must remain pinned while scrolling")
+	}
+	if !strings.Contains(scrolledTop, "1-6 fold") || !strings.Contains(scrolledBot, "1-6 fold") {
+		t.Fatalf("footer must remain pinned while scrolling")
+	}
+	if scrolledTop == scrolledBot {
+		t.Fatalf("expected scrolled bottom view to differ from scrolled top view")
+	}
+}
+
+func TestExactLineWidthAndSanitization(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+	// Inject malicious CSI/OSC/control sequences and long multi-byte UTF-8 titles
+	snap.Git.Branch = "feat/\x1b[31mevil\x1b]0;pwn\x07-branch-with-very-long-name-áéíóú-日本語"
+	snap.Tasks.Items[0].Title = "Extremely long task title \x1b[2J with OSC \x1b]52;c;YQ==\x07 and UTF-8 🚀🔥✨ that exceeds fifty columns easily"
+	snap.Live.Jobs[0].Label = "cmd \x1b[33mwith\x1b[0m ansi and a super long command line argument list"
+
+	for _, color := range []bool{false, true} {
+		for _, width := range []int{38, 50, 64} {
+			out := Render(snap, ViewState{Width: width}, color)
+			if strings.Contains(out, "\x1b]0;") || strings.Contains(out, "\x1b[2J") || strings.Contains(out, "\x1b]52;") {
+				t.Fatalf("unsanitized escape sequence leaked into output (color=%v width=%d):\n%q", color, width, out)
+			}
+			lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+			for i, ln := range lines {
+				plain := cliout.StripANSI(ln)
+				w := cliout.VisibleLen(plain)
+				if w != width {
+					t.Fatalf("line %d width=%d, want %d (color=%v): %q", i, w, width, color, plain)
+				}
+			}
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestRunCLISnapshotAndJSON(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "disabled")
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://engram.test/health")
+
+	origClient := engramHTTPClient
+	engramHTTPClient = &http.Client{
+		Timeout: 400 * time.Millisecond,
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"version":"9.9.9"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	defer func() {
+		engramHTTPClient = origClient
+	}()
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Tester")
+
+	if err := os.MkdirAll(filepath.Join(repo, "odd", "tasks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "odd", "tasks", "demo.md"), []byte("## Tasks\n- [x] T1 | S1 | inline | Demo done | done\n- [ ] T2 | S2 | inline | Demo active | in_progress\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	// Seed live telemetry & quota cache
+	if err := telemetry.UpdateSession(repo, func(s *telemetry.SessionInfo) {
+		s.State = "working"
+		s.ActiveModel = "gemini-4-hydrogen-high"
+		s.ContextPct = 42
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := telemetry.SaveQuotaCache(&telemetry.QuotaSnapshot{
+		FetchedAt: time.Now().UTC(),
+		Groups: []telemetry.QuotaGroup{
+			{
+				Name: "Gemini Models",
+				Buckets: []telemetry.QuotaBucket{
+					{ID: "g-5h", Window: "5h", RemainingFraction: 0.90},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test --json
+	jsonOut := captureStdout(t, func() {
+		if err := RunCLI([]string{"--json", "--cwd", repo}); err != nil {
+			t.Fatalf("RunCLI --json failed: %v", err)
+		}
+	})
+	var parsed Snapshot
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("invalid --json output: %v\n%s", err, jsonOut)
+	}
+	if !parsed.Git.IsRepo || !parsed.EngramOK || parsed.EngramVersion != "9.9.9" {
+		t.Fatalf("unexpected json snapshot: %+v", parsed)
+	}
+	if parsed.Tasks == nil || parsed.Tasks.Feature != "demo" || parsed.Tasks.Total != 2 {
+		t.Fatalf("unexpected tasks in json snapshot: %+v", parsed.Tasks)
+	}
+
+	// Test --snapshot
+	snapOut := captureStdout(t, func() {
+		if err := RunCLI([]string{"--snapshot", "--cwd", repo, "--width", "48", "--no-color"}); err != nil {
+			t.Fatalf("RunCLI --snapshot failed: %v", err)
+		}
+	})
+	if !strings.Contains(snapOut, "TASKS · demo (1/2)") {
+		t.Fatalf("snapshot missing TASKS header:\n%s", snapOut)
+	}
+	if !strings.Contains(snapOut, "Engram ok") {
+		t.Fatalf("snapshot missing Engram status:\n%s", snapOut)
+	}
+	for i, ln := range strings.Split(strings.TrimSuffix(snapOut, "\n"), "\n") {
+		if cliout.VisibleLen(ln) != 48 {
+			t.Fatalf("snapshot line %d len=%d, want 48: %q", i, cliout.VisibleLen(ln), ln)
+		}
+	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() {
+		os.Stdout = orig
+	}()
+
+	fn()
+
+	_ = w.Close()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(r)
+	_ = r.Close()
+	return buf.String()
+}
+
+func TestCollectSnapshotContextCancelSafe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	snap := CollectSnapshot(ctx, t.TempDir(), CollectOptions{CacheOnlyQuota: true})
+	if snap == nil {
+		t.Fatal("CollectSnapshot returned nil")
+	}
+}
+
+func TestWatchKeyAndDigestHelpers(t *testing.T) {
+	var view ViewState
+	if quit, refresh := applyWatchKey(&view, "1", 10); quit || refresh || !view.Folded[0] {
+		t.Fatalf("expected key '1' to toggle Folded[0], got quit=%v refresh=%v folded=%v", quit, refresh, view.Folded)
+	}
+	if quit, refresh := applyWatchKey(&view, "6", 10); quit || refresh || !view.Folded[5] {
+		t.Fatalf("expected key '6' to toggle Folded[5]")
+	}
+	applyWatchKey(&view, "j", 5)
+	if view.ScrollOffset != 1 {
+		t.Fatalf("ScrollOffset = %d, want 1", view.ScrollOffset)
+	}
+	applyWatchKey(&view, "G", 5)
+	if view.ScrollOffset != 5 {
+		t.Fatalf("ScrollOffset = %d, want 5", view.ScrollOffset)
+	}
+	applyWatchKey(&view, "k", 5)
+	if view.ScrollOffset != 4 {
+		t.Fatalf("ScrollOffset = %d, want 4", view.ScrollOffset)
+	}
+	applyWatchKey(&view, "g", 5)
+	if view.ScrollOffset != 0 {
+		t.Fatalf("ScrollOffset = %d, want 0", view.ScrollOffset)
+	}
+	if quit, refresh := applyWatchKey(&view, "r", 5); quit || !refresh {
+		t.Fatalf("expected 'r' to trigger refresh")
+	}
+	if quit, _ := applyWatchKey(&view, "q", 5); !quit {
+		t.Fatalf("expected 'q' to quit")
+	}
+	if quit, _ := applyWatchKey(&view, "ctrl+c", 5); !quit {
+		t.Fatalf("expected 'ctrl+c' to quit")
+	}
+
+	if d1, d2 := frameDigest("abc"), frameDigest("abc"); d1 != d2 {
+		t.Fatalf("identical frames should produce identical digest")
+	}
+	if d1, d2 := frameDigest("abc"), frameDigest("abd"); d1 == d2 {
+		t.Fatalf("different frames should produce different digest")
+	}
+}
+

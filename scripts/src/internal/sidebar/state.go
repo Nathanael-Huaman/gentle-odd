@@ -1,0 +1,622 @@
+package sidebar
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"gentle-odd/internal/gitutil"
+	"gentle-odd/internal/profiles"
+	"gentle-odd/internal/rdd"
+	"gentle-odd/internal/telemetry"
+)
+
+const (
+	quotaCacheTTL    = 60 * time.Second
+	gitCmdTimeout    = 1500 * time.Millisecond
+	engramTimeout    = 400 * time.Millisecond
+	defaultEngramURL = "http://127.0.0.1:7437/health"
+)
+
+var (
+	specRefRe        = regexp.MustCompile(`(?i)^s\d+(?:\s*[,;/]\s*s\d+)*$`)
+	engramHTTPClient = &http.Client{Timeout: engramTimeout}
+)
+
+// TaskItem represents one parsed task line from odd/tasks/*.md.
+type TaskItem struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Status string `json:"status"` // "done", "in_progress", "pending"
+}
+
+// FeatureTasks holds the parsed tasks for the most recently updated feature task file.
+type FeatureTasks struct {
+	File    string     `json:"file"`
+	Feature string     `json:"feature"`
+	Done    int        `json:"done"`
+	Total   int        `json:"total"`
+	Items   []TaskItem `json:"items"`
+}
+
+// GitSummary summarizes repository branch, working tree dirtiness, line diff, and commits ahead.
+type GitSummary struct {
+	IsRepo       bool   `json:"is_repo"`
+	RepoName     string `json:"repo_name"`
+	Branch       string `json:"branch"`
+	DirtyCount   int    `json:"dirty_count"`
+	AddedLines   int    `json:"added_lines"`
+	DeletedLines int    `json:"deleted_lines"`
+	CommitsAhead int    `json:"commits_ahead"`
+}
+
+// CollectOptions configures Snapshot collection.
+type CollectOptions struct {
+	RefreshQuota   bool
+	CacheOnlyQuota bool
+	AgyBin         string
+	Now            time.Time
+}
+
+// Snapshot holds all aggregated state rendered by the sidebar.
+type Snapshot struct {
+	CollectedAt       time.Time                `json:"collected_at"`
+	RepoRoot          string                   `json:"repo_root"`
+	Mode              string                   `json:"mode"`
+	Profile           string                   `json:"profile"`
+	ProfileSource     string                   `json:"profile_source"`
+	Git               GitSummary               `json:"git"`
+	Live              *telemetry.RepoLiveState `json:"live"`
+	Quota             *telemetry.QuotaSnapshot `json:"quota,omitempty"`
+	Tasks             *FeatureTasks            `json:"tasks,omitempty"`
+	RDDMode           string                   `json:"rdd_mode"`
+	RDDBackend        string                   `json:"rdd_backend"`
+	RDDBackendVersion string                   `json:"rdd_backend_version,omitempty"`
+	RDDStatus         string                   `json:"rdd_status"`
+	RDDLineage        string                   `json:"rdd_lineage,omitempty"`
+	RDDReviewDue      bool                     `json:"rdd_review_due"`
+	RDDTier           string                   `json:"rdd_tier,omitempty"`
+	EngramOK          bool                     `json:"engram_ok"`
+	EngramVersion     string                   `json:"engram_version,omitempty"`
+}
+
+// SlowSnapshot holds the slower repository/process probes that can be cached briefly across 1s ticks.
+type SlowSnapshot struct {
+	CollectedAt       time.Time
+	Mode              string
+	Profile           string
+	ProfileSource     string
+	Git               GitSummary
+	RDDMode           string
+	RDDBackend        string
+	RDDBackendVersion string
+	RDDStatus         string
+	RDDLineage        string
+	RDDReviewDue      bool
+	RDDTier           string
+	EngramOK          bool
+	EngramVersion     string
+}
+
+// CollectSnapshot gathers live telemetry, quota, feature tasks, git summary, RDD, and Engram health.
+func CollectSnapshot(ctx context.Context, cwd string, opts CollectOptions) *Snapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	root := resolveRepoRoot(ctx, cwd)
+	slow := CollectSlowSnapshot(ctx, root, now)
+
+	snap := &Snapshot{
+		CollectedAt:       now,
+		RepoRoot:          root,
+		Mode:              slow.Mode,
+		Profile:           slow.Profile,
+		ProfileSource:     slow.ProfileSource,
+		Git:               slow.Git,
+		RDDMode:           slow.RDDMode,
+		RDDBackend:        slow.RDDBackend,
+		RDDBackendVersion: slow.RDDBackendVersion,
+		RDDStatus:         slow.RDDStatus,
+		RDDLineage:        slow.RDDLineage,
+		RDDReviewDue:      slow.RDDReviewDue,
+		RDDTier:           slow.RDDTier,
+		EngramOK:          slow.EngramOK,
+		EngramVersion:     slow.EngramVersion,
+	}
+
+	MergeFastState(ctx, snap, root, opts, now)
+	return snap
+}
+
+// CollectSlowSnapshot runs git, profile, RDD, and Engram probes.
+func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) SlowSnapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	gitSum := collectGitSummary(ctx, repoRoot)
+
+	eff := profiles.ResolveEffectiveMode(repoRoot)
+	mode := eff.Mode
+	profile := eff.Profile
+	profSource := "default"
+	if pName, pSrc, _, err := profiles.ResolveEffectiveProfile(repoRoot); err == nil {
+		if pName != "" {
+			profile = pName
+		}
+		if pSrc != "" {
+			profSource = pSrc
+		}
+	}
+
+	rddMode, rddBackend, rddBackendVer, rddStatus, rddLineage, rddDue, rddTier := collectRDDStatus(repoRoot, gitSum)
+	engOK, engVer := probeEngram(ctx)
+
+	return SlowSnapshot{
+		CollectedAt:       now,
+		Mode:              mode,
+		Profile:           profile,
+		ProfileSource:     profSource,
+		Git:               gitSum,
+		RDDMode:           rddMode,
+		RDDBackend:        rddBackend,
+		RDDBackendVersion: rddBackendVer,
+		RDDStatus:         rddStatus,
+		RDDLineage:        rddLineage,
+		RDDReviewDue:      rddDue,
+		RDDTier:           rddTier,
+		EngramOK:          engOK,
+		EngramVersion:     engVer,
+	}
+}
+
+// MergeFastState populates Snapshot with fast disk reads (live telemetry, quota cache, feature tasks)
+// and optionally refreshes quota if not CacheOnlyQuota.
+func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts CollectOptions, now time.Time) {
+	if snap == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	snap.CollectedAt = now
+	snap.RepoRoot = repoRoot
+
+	live, _ := telemetry.LoadRepoState(repoRoot)
+	if live != nil {
+		live.Prune(now)
+	}
+	snap.Live = live
+	snap.Tasks = ParseFeatureTasks(repoRoot)
+
+	cached, err := telemetry.LoadQuotaCache()
+	needRefresh := opts.RefreshQuota || err != nil || cached == nil || now.Sub(cached.FetchedAt) >= quotaCacheTTL
+	if !opts.CacheOnlyQuota && needRefresh {
+		if refreshed, rErr := telemetry.RefreshQuota(ctx, opts.AgyBin, quotaCacheTTL); refreshed != nil {
+			snap.Quota = refreshed
+		} else if rErr == nil {
+			snap.Quota = cached
+		} else {
+			snap.Quota = cached
+		}
+		return
+	}
+	snap.Quota = cached
+}
+
+func resolveRepoRoot(ctx context.Context, cwd string) string {
+	dir := strings.TrimSpace(cwd)
+	if dir == "" {
+		if wd, err := os.Getwd(); err == nil {
+			dir = wd
+		}
+	}
+	canon := telemetry.CanonicalRepoRoot(dir)
+	if top, err := runGitTimeout(ctx, canon, "rev-parse", "--show-toplevel"); err == nil && top != "" {
+		return telemetry.CanonicalRepoRoot(top)
+	}
+	return canon
+}
+
+func runGitTimeout(ctx context.Context, cwd string, args ...string) (string, error) {
+	gCtx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(gCtx, "git", args...)
+	cmd.Dir = cwd
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func runGitRawTimeout(ctx context.Context, cwd string, args ...string) (string, error) {
+	gCtx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(gCtx, "git", args...)
+	cmd.Dir = cwd
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	return stdout.String(), nil
+}
+
+func collectGitSummary(ctx context.Context, repoRoot string) GitSummary {
+	baseName := filepath.Base(repoRoot)
+	if baseName == "" || baseName == "." || baseName == string(filepath.Separator) {
+		baseName = "workspace"
+	}
+
+	top, err := runGitTimeout(ctx, repoRoot, "rev-parse", "--show-toplevel")
+	if err != nil || top == "" {
+		return GitSummary{
+			IsRepo:   false,
+			RepoName: baseName,
+		}
+	}
+
+	sum := GitSummary{
+		IsRepo:   true,
+		RepoName: filepath.Base(top),
+	}
+	if sum.RepoName == "" {
+		sum.RepoName = baseName
+	}
+
+	branch, err := runGitTimeout(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
+	if err == nil {
+		sum.Branch = branch
+	}
+	if sum.Branch == "HEAD" {
+		if short, sErr := runGitTimeout(ctx, repoRoot, "rev-parse", "--short", "HEAD"); sErr == nil && short != "" {
+			sum.Branch = short
+		}
+	}
+
+	if porcelain, pErr := runGitRawTimeout(ctx, repoRoot, "status", "--porcelain"); pErr == nil {
+		for _, line := range strings.Split(strings.TrimRight(porcelain, "\r\n"), "\n") {
+			if line != "" {
+				sum.DirtyCount++
+			}
+		}
+	}
+
+	numstat, nErr := runGitRawTimeout(ctx, repoRoot, "diff", "--numstat", "HEAD")
+	if nErr != nil {
+		// Fallback for unborn HEAD (initial commits before first commit).
+		unstaged, _ := runGitRawTimeout(ctx, repoRoot, "diff", "--numstat")
+		staged, _ := runGitRawTimeout(ctx, repoRoot, "diff", "--cached", "--numstat")
+		numstat = unstaged + "\n" + staged
+	}
+	sum.AddedLines, sum.DeletedLines = parseNumstatTotals(numstat)
+
+	if def := gitutil.DefaultBranch(repoRoot); def != "" && sum.Branch != "" && sum.Branch != def && "origin/"+sum.Branch != def {
+		if cntStr, cErr := runGitTimeout(ctx, repoRoot, "rev-list", "--count", def+"..HEAD"); cErr == nil {
+			if cnt, convErr := strconv.Atoi(cntStr); convErr == nil && cnt >= 0 {
+				sum.CommitsAhead = cnt
+			}
+		}
+	} else if cntStr, cErr := runGitTimeout(ctx, repoRoot, "rev-list", "--count", "@{upstream}..HEAD"); cErr == nil {
+		if cnt, convErr := strconv.Atoi(cntStr); convErr == nil && cnt >= 0 {
+			sum.CommitsAhead = cnt
+		}
+	}
+
+	return sum
+}
+
+func parseNumstatTotals(raw string) (added, deleted int) {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) < 3 {
+			continue
+		}
+		if parts[0] == "-" || parts[1] == "-" {
+			continue
+		}
+		if a, err := strconv.Atoi(parts[0]); err == nil && a > 0 {
+			added += a
+		}
+		if d, err := strconv.Atoi(parts[1]); err == nil && d > 0 {
+			deleted += d
+		}
+	}
+	return added, deleted
+}
+
+func collectRDDStatus(repoRoot string, gitSum GitSummary) (mode, backend, backendVer, status, lineage string, reviewDue bool, tier string) {
+	modeState := rdd.ResolveMode(repoRoot)
+	mode = modeState.Mode
+	if mode == "" {
+		mode = "on"
+	}
+
+	be := rdd.ResolveBackend(repoRoot)
+	backend = be.Effective
+	if backend == "" {
+		backend = rdd.BackendNative
+	}
+	backendVer = be.GentleAIVersion
+
+	if mode == "off" {
+		return mode, backend, backendVer, "off", "", false, "off"
+	}
+	if !gitSum.IsRepo {
+		return mode, backend, backendVer, "no git", "", false, ""
+	}
+
+	if rep, err := rdd.Status(repoRoot, ""); err == nil && rep != nil && rep.LatestReceipt != nil {
+		lineage = rep.LatestReceipt.LineageID
+		status = rep.LatestReceipt.Status
+	}
+
+	committedOnly := gitSum.DirtyCount == 0
+	if ass, err := rdd.Assess(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: committedOnly}); err == nil && ass != nil {
+		tier = ass.Tier
+		reviewDue = ass.ReviewDue
+		switch {
+		case status == "frozen" || status == "approved" || status == "correction_required" || status == "escalated":
+			// Active in-flight receipt takes precedence.
+		case ass.ReviewDue:
+			status = "review_due"
+		case status == "acknowledged":
+			// Keep acknowledged status + lineage.
+		case ass.ReviewDueReason == "already_reviewed":
+			status = "up to date"
+		default:
+			status = "up to date"
+		}
+	}
+
+	if status == "" {
+		status = "up to date"
+	}
+	return mode, backend, backendVer, status, lineage, reviewDue, tier
+}
+
+func probeEngram(ctx context.Context) (bool, string) {
+	url := strings.TrimSpace(os.Getenv("GENTLE_ODD_ENGRAM_HEALTH_URL"))
+	if url == "" {
+		url = defaultEngramURL
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, engramTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return false, ""
+	}
+	resp, err := engramHTTPClient.Do(req)
+	if err != nil {
+		return false, ""
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, ""
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2048)).Decode(&body); err == nil {
+		return true, strings.TrimSpace(body.Version)
+	}
+	return true, ""
+}
+
+// ParseFeatureTasks scans <repoRoot>/odd/tasks/*.md, selects the most recently modified .md file,
+// and parses its `## Tasks` section into concise TaskItems.
+func ParseFeatureTasks(repoRoot string) *FeatureTasks {
+	tasksDir := filepath.Join(repoRoot, "odd", "tasks")
+	entries, err := os.ReadDir(tasksDir)
+	if err != nil {
+		return nil
+	}
+
+	type candidate struct {
+		name  string
+		path  string
+		mtime time.Time
+	}
+	var cands []candidate
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		cands = append(cands, candidate{
+			name:  e.Name(),
+			path:  filepath.Join(tasksDir, e.Name()),
+			mtime: info.ModTime(),
+		})
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].mtime.Equal(cands[j].mtime) {
+			return cands[i].mtime.After(cands[j].mtime)
+		}
+		return cands[i].name > cands[j].name
+	})
+
+	chosen := cands[0]
+	data, err := os.ReadFile(chosen.path)
+	if err != nil {
+		return nil
+	}
+
+	feature := strings.TrimSuffix(chosen.name, filepath.Ext(chosen.name))
+	relFile := filepath.ToSlash(filepath.Join("odd", "tasks", chosen.name))
+
+	items := parseTasksMarkdown(string(data))
+	done := 0
+	for _, it := range items {
+		if it.Status == "done" {
+			done++
+		}
+	}
+
+	return &FeatureTasks{
+		File:    relFile,
+		Feature: feature,
+		Done:    done,
+		Total:   len(items),
+		Items:   items,
+	}
+}
+
+func parseTasksMarkdown(raw string) []TaskItem {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	inTasks := false
+	var items []TaskItem
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			heading := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")))
+			if heading == "tasks" {
+				inTasks = true
+				continue
+			}
+			if inTasks {
+				break
+			}
+			continue
+		}
+		if !inTasks {
+			continue
+		}
+
+		item, ok := parseTaskLine(trimmed)
+		if ok {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+func parseTaskLine(line string) (TaskItem, bool) {
+	var doneBox bool
+	var rest string
+
+	switch {
+	case strings.HasPrefix(line, "- [x] "), strings.HasPrefix(line, "- [X] "):
+		doneBox = true
+		rest = strings.TrimSpace(line[6:])
+	case strings.HasPrefix(line, "- [ ] "):
+		doneBox = false
+		rest = strings.TrimSpace(line[6:])
+	default:
+		return TaskItem{}, false
+	}
+	if rest == "" {
+		return TaskItem{}, false
+	}
+
+	segments := strings.Split(rest, "|")
+	firstSeg := strings.TrimSpace(segments[0])
+	fields := strings.Fields(firstSeg)
+	if len(fields) == 0 {
+		return TaskItem{}, false
+	}
+
+	id := strings.TrimRight(fields[0], ":.-")
+	inlineTitle := strings.TrimSpace(strings.TrimPrefix(firstSeg, fields[0]))
+	inlineTitle = strings.TrimLeft(inlineTitle, ":.- ")
+
+	status := "pending"
+	if doneBox {
+		status = "done"
+	} else if strings.Contains(strings.ToLower(rest), "status: in_progress") || strings.Contains(strings.ToLower(rest), "status:in_progress") {
+		status = "in_progress"
+	} else {
+		for _, seg := range segments[1:] {
+			low := strings.ToLower(strings.TrimSpace(seg))
+			if isInProgressMarker(low) {
+				status = "in_progress"
+				break
+			}
+		}
+	}
+
+	title := inlineTitle
+	if title == "" {
+		for _, seg := range segments[1:] {
+			clean := strings.TrimSpace(seg)
+			if clean == "" || isMetadataSegment(clean) {
+				continue
+			}
+			title = clean
+			break
+		}
+	}
+	if title == "" {
+		title = id
+	}
+
+	return TaskItem{
+		ID:     id,
+		Title:  title,
+		Status: status,
+	}, true
+}
+
+func isInProgressMarker(low string) bool {
+	if low == "in_progress" || low == "in-progress" || low == "status: in_progress" || low == "status:in_progress" {
+		return true
+	}
+	return strings.HasPrefix(low, "in_progress ") || strings.HasPrefix(low, "in_progress(")
+}
+
+func isMetadataSegment(seg string) bool {
+	low := strings.ToLower(strings.TrimSpace(seg))
+	if low == "" {
+		return true
+	}
+	if specRefRe.MatchString(low) {
+		return true
+	}
+	for _, prefix := range []string{
+		"inline", "delegated", "done", "in_progress", "in-progress",
+		"pending", "skipped", "failed", "status:", "route:",
+	} {
+		if low == prefix || strings.HasPrefix(low, prefix+" ") || strings.HasPrefix(low, prefix+"(") || strings.HasPrefix(low, prefix+":") {
+			return true
+		}
+	}
+	return false
+}
