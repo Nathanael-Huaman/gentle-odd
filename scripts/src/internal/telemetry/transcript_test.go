@@ -1311,3 +1311,372 @@ func TestPopPendingSubagentCallStrictNonEmptyID(t *testing.T) {
 		t.Fatalf("expected empty pending after FIFO pop, got %+v", pending)
 	}
 }
+
+func TestSyncSessionTranscriptsCanonicalizesAndFlipsTranscriptFull(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convID1 := "a1111111-1111-2222-3333-444444444444"
+	canonPath1 := brainTranscriptPath(brain, convID1)
+	fullPath1 := filepath.Join(filepath.Dir(canonPath1), "transcript_full.jsonl")
+
+	writeTranscriptLines(t, canonPath1,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
+	)
+	writeTranscriptLines(t, fullPath1,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"extra":"verbose"}`,
+	)
+
+	// When explicit path points to transcript_full.jsonl and sibling transcript.jsonl exists, prefer canonical sibling.
+	if err := RecordSessionTranscript(repo, convID1, fullPath1); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedCanon1, err := filepath.EvalSymlinks(canonPath1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur := st.TranscriptCursors[convID1]; cur.Path != resolvedCanon1 {
+		t.Errorf("expected canonical sibling cursor path %q, got %q", resolvedCanon1, cur.Path)
+	}
+	if m := st.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 100 {
+		t.Errorf("expected 100 input tokens and Runs=1, got %+v", m)
+	}
+
+	// Flip between transcript_full.jsonl and transcript.jsonl for the same conversation without double-counting.
+	repo2, brain2 := setupTranscriptEnv(t)
+	convID2 := "b2222222-1111-2222-3333-444444444444"
+	canonPath2 := brainTranscriptPath(brain2, convID2)
+	fullPath2 := filepath.Join(filepath.Dir(canonPath2), "transcript_full.jsonl")
+
+	writeTranscriptLines(t, fullPath2,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"extra":"verbose-payload-0"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":200,"output_tokens":30,"cache_read_tokens":400,"extra":"verbose-payload-1"}`,
+	)
+	if err := RecordSessionTranscript(repo2, convID2, fullPath2); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo2); err != nil {
+		t.Fatalf("SyncSessionTranscripts on fullPath2 failed: %v", err)
+	}
+
+	// Now sibling transcript.jsonl appears with steps 0, 1 plus new step 2.
+	writeTranscriptLines(t, canonPath2,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":200,"output_tokens":30,"cache_read_tokens":400}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":50,"output_tokens":10,"cache_read_tokens":100}`,
+	)
+	if err := SyncSessionTranscripts(repo2); err != nil {
+		t.Fatalf("SyncSessionTranscripts after canonPath2 created failed: %v", err)
+	}
+	st2, err := LoadRepoState(repo2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := st2.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 350 || m.Usage.OutputTokens != 60 || m.Usage.CacheReadTokens != 700 {
+		t.Fatalf("flip full->canon double-counted or missed step 2: %+v", m)
+	}
+
+	// Flip back canon->full (remove transcript.jsonl, add step 3 to transcript_full.jsonl).
+	if err := os.Remove(canonPath2); err != nil {
+		t.Fatal(err)
+	}
+	writeTranscriptLines(t, fullPath2,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"extra":"verbose-payload-0"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":200,"output_tokens":30,"cache_read_tokens":400,"extra":"verbose-payload-1"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":50,"output_tokens":10,"cache_read_tokens":100,"extra":"verbose-payload-2"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":75,"output_tokens":15,"cache_read_tokens":150,"extra":"verbose-payload-3"}`,
+	)
+	if err := SyncSessionTranscripts(repo2); err != nil {
+		t.Fatalf("SyncSessionTranscripts after flip back to fullPath2 failed: %v", err)
+	}
+	st2, err = LoadRepoState(repo2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := st2.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 425 || m.Usage.OutputTokens != 75 || m.Usage.CacheReadTokens != 850 {
+		t.Fatalf("flip canon->full double-counted or missed step 3: %+v", m)
+	}
+
+	// Unsafe sibling symlink transcript.jsonl escaping BrainDir must NOT be preferred over transcript_full.jsonl.
+	outsideFile := filepath.Join(t.TempDir(), "escape.jsonl")
+	writeTranscriptLines(t, outsideFile,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"evil-sibling-model","input_tokens":9999,"output_tokens":999}`,
+	)
+	if err := os.Symlink(outsideFile, canonPath2); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo2); err != nil {
+		t.Fatalf("SyncSessionTranscripts with symlinked sibling failed: %v", err)
+	}
+	st2, err = LoadRepoState(repo2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st2.Models["evil-sibling-model"]; ok {
+		t.Fatalf("escaping sibling symlink must never be preferred or read")
+	}
+}
+
+func TestSyncSessionTranscriptsSameSessionShrinkPreservesLastStep(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convID := "c3333333-1111-2222-3333-444444444444"
+	tPath := brainTranscriptPath(brain, convID)
+
+	line0 := `{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`
+	bigLine1 := fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","content":%q}`, strings.Repeat("a", 600))
+	line2 := `{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":150,"output_tokens":30,"cache_read_tokens":300}`
+	writeTranscriptLines(t, tPath, line0, bigLine1, line2)
+
+	if err := RecordSessionTranscript(repo, convID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("initial SyncSessionTranscripts failed: %v", err)
+	}
+
+	// Rewrite file smaller with the exact same first line + compacted line 1 + line 2 + new step 3.
+	compactLine1 := `{"step_index":1,"type":"GENERIC","status":"DONE","content":"ok"}`
+	line3 := `{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":40,"output_tokens":10,"cache_read_tokens":80}`
+	writeTranscriptLines(t, tPath, line0, compactLine1, line2, line3)
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("post-shrink SyncSessionTranscripts failed: %v", err)
+	}
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := st.Models["gemini-4-neon-high"]
+	if m.Runs != 1 || m.Usage.InputTokens != 290 || m.Usage.OutputTokens != 60 || m.Usage.CacheReadTokens != 580 {
+		t.Fatalf("same-session shrink double-counted or missed step 3: %+v", m)
+	}
+	if cur := st.TranscriptCursors[convID]; cur.LastStepIndex != 3 {
+		t.Errorf("LastStepIndex = %d, want 3", cur.LastStepIndex)
+	}
+}
+
+func TestSyncSessionTranscriptsTrueRotationResetsWithNewHeadDigest(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convID := "d4444444-1111-2222-3333-444444444444"
+	tPath := brainTranscriptPath(brain, convID)
+
+	writeTranscriptLines(t, tPath,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":200,"output_tokens":40,"cache_read_tokens":400}`,
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","content":%q}`, strings.Repeat("b", 500)),
+	)
+	if err := RecordSessionTranscript(repo, convID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("initial SyncSessionTranscripts failed: %v", err)
+	}
+
+	// Replace with a smaller rotated transcript whose first line differs.
+	writeTranscriptLines(t, tPath,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":30,"output_tokens":5,"cache_read_tokens":60}`,
+	)
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("post-rotation SyncSessionTranscripts failed: %v", err)
+	}
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := st.Models["gemini-4-neon-high"]
+	if m.Runs != 1 || m.Usage.InputTokens != 230 || m.Usage.OutputTokens != 45 || m.Usage.CacheReadTokens != 460 {
+		t.Fatalf("true rotation did not count new rotated step cleanly: %+v", m)
+	}
+	if cur := st.TranscriptCursors[convID]; cur.LastStepIndex != 0 {
+		t.Errorf("LastStepIndex after rotation = %d, want 0", cur.LastStepIndex)
+	}
+}
+
+func TestApplyCandidateSyncResultStrictCASPreventsStaleReset(t *testing.T) {
+	now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+	convID := "e5555555-1111-2222-3333-444444444444"
+	pathA := "/tmp/brain/e5555555/logs/a.jsonl"
+	pathB := "/tmp/brain/e5555555/logs/b.jsonl"
+	pathC := "/tmp/brain/e5555555/logs/c.jsonl"
+
+	st := newRepoLiveState("/tmp/repo")
+	st.TranscriptCursors[convID] = TranscriptCursor{
+		Path:          pathB,
+		ByteOffset:    500,
+		LastStepIndex: 5,
+		LastModel:     "gemini-4-neon-high",
+		CountedModels: []string{"gemini-4-neon-high"},
+		UpdatedAt:     now,
+	}
+	st.Models["gemini-4-neon-high"] = ModelUsageEntry{
+		Model: "gemini-4-neon-high",
+		Runs:  1,
+		Usage: TokenUsage{InputTokens: 500},
+	}
+
+	// Stale reset with mismatched expectedPrevOffset and different res.path must be ignored.
+	applyCandidateSyncResult(st, candidateSyncResult{
+		convID:             convID,
+		path:               pathC,
+		expectedPrevPath:   pathB,
+		expectedPrevOffset: 200,
+		newOffset:          100,
+		resetLastStep:      true,
+		steps: []transcriptStepDelta{
+			{stepIndex: 0, model: "gemini-4-neon-high", usage: TokenUsage{InputTokens: 999}},
+		},
+	}, now)
+
+	if cur := st.TranscriptCursors[convID]; cur.LastStepIndex != 5 || cur.Path != pathB || cur.ByteOffset != 500 {
+		t.Fatalf("stale reset with mismatched offset corrupted cursor: %+v", cur)
+	}
+	if got := st.Models["gemini-4-neon-high"].Usage.InputTokens; got != 500 {
+		t.Fatalf("stale reset double-counted tokens: got %d, want 500", got)
+	}
+
+	// Stale reset with matching expectedPrevOffset (500) but mismatched expectedPrevPath (pathA != pathB) must be ignored.
+	applyCandidateSyncResult(st, candidateSyncResult{
+		convID:             convID,
+		path:               pathC,
+		expectedPrevPath:   pathA,
+		expectedPrevOffset: 500,
+		newOffset:          100,
+		resetLastStep:      true,
+		steps: []transcriptStepDelta{
+			{stepIndex: 0, model: "gemini-4-neon-high", usage: TokenUsage{InputTokens: 999}},
+		},
+	}, now)
+
+	if cur := st.TranscriptCursors[convID]; cur.LastStepIndex != 5 || cur.Path != pathB || cur.ByteOffset != 500 {
+		t.Fatalf("stale reset with mismatched path corrupted cursor: %+v", cur)
+	}
+	if got := st.Models["gemini-4-neon-high"].Usage.InputTokens; got != 500 {
+		t.Fatalf("stale path reset double-counted tokens: got %d, want 500", got)
+	}
+
+	// Stale offset-only rewind with mismatched CAS must also be ignored.
+	applyCandidateSyncResult(st, candidateSyncResult{
+		convID:             convID,
+		path:               pathB,
+		headDigest:         "stale-digest",
+		expectedPrevPath:   pathB,
+		expectedPrevOffset: 200,
+		newOffset:          100,
+		rewindOffset:       true,
+	}, now)
+	if cur := st.TranscriptCursors[convID]; cur.LastStepIndex != 5 || cur.ByteOffset != 500 || cur.HeadDigest != "" {
+		t.Fatalf("stale rewindOffset corrupted cursor: %+v", cur)
+	}
+
+	// Matching CAS (expectedPrevPath == pathB && expectedPrevOffset == 500) applies reset cleanly.
+	applyCandidateSyncResult(st, candidateSyncResult{
+		convID:             convID,
+		path:               pathC,
+		headDigest:         "digest-c",
+		expectedPrevPath:   pathB,
+		expectedPrevOffset: 500,
+		newOffset:          100,
+		resetLastStep:      true,
+		steps: []transcriptStepDelta{
+			{stepIndex: 0, model: "gemini-4-neon-high", usage: TokenUsage{InputTokens: 25}},
+		},
+	}, now)
+
+	if cur := st.TranscriptCursors[convID]; cur.LastStepIndex != 0 || cur.Path != pathC || cur.ByteOffset != 100 || cur.HeadDigest != "digest-c" {
+		t.Fatalf("matching CAS reset failed: %+v", cur)
+	}
+	if m := st.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 525 {
+		t.Fatalf("matching CAS reset usage mismatch: %+v", m)
+	}
+}
+
+func TestSyncSessionTranscriptsRewindDoesNotResurrectEvictedSubagent(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "f6666666-1111-2222-3333-444444444444"
+	evictedSubID := "f7777777-1111-2222-3333-444444444444"
+	newSubID := "f8888888-1111-2222-3333-444444444444"
+	parentPath := brainTranscriptPath(brain, parentID)
+	nowTS := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second).Format(time.RFC3339)
+
+	line0 := fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"created_at":"%s","tool_calls":[{"id":"tc-old","name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore","Model":"inherit"}}]}`, nowTS)
+	line1 := fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","tool_call_id":"tc-old","created_at":"%s","content":"Created the following subagent: conversationId: %s"}`, nowTS, evictedSubID)
+	line2 := fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":50,"output_tokens":10,"cache_read_tokens":100,"created_at":"%s"}`, nowTS)
+	bigLine3 := fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","content":%q}`, strings.Repeat("x", 600))
+
+	writeTranscriptLines(t, parentPath, line0, line1, line2, bigLine3)
+	writeTranscriptLines(t, brainTranscriptPath(brain, evictedSubID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":400,"output_tokens":50,"cache_read_tokens":800,"created_at":"%s"}`, nowTS),
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("initial SyncSessionTranscripts failed: %v", err)
+	}
+
+	// Evict the historical subagent cursor and AgentEntry via >24h retention pruning.
+	if err := updateRepoState(repo, func(st *RepoLiveState, now time.Time) {
+		expired := now.Add(-25 * time.Hour)
+		for i := range st.Agents {
+			if st.Agents[i].ConversationID == evictedSubID {
+				st.Agents[i].EndedAt = &expired
+			}
+		}
+		if cur, ok := st.TranscriptCursors[evictedSubID]; ok {
+			cur.UpdatedAt = expired
+			st.TranscriptCursors[evictedSubID] = cur
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stAfterEvict, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stAfterEvict.TranscriptCursors[evictedSubID]; ok {
+		t.Fatalf("expected evictedSubID cursor pruned before rewind")
+	}
+	if len(stAfterEvict.Agents) != 0 {
+		t.Fatalf("expected evictedSubID agent pruned before rewind, got %+v", stAfterEvict.Agents)
+	}
+
+	// Rewind parent transcript (same line0 -> same HeadDigest, smaller line3) and add a genuinely new subagent at step 4-5.
+	compactLine3 := `{"step_index":3,"type":"GENERIC","status":"DONE","content":"compacted"}`
+	line4 := fmt.Sprintf(`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":80,"output_tokens":15,"cache_read_tokens":160,"created_at":"%s","tool_calls":[{"id":"tc-new","name":"invoke_subagent","args":{"TypeName":"gentle-ai-worker","Model":"inherit"}}]}`, nowTS)
+	line5 := fmt.Sprintf(`{"step_index":5,"type":"GENERIC","status":"DONE","tool_call_id":"tc-new","created_at":"%s","content":"Created the following subagent: conversationId: %s"}`, nowTS, newSubID)
+	writeTranscriptLines(t, parentPath, line0, line1, line2, compactLine3, line4, line5)
+	writeTranscriptLines(t, brainTranscriptPath(brain, newSubID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":120,"output_tokens":30,"cache_read_tokens":240,"created_at":"%s"}`, nowTS),
+	)
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("post-rewind SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.TranscriptCursors[evictedSubID]; ok {
+		t.Errorf("evictedSubID cursor must NOT be resurrected during historical rewind")
+	}
+	if m := st.Models["gemini-4-carbon-low"]; m.Runs != 1 || m.Usage.InputTokens != 400 {
+		t.Errorf("evictedSubID model must NOT be double-counted: got %+v", m)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].ConversationID != newSubID || st.Agents[0].Role != "gentle-ai-worker" {
+		t.Errorf("expected only newSubID (role gentle-ai-worker) in Agents, got %+v", st.Agents)
+	}
+	if m := st.Models["gemini-4-flash"]; m.Runs != 1 || m.Usage.InputTokens != 120 {
+		t.Errorf("expected newSubID model usage counted once, got %+v", m)
+	}
+	if m := st.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 230 {
+		t.Errorf("expected parent usage 100+50+80=230, got %+v", m)
+	}
+}

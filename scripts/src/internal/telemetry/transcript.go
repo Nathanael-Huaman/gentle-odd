@@ -3,6 +3,8 @@ package telemetry
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,12 +21,12 @@ var (
 	validConversationIDRe = regexp.MustCompile(`\A[A-Za-z0-9][A-Za-z0-9_-]{7,63}\z`)
 
 	brainUUIDSegmentRe = regexp.MustCompile(`(?:^|/)brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:/|$)`)
-	brainLogsUUIDRe    = regexp.MustCompile(`(?:^|/)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/\.system_generated/logs/transcript\.jsonl$`)
+	brainLogsUUIDRe    = regexp.MustCompile(`(?:^|/)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/\.system_generated/logs/transcript(?:_full)?\.jsonl$`)
 
 	subagentIDPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`"conversation_?[Ii][Dd]"\s*:\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"`),
 		regexp.MustCompile(`\bconversation_?[Ii][Dd]\s*:\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b`),
-		regexp.MustCompile(`brain[/\\]([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})[/\\]\.system_generated[/\\]logs[/\\]transcript\.jsonl`),
+		regexp.MustCompile(`brain[/\\]([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})[/\\]\.system_generated[/\\]logs[/\\]transcript(?:_full)?\.jsonl`),
 		regexp.MustCompile(`conversation://([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})`),
 	}
 )
@@ -165,27 +167,81 @@ func validateExplicitTranscriptSyntax(rawPath string) (string, error) {
 	return clean, nil
 }
 
+func isSystemGeneratedLogsFile(p, base string) bool {
+	if filepath.Base(p) != base {
+		return false
+	}
+	logsDir := filepath.Dir(p)
+	if filepath.Base(logsDir) != "logs" {
+		return false
+	}
+	return filepath.Base(filepath.Dir(logsDir)) == ".system_generated"
+}
+
+func isTranscriptVariantBase(base string) bool {
+	return base == "transcript.jsonl" || base == "transcript_full.jsonl"
+}
+
+func isSameTranscriptVariant(pathA, pathB string) bool {
+	if pathA == "" || pathB == "" {
+		return false
+	}
+	baseA := filepath.Base(pathA)
+	baseB := filepath.Base(pathB)
+	if !isTranscriptVariantBase(baseA) || !isTranscriptVariantBase(baseB) {
+		return false
+	}
+	dirA := filepath.Clean(filepath.Dir(pathA))
+	dirB := filepath.Clean(filepath.Dir(pathB))
+	if dirA == dirB {
+		return true
+	}
+	resA, errA := evalSymlinksWithMissing(dirA)
+	resB, errB := evalSymlinksWithMissing(dirB)
+	return errA == nil && errB == nil && resA == resB
+}
+
+func validateExplicitRegularTranscript(clean string) (string, error) {
+	linfo, err := os.Lstat(clean)
+	if err != nil {
+		return "", err
+	}
+	if !linfo.Mode().IsRegular() {
+		return "", fmt.Errorf("transcript path %q is not a regular file", clean)
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", err
+	}
+	resolvedBrain, errBrain := evalSymlinksWithMissing(BrainDir())
+	resolvedTemp, errTemp := evalSymlinksWithMissing(os.TempDir())
+	if !((errBrain == nil && isWithinDir(resolvedBrain, resolved)) || (errTemp == nil && isWithinDir(resolvedTemp, resolved))) {
+		return "", fmt.Errorf("transcript path %q escapes allowed directories", clean)
+	}
+	return resolved, nil
+}
+
 func transcriptPathFor(conversationID, explicitPath string) (string, error) {
 	if trimmed := strings.TrimSpace(explicitPath); trimmed != "" {
 		clean, err := validateExplicitTranscriptSyntax(trimmed)
 		if err != nil {
 			return "", err
 		}
-		linfo, err := os.Lstat(clean)
+		if isSystemGeneratedLogsFile(clean, "transcript_full.jsonl") {
+			sibling := filepath.Join(filepath.Dir(clean), "transcript.jsonl")
+			if sibResolved, sibErr := validateExplicitRegularTranscript(sibling); sibErr == nil {
+				return sibResolved, nil
+			}
+		}
+		resolved, err := validateExplicitRegularTranscript(clean)
 		if err != nil {
 			return "", err
 		}
-		if !linfo.Mode().IsRegular() {
-			return "", fmt.Errorf("transcript path %q is not a regular file", clean)
-		}
-		resolved, err := filepath.EvalSymlinks(clean)
-		if err != nil {
-			return "", err
-		}
-		resolvedBrain, errBrain := evalSymlinksWithMissing(BrainDir())
-		resolvedTemp, errTemp := evalSymlinksWithMissing(os.TempDir())
-		if !((errBrain == nil && isWithinDir(resolvedBrain, resolved)) || (errTemp == nil && isWithinDir(resolvedTemp, resolved))) {
-			return "", fmt.Errorf("transcript path %q escapes allowed directories", clean)
+		if isSystemGeneratedLogsFile(resolved, "transcript_full.jsonl") {
+			sibling := filepath.Join(filepath.Dir(resolved), "transcript.jsonl")
+			if sibResolved, sibErr := validateExplicitRegularTranscript(sibling); sibErr == nil {
+				return sibResolved, nil
+			}
 		}
 		return resolved, nil
 	}
@@ -343,11 +399,14 @@ type transcriptStepDelta struct {
 type candidateSyncResult struct {
 	convID                  string
 	path                    string
+	headDigest              string
 	isSubagent              bool
 	meta                    discoveredSubagent
+	expectedPrevPath        string
 	expectedPrevOffset      int64
 	newOffset               int64
-	reset                   bool
+	rewindOffset            bool
+	resetLastStep           bool
 	steps                   []transcriptStepDelta
 	firstEventAt            time.Time
 	lastEventAt             time.Time
@@ -388,21 +447,31 @@ func SyncSessionTranscripts(repoRoot string) error {
 
 		cur, hasCursor := st.TranscriptCursors[cand.convID]
 		startOffset := int64(0)
+		expectedPrevPath := ""
 		expectedPrevOffset := int64(0)
 		lastStep := -1
-		reset := false
+		rewindOffset := false
+		resetLastStep := false
 
 		if hasCursor {
+			expectedPrevPath = cur.Path
 			expectedPrevOffset = cur.ByteOffset
 			lastStep = cur.LastStepIndex
 			if cur.Path != "" && cur.Path != resolvedPath {
-				reset = true
-				lastStep = -1
+				rewindOffset = true
+				if !isSameTranscriptVariant(cur.Path, resolvedPath) {
+					resetLastStep = true
+					lastStep = -1
+				}
 			} else if info.Size() == cur.ByteOffset {
 				continue
 			} else if info.Size() < cur.ByteOffset {
-				reset = true
-				lastStep = -1
+				rewindOffset = true
+				currentHeadDigest := readTranscriptHeadDigest(resolvedPath)
+				if cur.HeadDigest == "" || currentHeadDigest == "" || cur.HeadDigest != currentHeadDigest {
+					resetLastStep = true
+					lastStep = -1
+				}
 			} else {
 				startOffset = cur.ByteOffset
 			}
@@ -426,15 +495,22 @@ func SyncSessionTranscripts(repoRoot string) error {
 			}
 		}
 
-		if scanRes.newOffset > startOffset || reset || len(scanRes.steps) > 0 {
+		if scanRes.newOffset > startOffset || rewindOffset || resetLastStep || len(scanRes.steps) > 0 {
+			headDigest := scanRes.headDigest
+			if headDigest == "" && startOffset > 0 && hasCursor && cur.HeadDigest == "" {
+				headDigest = readTranscriptHeadDigest(resolvedPath)
+			}
 			results = append(results, candidateSyncResult{
 				convID:                  cand.convID,
 				path:                    resolvedPath,
+				headDigest:              headDigest,
 				isSubagent:              cand.isSubagent,
 				meta:                    cand.meta,
+				expectedPrevPath:        expectedPrevPath,
 				expectedPrevOffset:      expectedPrevOffset,
 				newOffset:               scanRes.newOffset,
-				reset:                   reset,
+				rewindOffset:            rewindOffset,
+				resetLastStep:           resetLastStep,
 				steps:                   scanRes.steps,
 				firstEventAt:            scanRes.firstEventAt,
 				lastEventAt:             scanRes.lastEventAt,
@@ -533,11 +609,42 @@ func collectSyncCandidates(st *RepoLiveState) ([]syncCandidate, string) {
 
 type transcriptScanResult struct {
 	newOffset               int64
+	headDigest              string
 	steps                   []transcriptStepDelta
 	discovered              []discoveredSubagent
 	firstEventAt            time.Time
 	lastEventAt             time.Time
 	hasTerminalPlannerReply bool
+}
+
+func digestTranscriptLine(trimmed []byte) string {
+	sum := sha256.Sum256(trimmed)
+	return hex.EncodeToString(sum[:])
+}
+
+func readTranscriptHeadDigest(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		lineBytes, complete, tooLong, _, err := readLineBounded(reader, maxTranscriptLineBytes)
+		if !complete {
+			return ""
+		}
+		if !tooLong {
+			trimmed := bytes.TrimSpace(lineBytes)
+			if len(trimmed) > 0 {
+				return digestTranscriptLine(trimmed)
+			}
+		}
+		if err != nil {
+			return ""
+		}
+	}
 }
 
 type pendingSubagentCall struct {
@@ -563,6 +670,7 @@ func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverS
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	offset := startOffset
+	prevLastStep := lastStep
 	subSeen := map[string]bool{}
 	var pendingCalls []pendingSubagentCall
 	sawPlannerToolCalls := false
@@ -579,6 +687,9 @@ func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverS
 		if !tooLong {
 			trimmed := bytes.TrimSpace(lineBytes)
 			if len(trimmed) > 0 {
+				if startOffset == 0 && out.headDigest == "" {
+					out.headDigest = digestTranscriptLine(trimmed)
+				}
 				var line transcriptLine
 				if jsonErr := json.Unmarshal(trimmed, &line); jsonErr == nil {
 					lineTime, hasTime := parseTranscriptTime(line.CreatedAt)
@@ -642,10 +753,14 @@ func scanTranscriptRange(path string, startOffset int64, lastStep int, discoverS
 
 					if discoverSubagents && isNativeSubagentResultLine(line) &&
 						!shouldRejectSubagentResultByToolCalls(line.ToolCallID, sawPlannerToolCalls, pendingCalls, nonSubagentCallIDs) {
+						suppressHistorical := startOffset == 0 && prevLastStep >= 0 && line.StepIndex <= prevLastStep
 						for _, subID := range extractAllSubagentConversationIDs(line.Content) {
 							if subID != parentID && !subSeen[subID] {
 								subSeen[subID] = true
 								matched, ok := popPendingSubagentCall(&pendingCalls, line.ToolCallID)
+								if suppressHistorical {
+									continue
+								}
 								meta := discoveredSubagent{
 									convID:    subID,
 									role:      "subagent",
@@ -919,11 +1034,25 @@ func applyCandidateSyncResult(st *RepoLiveState, res candidateSyncResult, now ti
 		}
 	}
 
-	resetApplied := false
-	if res.reset && (!hadCursor || cur.ByteOffset == res.expectedPrevOffset || (cur.Path != "" && cur.Path != res.path)) {
+	casMatch := (!hadCursor && res.expectedPrevPath == "" && res.expectedPrevOffset == 0) ||
+		(hadCursor && cur.Path == res.expectedPrevPath && cur.ByteOffset == res.expectedPrevOffset)
+
+	if (res.resetLastStep || res.rewindOffset) && !casMatch {
+		// Another sync already advanced or transitioned this cursor; ignore stale reset/rewind.
+		return
+	}
+
+	if res.resetLastStep {
 		cur.LastStepIndex = -1
 		cur.ByteOffset = 0
-		resetApplied = true
+		cur.HeadDigest = res.headDigest
+	} else if res.rewindOffset {
+		cur.ByteOffset = 0
+		if res.headDigest != "" {
+			cur.HeadDigest = res.headDigest
+		}
+	} else if cur.HeadDigest == "" && res.headDigest != "" {
+		cur.HeadDigest = res.headDigest
 	}
 
 	var subDelta TokenUsage
@@ -950,7 +1079,7 @@ func applyCandidateSyncResult(st *RepoLiveState, res candidateSyncResult, now ti
 		cur.LastModel = step.model
 	}
 
-	if resetApplied {
+	if res.resetLastStep || res.rewindOffset {
 		cur.ByteOffset = res.newOffset
 	} else if res.newOffset > cur.ByteOffset {
 		cur.ByteOffset = res.newOffset

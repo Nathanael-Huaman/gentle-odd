@@ -159,6 +159,7 @@ type TranscriptCursor struct {
 	Path          string    `json:"path,omitempty"`
 	ByteOffset    int64     `json:"byte_offset"`
 	LastStepIndex int       `json:"last_step_index"`
+	HeadDigest    string    `json:"head_digest,omitempty"`
 	LastModel     string    `json:"last_model,omitempty"`
 	CountedModels []string  `json:"counted_models,omitempty"`
 	IsSubagent    bool      `json:"is_subagent,omitempty"`
