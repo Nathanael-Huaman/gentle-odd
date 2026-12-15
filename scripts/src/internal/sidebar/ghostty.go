@@ -77,6 +77,9 @@ func defaultSplitTermCols() int {
 }
 
 func isGhosttyEnv() bool {
+	if isHerdrEnv() {
+		return false
+	}
 	return splitGOOSFn() == "darwin" &&
 		strings.EqualFold(strings.TrimSpace(os.Getenv("TERM_PROGRAM")), "ghostty")
 }

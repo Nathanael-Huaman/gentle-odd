@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"gentle-odd/internal/cliout"
 	"gentle-odd/internal/telemetry"
@@ -313,7 +314,9 @@ func TestRunStatuslineCLI_EmptyMalformedAndSanitization(t *testing.T) {
 }
 
 func boxColumnText(box, joinSep string) string {
-	var vals []string
+	var b strings.Builder
+	hasPrev := false
+	prevWrappedFull := false
 	for _, line := range strings.Split(cliout.StripANSI(box), "\n") {
 		if !strings.HasPrefix(line, "│ ") {
 			continue
@@ -322,9 +325,22 @@ func boxColumnText(box, joinSep string) string {
 		if len(cols) < 4 {
 			continue
 		}
-		vals = append(vals, strings.TrimSpace(cols[2]))
+		lbl := strings.TrimSpace(cols[1])
+		val := strings.TrimSpace(cols[2])
+		cellW := utf8.RuneCountInString(cols[2]) - 2
+		if hasPrev {
+			if lbl != "" {
+				b.WriteString(joinSep)
+			} else if !prevWrappedFull {
+				// Wrap broke at whitespace (which RenderBox elides) or explicit newline.
+				b.WriteByte(' ')
+			}
+		}
+		b.WriteString(val)
+		hasPrev = true
+		prevWrappedFull = cellW > 0 && utf8.RuneCountInString(val) >= cellW
 	}
-	return strings.Join(vals, joinSep)
+	return b.String()
 }
 
 func TestRunSplitCLI_PrintOnlyAndOutsideTmux(t *testing.T) {
@@ -347,6 +363,8 @@ func TestRunSplitCLI_PrintOnlyAndOutsideTmux(t *testing.T) {
 
 	// Case 1: --print-only even when TMUX is set.
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,99,0")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	var out bytes.Buffer
 	if err := RunSplitCLI([]string{"--cwd", dir, "--width", "99", "--print-only", "--no-color"}, &out); err != nil {
 		t.Fatalf("RunSplitCLI --print-only failed: %v", err)
@@ -544,6 +562,8 @@ func TestRunSplitCLI_GhosttyAndRatioAndSafeAppleScript(t *testing.T) {
 	splitTermColsFn = func() int { return 214 }
 
 	t.Setenv("TMUX", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", " Ghostty ")
 	t.Setenv("PATH", "/opt/homebrew/bin:/usr/bin")
 
@@ -672,6 +692,8 @@ func TestRunSplitCLI_TmuxPreferredInsideGhostty(t *testing.T) {
 	splitTermColsFn = func() int { return 214 }
 
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,7,0")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "ghostty")
 
 	var out bytes.Buffer
@@ -750,6 +772,8 @@ func TestRunSplitCLI_HelpInvalidFlagsAndQuoting(t *testing.T) {
 	splitTermColsFn = func() int { return 214 }
 
 	t.Setenv("TMUX", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "ghostty")
 
 	var gotArgs []string
@@ -782,8 +806,9 @@ func TestRunSplitCLI_HelpInvalidFlagsAndQuoting(t *testing.T) {
 	if execCalled {
 		t.Fatal("--print-only must not call splitExecFn")
 	}
-	if !strings.Contains(boxColumnText(out.String(), ""), "my '\\''weird'\\'' dir") {
-		t.Errorf("expected shell-quoted directory in --print-only output:\n%s", out.String())
+	wantQuoted := shellQuote(absQuotedDir)
+	if !strings.Contains(boxColumnText(out.String(), ""), wantQuoted) {
+		t.Errorf("expected shell-quoted directory %q in --print-only output:\n%s", wantQuoted, out.String())
 	}
 }
 
@@ -853,5 +878,227 @@ func TestRunStatuslineCLI_ForwardsSessionAndTranscriptMetadata(t *testing.T) {
 	}
 	if live.Session.TranscriptPath != filepath.Clean(tPath) {
 		t.Errorf("Session.TranscriptPath = %q, want %q", live.Session.TranscriptPath, filepath.Clean(tPath))
+	}
+}
+
+func TestHerdrEnv_MutualExclusionAndTmuxPrecedence(t *testing.T) {
+	origGOOS := splitGOOSFn
+	origExec := splitExecFn
+	origCols := splitTermColsFn
+	t.Cleanup(func() {
+		splitGOOSFn = origGOOS
+		splitExecFn = origExec
+		splitTermColsFn = origCols
+	})
+
+	splitGOOSFn = func() string { return "darwin" }
+	splitTermColsFn = func() int { return 214 }
+
+	t.Setenv("TMUX", "")
+	t.Setenv("TERM_PROGRAM", "ghostty")
+	t.Setenv("HC_TERMINAL_ID", "t3x")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
+
+	if !isHerdrEnv() {
+		t.Fatal("expected isHerdrEnv() == true when HC_TERMINAL_ID is set")
+	}
+	if isGhosttyEnv() {
+		t.Fatal("expected isGhosttyEnv() == false when inside Herdr even with TERM_PROGRAM=ghostty")
+	}
+	if got := resolveStartBackend(false); got != "herdr" {
+		t.Fatalf("resolveStartBackend(false) = %q, want herdr", got)
+	}
+
+	// HC_TERMINAL_SOCKET alone also activates Herdr and excludes Ghostty.
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "/tmp/herdr.sock")
+	if !isHerdrEnv() || isGhosttyEnv() {
+		t.Fatal("expected HC_TERMINAL_SOCKET alone to enable Herdr and disable standalone Ghostty")
+	}
+
+	// $TMUX takes precedence over Herdr.
+	dir := t.TempDir()
+	var gotBin string
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		gotBin = name
+		return nil, nil
+	}
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,7,0")
+	if got := resolveStartBackend(false); got != "tmux" {
+		t.Fatalf("resolveStartBackend(false) with TMUX+Herdr = %q, want tmux", got)
+	}
+	var out bytes.Buffer
+	if err := RunSplitCLI([]string{"--cwd", dir, "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI with TMUX+Herdr failed: %v", err)
+	}
+	if gotBin != "tmux" {
+		t.Fatalf("expected tmux to take precedence over Herdr, got binary %q", gotBin)
+	}
+}
+
+func TestRunSplitCLI_HerdrSplitResizeFocusAndQuoting(t *testing.T) {
+	base := t.TempDir()
+	quotedDir := filepath.Join(base, `proj "herdr" 'dir'`)
+	if err := os.MkdirAll(quotedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	absDir, err := filepath.Abs(quotedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origExec := splitExecFn
+	origSelf := splitExecutableFn
+	origGOOS := splitGOOSFn
+	origCols := splitTermColsFn
+	t.Cleanup(func() {
+		splitExecFn = origExec
+		splitExecutableFn = origSelf
+		splitGOOSFn = origGOOS
+		splitTermColsFn = origCols
+	})
+
+	selfBin := "/opt/my 'bin'/gentle-odd"
+	splitExecutableFn = func() (string, error) { return selfBin, nil }
+	splitGOOSFn = func() string { return "darwin" }
+	splitTermColsFn = func() int { return 214 }
+
+	const multiSpaceLS = `{
+		"spaces": [
+			{"id":"sp-bg","active":false,"tabs":[{"id":"tab-bg","active":true,"terminals":[{"terminal":"t0","pane":"p-bg"}]}]},
+			{"id":"sp-main","active":true,"tabs":[
+				{"id":"tab-1","active":false,"terminals":[{"terminal":"t1","pane":"p-1"}]},
+				{"id":"tab-2","active":true,"terminals":[{"terminal":"t3x","pane":"p-left"}]}
+			]}
+		]
+	}`
+
+	type herdrCall struct {
+		bin  string
+		args []string
+	}
+	var calls []herdrCall
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		calls = append(calls, herdrCall{bin: name, args: append([]string(nil), args...)})
+		if len(args) == 1 && args[0] == "ls" {
+			return []byte(multiSpaceLS), nil
+		}
+		if len(args) >= 2 && args[1] == "pane.split" {
+			return []byte(`{"result":{"pane":"p-right-9"}}`), nil
+		}
+		return nil, nil
+	}
+
+	t.Setenv("TMUX", "")
+	t.Setenv("TERM_PROGRAM", "ghostty")
+	t.Setenv("HC_TERMINAL_ID", "t3x")
+	t.Setenv("HC_TERMINAL_SOCKET", "/tmp/herdr.sock")
+	t.Setenv("GENTLE_ODD_HERDR_APP_BIN", "")
+
+	// 1. Default 33% ratio on 214 cols -> 70 cols right, resizePx = 296, raw argv without --width.
+	var out bytes.Buffer
+	if err := RunSplitCLI([]string{"--cwd", quotedDir, "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI in Herdr failed: %v", err)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 herdr-app calls (ls, split, resize, focus), got %d: %#v", len(calls), calls)
+	}
+	for i, c := range calls {
+		if c.bin != "herdr-app" {
+			t.Fatalf("call[%d] bin = %q, want herdr-app", i, c.bin)
+		}
+	}
+	if !reflect.DeepEqual(calls[0].args, []string{"ls"}) {
+		t.Fatalf("call[0] args = %#v, want [ls]", calls[0].args)
+	}
+	if len(calls[1].args) != 3 || calls[1].args[0] != "do" || calls[1].args[1] != "pane.split" {
+		t.Fatalf("call[1] args = %#v", calls[1].args)
+	}
+	var splitPayload struct {
+		Direction string   `json:"direction"`
+		Pane      string   `json:"pane"`
+		Argv      []string `json:"argv"`
+	}
+	if err := json.Unmarshal([]byte(calls[1].args[2]), &splitPayload); err != nil {
+		t.Fatalf("invalid pane.split JSON %q: %v", calls[1].args[2], err)
+	}
+	if splitPayload.Direction != "right" || splitPayload.Pane != "p-left" {
+		t.Errorf("pane.split payload = %+v, want direction=right pane=p-left", splitPayload)
+	}
+	wantArgv := []string{selfBin, "sidebar", "--cwd", absDir}
+	if !reflect.DeepEqual(splitPayload.Argv, wantArgv) {
+		t.Errorf("pane.split argv = %#v, want %#v", splitPayload.Argv, wantArgv)
+	}
+
+	if len(calls[2].args) != 3 || calls[2].args[1] != "pane.resize" {
+		t.Fatalf("call[2] args = %#v", calls[2].args)
+	}
+	var resizePayload struct {
+		Direction string `json:"direction"`
+		Pane      string `json:"pane"`
+		Px        int    `json:"px"`
+	}
+	if err := json.Unmarshal([]byte(calls[2].args[2]), &resizePayload); err != nil {
+		t.Fatalf("invalid pane.resize JSON: %v", err)
+	}
+	if resizePayload.Direction != "right" || resizePayload.Pane != "p-left" || resizePayload.Px != 296 {
+		t.Errorf("pane.resize payload = %+v, want direction=right pane=p-left px=296", resizePayload)
+	}
+
+	if len(calls[3].args) != 3 || calls[3].args[1] != "pane.focus" || calls[3].args[2] != `{"pane":"p-left"}` {
+		t.Fatalf("call[3] pane.focus = %#v", calls[3].args)
+	}
+
+	box := out.String()
+	for _, want := range []string{
+		"Gentle ODD · Sidebar Split",
+		"Herdr (herdr-app)",
+		"~67% left / ~33% right",
+		"70 cols",
+	} {
+		if !strings.Contains(box, want) {
+			t.Errorf("Herdr confirmation box missing %q:\n%s", want, box)
+		}
+	}
+
+	// 2. Explicit --width 50 appends --width 50 to argv; soft pane.resize error does not fail split.
+	calls = nil
+	t.Setenv("HC_TERMINAL_ID", "") // exercise active-space/active-tab fallback
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		calls = append(calls, herdrCall{bin: name, args: append([]string(nil), args...)})
+		if len(args) == 1 && args[0] == "ls" {
+			return []byte(multiSpaceLS), nil
+		}
+		if len(args) >= 2 && args[1] == "pane.split" {
+			return []byte(`{"id":"p-right-active"}`), nil
+		}
+		if len(args) >= 2 && args[1] == "pane.resize" {
+			return []byte("window too narrow"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", quotedDir, "--width", "50", "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI Herdr --width 50 failed: %v", err)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 calls even when resize fails softly, got %d", len(calls))
+	}
+	if err := json.Unmarshal([]byte(calls[1].args[2]), &splitPayload); err != nil {
+		t.Fatal(err)
+	}
+	wantWidthArgv := []string{selfBin, "sidebar", "--cwd", absDir, "--width", "50"}
+	if !reflect.DeepEqual(splitPayload.Argv, wantWidthArgv) {
+		t.Errorf("explicit --width argv = %#v, want %#v", splitPayload.Argv, wantWidthArgv)
+	}
+
+	// 3. herdr-app ls failure propagates cleanly.
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		return []byte("connection refused"), errors.New("exit status 1")
+	}
+	if err := RunSplitCLI([]string{"--cwd", quotedDir, "--no-color"}, &out); err == nil {
+		t.Fatal("expected error when herdr-app ls fails")
+	} else if !strings.Contains(err.Error(), "connection refused") {
+		t.Errorf("expected herdr-app ls error detail, got: %v", err)
 	}
 }

@@ -27,8 +27,8 @@ func RunSplit(args []string) error {
 	return RunSplitCLI(args, os.Stdout)
 }
 
-// RunSplitCLI opens a right-hand split pane running `gentle-odd sidebar` in tmux or macOS Ghostty
-// (unless --print-only is set), or prints copyable terminal split instructions otherwise.
+// RunSplitCLI opens a right-hand split pane running `gentle-odd sidebar` in tmux, Herdr,
+// or macOS Ghostty (unless --print-only is set), or prints copyable terminal split instructions otherwise.
 func RunSplitCLI(args []string, stdout io.Writer) error {
 	if stdout == nil {
 		stdout = os.Stdout
@@ -37,8 +37,8 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 	fs.SetOutput(stdout)
 	cwdFlag := fs.String("cwd", "", "workspace directory")
 	widthFlag := fs.Int("width", DefaultWidth, "right sidebar width in columns (38-64)")
-	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "Ghostty right sidebar width ratio percentage (20-50, used when --width is omitted)")
-	printOnly := fs.Bool("print-only", false, "print copyable split commands instead of executing tmux or osascript")
+	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "Herdr/Ghostty right sidebar width ratio percentage (20-50, used when --width is omitted)")
+	printOnly := fs.Bool("print-only", false, "print copyable split commands instead of executing tmux, herdr-app, or osascript")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -81,6 +81,26 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 		return writeErr
 	}
 
+	if !*printOnly && isHerdrEnv() {
+		layout := resolveGhosttyLayout(widthSet, *widthFlag, *ratioFlag)
+		herdrSidebarCmd := buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols)
+		if _, execErr := openHerdrSplit(selfBin, absCwd, widthSet, layout.TargetRightCols, layout.ResizePx); execErr != nil {
+			return execErr
+		}
+
+		box := cliout.RenderBox("Gentle ODD · Sidebar Split", [][]cliout.Row{
+			{
+				{Label: "Status", Value: cliout.StatusBadge("ok", color) + " (right pane opened, focus kept on left)"},
+				{Label: "Backend", Value: "Herdr (herdr-app)"},
+				{Label: "Layout", Value: layout.summary()},
+				{Label: "Directory", Value: cliout.Style(absCwd, cliout.Cyan, color)},
+				{Label: "Command", Value: cliout.Style(herdrSidebarCmd, cliout.Dim, color)},
+			},
+		}, color)
+		_, writeErr := fmt.Fprint(stdout, box)
+		return writeErr
+	}
+
 	if !*printOnly && isGhosttyEnv() {
 		layout := resolveGhosttyLayout(widthSet, *widthFlag, *ratioFlag)
 		ghosttySidebarCmd := buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols)
@@ -116,7 +136,7 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 		{
 			{Label: "Session launch", Value: cliout.Style(startCmdDisplay, cliout.Cyan, color)},
 			{Label: "tmux", Value: cliout.Style(tmuxCmdDisplay, cliout.Cyan, color)},
-			{Label: "Ghostty / iTerm2 / Warp", Value: "Ghostty splits natively via `gentle-odd split` / `gentle-odd start`, or split right (Cmd+D) and run:\n" + cliout.Style(sidebarCmdDisplay, cliout.Cyan, color)},
+			{Label: "Herdr / Ghostty / iTerm2 / Warp", Value: "Herdr & Ghostty split natively via `gentle-odd split` / `gentle-odd start`, or split right (Cmd+D) and run:\n" + cliout.Style(sidebarCmdDisplay, cliout.Cyan, color)},
 			{Label: "Zellij", Value: cliout.Style(zellijCmdDisplay, cliout.Cyan, color)},
 		},
 		{

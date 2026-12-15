@@ -55,7 +55,7 @@ func RunStart(args []string) error {
 }
 
 // RunStartCLI launches `agy` alongside a right-hand `gentle-odd sidebar` pane in
-// Ghostty or tmux, auto-closing the sidebar when `agy` exits unless --keep-sidebar is set.
+// Herdr, Ghostty, or tmux, auto-closing the sidebar when `agy` exits unless --keep-sidebar is set.
 func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 	if stdout == nil {
 		stdout = os.Stdout
@@ -68,7 +68,7 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	cwdFlag := fs.String("cwd", "", "workspace directory")
 	widthFlag := fs.Int("width", DefaultWidth, "right sidebar width in columns (38-64)")
-	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "Ghostty right sidebar width ratio percentage (20-50, used when --width is omitted)")
+	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "Herdr/Ghostty right sidebar width ratio percentage (20-50, used when --width is omitted)")
 	keepSidebar := fs.Bool("keep-sidebar", false, "keep the sidebar pane open after agy exits")
 	noSidebar := fs.Bool("no-sidebar", false, "launch agy without opening a sidebar pane")
 	printOnly := fs.Bool("print-only", false, "print the resolved launch plan without opening a pane or running agy")
@@ -105,7 +105,7 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 		sidebarCmd = "disabled (--no-sidebar)"
 	case "tmux":
 		sidebarCmd = buildSidebarCommand(selfBin, absCwd, true, width)
-	case "ghostty":
+	case "herdr", "ghostty":
 		layout = resolveGhosttyLayout(widthSet, *widthFlag, *ratioFlag)
 		sidebarCmd = buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols)
 	default:
@@ -159,6 +159,15 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 				_, _ = splitExecFn("tmux", "kill-pane", "-t", paneID)
 			}
 		}
+	case "herdr":
+		paneID, err := openHerdrSplit(selfBin, absCwd, widthSet, layout.TargetRightCols, layout.ResizePx)
+		if err != nil {
+			fmt.Fprintf(stderr, "gentle-odd start: warning: could not open Herdr sidebar split (%v); continuing with agy\n", err)
+		} else if !*keepSidebar && paneID != "" {
+			closeSidebar = func() {
+				_ = closeHerdrPane(paneID)
+			}
+		}
 	case "ghostty":
 		termID, err := openGhosttySplit(absCwd, sidebarCmd, layout.ResizePx)
 		if err != nil {
@@ -169,7 +178,7 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 	default:
-		fmt.Fprintf(stderr, "gentle-odd start: notice: sidebar auto-split requires macOS Ghostty or tmux; launching agy without sidebar\n")
+		fmt.Fprintf(stderr, "gentle-odd start: notice: sidebar auto-split requires Herdr, macOS Ghostty, or tmux; launching agy without sidebar\n")
 	}
 
 	if closeSidebar != nil {
@@ -186,6 +195,9 @@ func resolveStartBackend(noSidebar bool) string {
 	if strings.TrimSpace(os.Getenv("TMUX")) != "" {
 		return "tmux"
 	}
+	if isHerdrEnv() {
+		return "herdr"
+	}
 	if isGhosttyEnv() {
 		return "ghostty"
 	}
@@ -194,6 +206,8 @@ func resolveStartBackend(noSidebar bool) string {
 
 func startBackendLabel(backend string) string {
 	switch backend {
+	case "herdr":
+		return "Herdr (herdr-app)"
 	case "ghostty":
 		return "Ghostty (AppleScript)"
 	case "tmux":

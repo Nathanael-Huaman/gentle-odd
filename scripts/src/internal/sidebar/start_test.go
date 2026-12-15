@@ -80,6 +80,8 @@ func TestRunStartCLI_HelpAndPrintOnly(t *testing.T) {
 
 	// --print-only in Ghostty prints plan without executing osascript or agy.
 	t.Setenv("TMUX", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "ghostty")
 	out.Reset()
 	errOut.Reset()
@@ -220,6 +222,8 @@ func TestRunStartCLI_GhosttyOpenAndAutoClose(t *testing.T) {
 	}
 
 	t.Setenv("TMUX", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "ghostty")
 	t.Setenv("PATH", "/usr/local/bin:/usr/bin")
 
@@ -295,6 +299,8 @@ func TestRunStartCLI_KeepSidebarAndNoSidebarAndExitCode(t *testing.T) {
 	splitTermColsFn = func() int { return 214 }
 
 	t.Setenv("TMUX", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "ghostty")
 
 	// 1. --keep-sidebar opens split, runs agy, does NOT close split; preserves agy ExitError code.
@@ -386,6 +392,8 @@ func TestRunStartCLI_TmuxOpenAndKillPane(t *testing.T) {
 	startRunAgyFn = func(cwd string, agyArgs []string) error { return nil }
 
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,1,0")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "ghostty") // tmux must take precedence over Ghostty
 
 	var out, errOut bytes.Buffer
@@ -433,6 +441,8 @@ func TestRunStartCLI_SoftFailuresNeverBlockAgy(t *testing.T) {
 
 	// 1. Unsupported terminal prints concise notice to stderr and still launches agy.
 	t.Setenv("TMUX", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "Apple_Terminal")
 	splitGOOSFn = func() string { return "darwin" }
 	execCalled := false
@@ -512,6 +522,8 @@ func TestRunStartCLI_TmuxKeepSidebarAndEmptyIDsSuppressClose(t *testing.T) {
 
 	// 1. tmux --keep-sidebar opens pane and skips kill-pane.
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,1,0")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "")
 	var calls int
 	splitExecFn = func(name string, args ...string) ([]byte, error) {
@@ -632,6 +644,8 @@ func TestRunStartCLI_InvalidFlagsAndQuoting(t *testing.T) {
 	}
 
 	t.Setenv("TMUX", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "ghostty")
 	var out, errOut bytes.Buffer
 	if err := RunStartCLI([]string{"--cwd", quotedDir}, &out, &errOut); err != nil {
@@ -784,5 +798,177 @@ func TestExitErrorBehavior(t *testing.T) {
 	eNoInner := &ExitError{Code: 5}
 	if eNoInner.Error() != "exit status 5" || eNoInner.ExitCode() != 5 {
 		t.Fatalf("unexpected ExitError without inner err: %q", eNoInner.Error())
+	}
+}
+
+func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origExec := splitExecFn
+	origSelf := splitExecutableFn
+	origGOOS := splitGOOSFn
+	origCols := splitTermColsFn
+	origAgy := startRunAgyFn
+	t.Cleanup(func() {
+		splitExecFn = origExec
+		splitExecutableFn = origSelf
+		splitGOOSFn = origGOOS
+		splitTermColsFn = origCols
+		startRunAgyFn = origAgy
+	})
+
+	splitExecutableFn = func() (string, error) { return "/opt/bin/gentle-odd", nil }
+	splitGOOSFn = func() string { return "darwin" }
+	splitTermColsFn = func() int { return 214 }
+
+	const herdrLSBefore = `{"spaces":[{"id":"sp1","active":true,"tabs":[{"id":"tab1","active":true,"terminals":[{"terminal":"t3x","pane":"p-left"}]}]}]}`
+	const herdrLSAfter = `{"spaces":[{"id":"sp1","active":true,"tabs":[{"id":"tab1","active":true,"terminals":[{"terminal":"t3x","pane":"p-left"},{"terminal":"t4y","pane":"p-right-ls"}]}]}]}`
+
+	t.Setenv("TMUX", "")
+	t.Setenv("TERM_PROGRAM", "ghostty")
+	t.Setenv("HC_TERMINAL_ID", "t3x")
+	t.Setenv("HC_TERMINAL_SOCKET", "/tmp/herdr.sock")
+
+	// 1. --print-only in Herdr executes zero commands and prints Herdr plan.
+	execCalled := false
+	agyCalled := false
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		execCalled = true
+		return nil, nil
+	}
+	startRunAgyFn = func(cwd string, agyArgs []string) error {
+		agyCalled = true
+		return nil
+	}
+	var out, errOut bytes.Buffer
+	if err := RunStartCLI([]string{"--cwd", dir, "--print-only", "--no-color", "--", "--resume", "s1"}, &out, &errOut); err != nil {
+		t.Fatalf("RunStartCLI Herdr --print-only failed: %v", err)
+	}
+	if execCalled || agyCalled {
+		t.Fatal("--print-only in Herdr must not invoke splitExecFn or startRunAgyFn")
+	}
+	planText := boxColumnText(out.String(), " ")
+	for _, want := range []string{
+		"Herdr (herdr-app)",
+		"~67% left / ~33% right",
+		"70 cols",
+		"yes (on agy exit)",
+		"agy --resume s1",
+	} {
+		if !strings.Contains(planText, want) {
+			t.Errorf("Herdr print-only plan missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// 2. Direct JSON pane return + custom GENTLE_ODD_HERDR_APP_BIN + auto-close on agy exit.
+	t.Setenv("GENTLE_ODD_HERDR_APP_BIN", "/custom/bin/herdr-app")
+	var events []string
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		if name != "/custom/bin/herdr-app" {
+			t.Fatalf("herdr binary = %q, want /custom/bin/herdr-app", name)
+		}
+		if len(args) >= 2 && args[0] == "do" {
+			events = append(events, args[1]+":"+args[2])
+			if args[1] == "pane.split" {
+				return []byte(`{"pane":"p-right-json"}`), nil
+			}
+			return nil, nil
+		}
+		events = append(events, strings.Join(args, " "))
+		return []byte(herdrLSBefore), nil
+	}
+	startRunAgyFn = func(cwd string, agyArgs []string) error {
+		if cwd != absDir {
+			t.Errorf("agy cwd = %q, want %q", cwd, absDir)
+		}
+		events = append(events, "agy:"+strings.Join(agyArgs, ","))
+		return nil
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if err := RunStartCLI([]string{"--cwd", dir, "--", "--model", "opus"}, &out, &errOut); err != nil {
+		t.Fatalf("RunStartCLI Herdr direct pane failed: %v", err)
+	}
+	if len(events) != 6 {
+		t.Fatalf("expected 6 events (ls, split, resize, focus, agy, close), got %d: %#v", len(events), events)
+	}
+	if events[0] != "ls" || !strings.HasPrefix(events[1], "pane.split:") ||
+		!strings.HasPrefix(events[2], "pane.resize:") || !strings.HasPrefix(events[3], "pane.focus:") ||
+		events[4] != "agy:--model,opus" || events[5] != `pane.close:{"pane":"p-right-json"}` {
+		t.Fatalf("unexpected Herdr event sequence: %#v", events)
+	}
+
+	// 3. ls diff fallback when pane.split returns non-JSON output + --keep-sidebar skips pane.close.
+	t.Setenv("GENTLE_ODD_HERDR_APP_BIN", "")
+	events = nil
+	lsCount := 0
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		if name != "herdr-app" {
+			t.Fatalf("default herdr binary = %q, want herdr-app", name)
+		}
+		if len(args) == 1 && args[0] == "ls" {
+			lsCount++
+			events = append(events, "ls")
+			if lsCount == 1 {
+				return []byte(herdrLSBefore), nil
+			}
+			return []byte(herdrLSAfter), nil
+		}
+		events = append(events, args[1]+":"+args[2])
+		if args[1] == "pane.split" {
+			return []byte("ok\n"), nil
+		}
+		return nil, nil
+	}
+	startRunAgyFn = func(cwd string, agyArgs []string) error {
+		events = append(events, "agy")
+		return nil
+	}
+
+	if err := RunStartCLI([]string{"--cwd", dir}, &out, &errOut); err != nil {
+		t.Fatalf("RunStartCLI Herdr ls-diff fallback failed: %v", err)
+	}
+	if len(events) != 7 || events[0] != "ls" || !strings.HasPrefix(events[1], "pane.split:") ||
+		events[2] != "ls" || !strings.HasPrefix(events[3], "pane.resize:") ||
+		!strings.HasPrefix(events[4], "pane.focus:") || events[5] != "agy" ||
+		events[6] != `pane.close:{"pane":"p-right-ls"}` {
+		t.Fatalf("unexpected Herdr ls-diff sequence: %#v", events)
+	}
+
+	// 4. --keep-sidebar skips pane.close in Herdr.
+	events = nil
+	lsCount = 0
+	if err := RunStartCLI([]string{"--cwd", dir, "--keep-sidebar"}, &out, &errOut); err != nil {
+		t.Fatalf("RunStartCLI Herdr --keep-sidebar failed: %v", err)
+	}
+	for _, ev := range events {
+		if strings.HasPrefix(ev, "pane.close:") {
+			t.Fatalf("--keep-sidebar must not invoke pane.close, got events: %#v", events)
+		}
+	}
+
+	// 5. Soft herdr-app failure logs warning to stderr and still launches agy.
+	agyRuns := 0
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		return []byte("socket unavailable"), errors.New("exit status 1")
+	}
+	startRunAgyFn = func(cwd string, agyArgs []string) error {
+		agyRuns++
+		return nil
+	}
+	errOut.Reset()
+	if err := RunStartCLI([]string{"--cwd", dir}, &out, &errOut); err != nil {
+		t.Fatalf("RunStartCLI Herdr soft failure failed: %v", err)
+	}
+	if agyRuns != 1 {
+		t.Fatalf("expected agy to launch once on soft Herdr error, got %d", agyRuns)
+	}
+	if !strings.Contains(errOut.String(), "warning") || !strings.Contains(errOut.String(), "socket unavailable") {
+		t.Errorf("expected Herdr warning on stderr, got %q", errOut.String())
 	}
 }

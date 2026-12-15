@@ -143,17 +143,17 @@ gentle-odd version
 
 `gentle-odd sidebar` renders a live right-hand terminal panel (narrow `38–64` column rail, default `50`) showing repo/branch/state/ctx, active `odd/tasks/*.md` tasks, running/recent shell jobs (`JOBS`), subagents (`AGENTS`), working-tree diff & RDD status (`CHANGES & REVIEW`), per-model token & cache-hit stats (`MODEL USAGE`), and cached `agy usage` windows (`QUOTA`) with sleek horizontal `━`/`─` bars (`1–6` fold sections, `↑`/`↓`/`j`/`k` scroll, `r` refresh, `q` quit).
 
-Launch `agy` (left) together with a live `gentle-odd sidebar` right pane in one command inside macOS Ghostty 1.3+ (via AppleScript, defaulting to a `~67% / ~33%` layout) or `tmux` — auto-closing the sidebar pane when `agy` exits unless `--keep-sidebar` is passed:
+Launch `agy` (left) together with a live `gentle-odd sidebar` right pane in one command inside **Herdr** (native `herdr-app` CLI via `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`), **macOS Ghostty 1.3+** (via AppleScript, defaulting to a `~67% / ~33%` layout), or **`tmux`** — auto-closing the sidebar pane when `agy` exits unless `--keep-sidebar` is passed:
 
 ```bash
 gentle-odd start [--cwd <repo>] [--ratio 33] [--keep-sidebar] [-- <agy args...>]
 gentle-odd start --print-only
 ```
 
-Or open only the right-hand split pane automatically inside `tmux` or macOS Ghostty (keeping focus on your left `agy` pane), or print exact copyable commands for `tmux`, Ghostty, iTerm2, Warp, and Zellij:
+Or open only the right-hand split pane automatically inside `tmux`, Herdr, or macOS Ghostty (keeping focus on your left `agy` pane), or print exact copyable commands for `tmux`, Herdr, Ghostty, iTerm2, Warp, and Zellij:
 
 ```bash
-gentle-odd split [--cwd <repo>] [--ratio 33]      # Ghostty percentage (20-50)
+gentle-odd split [--cwd <repo>] [--ratio 33]      # Herdr/Ghostty percentage (20-50)
 gentle-odd split [--cwd <repo>] [--width 50]      # explicit column width (38-64)
 gentle-odd split --print-only
 ```
