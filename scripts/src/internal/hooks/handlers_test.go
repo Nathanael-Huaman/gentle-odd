@@ -3,6 +3,7 @@ package hooks
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2640,5 +2641,175 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 	}
 	if stStop.Session.TranscriptPath != parentTP {
 		t.Errorf("Stop TranscriptPath = %q, want %q", stStop.Session.TranscriptPath, parentTP)
+	}
+}
+
+func TestUnrecognizedChildRoleWriteFailClosed(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	allowedTarget := filepath.Join(repo, "src", "auth", "a.go")
+	outsideTarget := filepath.Join(repo, "src", "other", "b.go")
+
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, role := range []string{"", "unknown-role", "custom-agent"} {
+		for _, tool := range []string{"write_file", "edit_file"} {
+			t.Run("unrecognized_"+role+"_"+tool, func(t *testing.T) {
+				t.Setenv(runner.EnvRole, role)
+				out := HandlePreToolUse(PreToolUseInput{
+					CommonInput: CommonInput{Cwd: repo},
+					ToolCall: ToolCallPayload{
+						Name: tool,
+						Args: map[string]any{"Path": allowedTarget},
+					},
+				})
+				if out.Decision != "deny" {
+					t.Fatalf("expected fail-closed deny for unrecognized role %q on %s, got %+v", role, tool, out)
+				}
+			})
+		}
+	}
+
+	// Regression: valid WriterRole with declared Allowed edit surfaces allows within surfaces and denies outside.
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	for _, tool := range []string{"write_file", "edit_file"} {
+		t.Run("valid_writer_inside_"+tool, func(t *testing.T) {
+			out := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: repo},
+				ToolCall: ToolCallPayload{
+					Name: tool,
+					Args: map[string]any{"Path": allowedTarget},
+				},
+			})
+			if out.Decision != "allow" {
+				t.Fatalf("expected allow for valid writer inside surface on %s, got %+v", tool, out)
+			}
+		})
+		t.Run("valid_writer_outside_"+tool, func(t *testing.T) {
+			out := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: repo},
+				ToolCall: ToolCallPayload{
+					Name: tool,
+					Args: map[string]any{"Path": outsideTarget},
+				},
+			})
+			if out.Decision != "deny" {
+				t.Fatalf("expected deny for valid writer outside surface on %s, got %+v", tool, out)
+			}
+		})
+	}
+}
+
+type errIfReadReader struct {
+	called bool
+}
+
+func (r *errIfReadReader) Read([]byte) (int, error) {
+	r.called = true
+	return 0, errors.New("stdin must not be read for help or empty args")
+}
+
+func TestHookCLIHelpDoesNotReadStdin(t *testing.T) {
+	for _, flag := range []string{"-h", "--help", "help"} {
+		t.Run(flag, func(t *testing.T) {
+			r := &errIfReadReader{}
+			var out bytes.Buffer
+			if err := RunCLI([]string{flag}, r, &out); err != nil {
+				t.Fatalf("RunCLI(%q) unexpected error: %v", flag, err)
+			}
+			if r.called {
+				t.Fatalf("RunCLI(%q) read stdin, expected no stdin read", flag)
+			}
+			got := out.String()
+			if !strings.Contains(got, "gentle-odd hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>") {
+				t.Fatalf("RunCLI(%q) output = %q, want usage string", flag, got)
+			}
+		})
+	}
+
+	t.Run("empty_args_returns_error_without_reading_stdin", func(t *testing.T) {
+		r := &errIfReadReader{}
+		var out bytes.Buffer
+		err := RunCLI(nil, r, &out)
+		if err == nil {
+			t.Fatal("RunCLI(nil) expected error, got nil")
+		}
+		if r.called {
+			t.Fatal("RunCLI(nil) read stdin, expected no stdin read")
+		}
+	})
+}
+
+func TestChildWriteToolMissingTargetPathFailClosed(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	wantReason := "Gentle ODD child safety: write tool call missing target file path."
+
+	// 1. GENTLE_ODD_CHILD=1 across writer, read-only, and unrecognized roles
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, role := range []string{"gentle-ai-worker", "gentle-ai-verify", "gentle-ai-explore", ""} {
+		for _, tool := range []string{"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"} {
+			for _, tc := range []struct {
+				name string
+				args map[string]any
+			}{
+				{name: "empty_args", args: map[string]any{}},
+				{name: "whitespace_path", args: map[string]any{"Path": "   "}},
+				{name: "unknown_key", args: map[string]any{"Unknown": filepath.Join(repo, "src", "auth", "a.go")}},
+			} {
+				t.Run("child_"+role+"_"+tool+"_"+tc.name, func(t *testing.T) {
+					t.Setenv(runner.EnvRole, role)
+					out := HandlePreToolUse(PreToolUseInput{
+						CommonInput: CommonInput{Cwd: repo},
+						ToolCall:    ToolCallPayload{Name: tool, Args: tc.args},
+					})
+					if out.Decision != "deny" || out.Reason != wantReason {
+						t.Fatalf("HandlePreToolUse(%s, role=%q) = %+v, want deny with %q", tool, role, out, wantReason)
+					}
+					coreOut := handlePreToolUseCore(
+						PreToolUseInput{CommonInput: CommonInput{Cwd: repo}, ToolCall: ToolCallPayload{Name: tool, Args: tc.args}},
+						tool, repo, true, role, false, nil, true,
+					)
+					if coreOut.Decision != "deny" || coreOut.Reason != wantReason {
+						t.Fatalf("handlePreToolUseCore(%s, role=%q) = %+v, want deny with %q", tool, role, coreOut, wantReason)
+					}
+				})
+			}
+		}
+	}
+
+	// 2. Native invoke_subagent child (anyChild=true via TranscriptPath) missing target path must also deny
+	clearChildEnv(t)
+	childTranscript := filepath.Join(t.TempDir(), "native-child.jsonl")
+	childLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=parent-1 content=Work\n\n## Allowed edit surfaces\n- src/auth/**\n"}` + "\n"
+	if err := os.WriteFile(childTranscript, []byte(childLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nativeOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: childTranscript},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{}},
+	})
+	if nativeOut.Decision != "deny" || nativeOut.Reason != wantReason {
+		t.Fatalf("native child missing target path = %+v, want deny with %q", nativeOut, wantReason)
+	}
+
+	// 3. Regression: parent (!anyChild) with missing target path stays allow
+	parentOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{}},
+	})
+	if parentOut.Decision != "allow" {
+		t.Fatalf("parent missing target path = %+v, want allow", parentOut)
 	}
 }

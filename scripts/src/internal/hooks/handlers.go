@@ -130,6 +130,11 @@ func RunCLI(args []string, r io.Reader, w io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: gentle-odd hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>")
 	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		_, err := fmt.Fprintln(w, "usage: gentle-odd hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>")
+		return err
+	}
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return err
@@ -750,6 +755,15 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 		}
 	}
 
+	if writeTools[tool] && targetPath == "" {
+		if anyChild {
+			return PreToolUseOutput{
+				Decision: "deny",
+				Reason:   "Gentle ODD child safety: write tool call missing target file path.",
+			}
+		}
+	}
+
 	if writeTools[tool] && targetPath != "" {
 		if child {
 			if runner.ReadOnlyRoles[role] || role == "gentle-ai-verify" {
@@ -778,8 +792,12 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 						Reason:   fmt.Sprintf("Gentle ODD writer surface guard: %q (%s) is outside Allowed edit surfaces %v. Report needed path to parent instead of widening surfaces.", targetPath, rel, surfaces),
 					}
 				}
+				return PreToolUseOutput{Decision: "allow"}
 			}
-			return PreToolUseOutput{Decision: "allow"}
+			return PreToolUseOutput{
+				Decision: "deny",
+				Reason:   fmt.Sprintf("Gentle ODD child safety: unrecognized role %q cannot modify %s.", role, targetPath),
+			}
 		}
 
 		if isNativeChild {
