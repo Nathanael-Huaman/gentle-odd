@@ -1,0 +1,548 @@
+package telemetry
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func setupTranscriptEnv(t *testing.T) (repo string, brain string) {
+	t.Helper()
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	brain = t.TempDir()
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", brain)
+	repo = t.TempDir()
+	return repo, brain
+}
+
+func writeTranscriptLines(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func brainTranscriptPath(brain, convID string) string {
+	return filepath.Join(brain, convID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func TestValidConversationIDAndExtractSubagentID(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", t.TempDir())
+
+	valid := []string{
+		"a6e8b517-251e-4a5e-ae36-48bae8661fd3",
+		"conv_1234",
+		"AbCdEfGh",
+		"A" + strings.Repeat("0", 63),
+	}
+	for _, id := range valid {
+		if !ValidConversationID(id) {
+			t.Errorf("ValidConversationID(%q) = false, want true", id)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"short",
+		"1234567",
+		strings.Repeat("a", 65),
+		"-leading-dash",
+		"_leading_under",
+		"../evil-id-1234",
+		"a/b/cdefgh",
+		`a\b\cdefgh`,
+		"has space 1234",
+		"has\nnewline12",
+		"has\x00null12",
+		"has.dot.1234",
+	}
+	for _, id := range invalid {
+		if ValidConversationID(id) {
+			t.Errorf("ValidConversationID(%q) = true, want false", id)
+		}
+	}
+
+	uuid := "8dfd7320-3df9-4e64-9ac5-1122f8a32c74"
+	cases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{
+			name: "json camelCase",
+			text: fmt.Sprintf(`{"status":"created","conversationId":"%s"}`, uuid),
+			want: uuid,
+		},
+		{
+			name: "json snake_case",
+			text: fmt.Sprintf(`{"conversation_id": "%s"}`, uuid),
+			want: uuid,
+		},
+		{
+			name: "colon text",
+			text: fmt.Sprintf("Created subagent\nconversationId: %s\n", uuid),
+			want: uuid,
+		},
+		{
+			name: "brain path",
+			text: fmt.Sprintf("Transcript at /Users/x/.gemini/antigravity-cli/brain/%s/.system_generated/logs/transcript.jsonl", uuid),
+			want: uuid,
+		},
+		{
+			name: "conversation uri",
+			text: fmt.Sprintf("Inspect [subagent](conversation://%s)", uuid),
+			want: uuid,
+		},
+		{
+			name: "no match",
+			text: "plain text without any id",
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		if got := ExtractSubagentConversationID(tc.text); got != tc.want {
+			t.Errorf("%s: ExtractSubagentConversationID = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSyncSessionTranscriptsEmptyStateNoWrites(t *testing.T) {
+	repo, _ := setupTranscriptEnv(t)
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts on empty state failed: %v", err)
+	}
+	if _, err := os.Stat(RepoStatePath(repo)); !os.IsNotExist(err) {
+		t.Fatalf("expected zero disk writes for empty state, got stat err=%v", err)
+	}
+}
+
+func TestSyncSessionTranscriptsParentThreeTurnsAndIdempotentFastPath(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convID := "a6e8b517-251e-4a5e-ae36-48bae8661fd3"
+	tPath := brainTranscriptPath(brain, convID)
+
+	writeTranscriptLines(t, tPath,
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hello"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":0,"output_tokens":200,"thinking_tokens":50}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"tool output"}`,
+		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":1500,"output_tokens":150}`,
+		`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":2500,"output_tokens":150,"total_tokens":3200}`,
+	)
+
+	if err := RecordSessionTranscript(repo, convID, tPath); err != nil {
+		t.Fatalf("RecordSessionTranscript failed: %v", err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "gemini-4-neon-high" {
+		t.Errorf("ActiveModel = %q, want gemini-4-neon-high", st.Session.ActiveModel)
+	}
+	if st.Session.TranscriptPath != tPath {
+		t.Errorf("TranscriptPath = %q, want %q", st.Session.TranscriptPath, tPath)
+	}
+	m, ok := st.Models["gemini-4-neon-high"]
+	if !ok {
+		t.Fatalf("missing Models[gemini-4-neon-high]")
+	}
+	if m.Runs != 1 {
+		t.Errorf("Runs = %d, want 1", m.Runs)
+	}
+	// Input: 1000+500+500=2000; Output: 200+150+150=500; CacheRead: 0+1500+2500=4000; Thinking: 50; Total: 1200+650+3200=5050
+	if m.Usage.InputTokens != 2000 || m.Usage.OutputTokens != 500 || m.Usage.CacheReadTokens != 4000 || m.Usage.ThinkingTokens != 50 || m.Usage.TotalTokens != 5050 {
+		t.Errorf("unexpected usage: %+v", m.Usage)
+	}
+	pct, hasPct := CacheHitPct(m.Usage)
+	// 4000 / (2000 + 4000) * 100 = 66.666...
+	if !hasPct || pct < 66.6 || pct > 66.7 {
+		t.Errorf("CacheHitPct = (%v, %v), want ~66.67", pct, hasPct)
+	}
+	cur, ok := st.TranscriptCursors[convID]
+	if !ok || cur.LastStepIndex != 4 || cur.IsSubagent {
+		t.Errorf("unexpected cursor: %+v (ok=%v)", cur, ok)
+	}
+
+	// Idempotent fast path: stat unchanged => zero disk writes & unchanged counts.
+	infoBefore, err := os.Stat(RepoStatePath(repo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("second SyncSessionTranscripts failed: %v", err)
+	}
+	infoAfter, err := os.Stat(RepoStatePath(repo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Errorf("expected zero writes on unchanged transcript, modtime changed %v -> %v", infoBefore.ModTime(), infoAfter.ModTime())
+	}
+	st2, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Models["gemini-4-neon-high"].Usage != m.Usage || st2.Models["gemini-4-neon-high"].Runs != 1 {
+		t.Errorf("second sync altered counts: %+v", st2.Models["gemini-4-neon-high"])
+	}
+}
+
+func TestSyncSessionTranscriptsIncrementalPartialOversizedAndTruncated(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convID := "11111111-2222-3333-4444-555555555555"
+	tPath := brainTranscriptPath(brain, convID)
+	if err := os.MkdirAll(filepath.Dir(tPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	line1 := `{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":300}` + "\n"
+	partialLine2 := `{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":50,`
+	if err := os.WriteFile(tPath, []byte(line1+partialLine2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := RecordSessionTranscript(repo, convID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Models["gemini-4-neon-high"].Usage.InputTokens; got != 100 {
+		t.Fatalf("after partial write InputTokens = %d, want 100", got)
+	}
+	if got := st.TranscriptCursors[convID].ByteOffset; got != int64(len(line1)) {
+		t.Fatalf("ByteOffset = %d, want %d (stop before partial line)", got, len(line1))
+	}
+
+	// Finish writing line 2 + an oversized >4MiB line + line 3.
+	restLine2 := `"output_tokens":10,"cache_read_tokens":150}` + "\n"
+	oversized := `{"step_index":2,"type":"GENERIC","content":"` + strings.Repeat("x", 4*1024*1024+128) + `"}` + "\n"
+	line3 := `{"step_index":3,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":25,"output_tokens":5,"cache_read_tokens":75}` + "\n"
+	f, err := os.OpenFile(tPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(restLine2 + oversized + line3); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts with completed + oversized line failed: %v", err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := st.Models["gemini-4-neon-high"]
+	if m.Runs != 1 {
+		t.Errorf("Runs = %d, want 1 (zero double-count)", m.Runs)
+	}
+	if m.Usage.InputTokens != 175 || m.Usage.OutputTokens != 35 || m.Usage.CacheReadTokens != 525 {
+		t.Errorf("unexpected incremental totals: %+v", m.Usage)
+	}
+
+	// Truncate/rotate file to smaller size: must reset ByteOffset and LastStepIndex without inflating Runs.
+	rotated := `{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":10,"output_tokens":5,"cache_read_tokens":0}` + "\n"
+	if err := os.WriteFile(tPath, []byte(rotated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts after truncation failed: %v", err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = st.Models["gemini-4-neon-high"]
+	if m.Runs != 1 {
+		t.Errorf("Runs after rotation = %d, want 1 (preserved CountedModels)", m.Runs)
+	}
+	if m.Usage.InputTokens != 185 || st.TranscriptCursors[convID].LastStepIndex != 0 {
+		t.Errorf("unexpected post-rotation state: usage=%+v cursor=%+v", m.Usage, st.TranscriptCursors[convID])
+	}
+}
+
+func TestSyncSessionTranscriptsNativeSubagent(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	subID := "8dfd7320-3df9-4e64-9ac5-1122f8a32c74"
+
+	if err := StartAgent(repo, AgentEntry{
+		ID:     "native-1",
+		Role:   "gentle-ai-explore",
+		Model:  "inherit",
+		Effort: "native",
+		Status: "running",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AttachNativeAgentConversation(repo, "gentle-ai-explore", subID); err != nil {
+		t.Fatalf("AttachNativeAgentConversation failed: %v", err)
+	}
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, subID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-low","input_tokens":400,"output_tokens":100,"cache_read_tokens":1200}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-low","input_tokens":200,"output_tokens":50,"cache_read_tokens":800}`,
+	)
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 {
+		t.Fatalf("expected 1 agent, got %+v", st.Agents)
+	}
+	ag := st.Agents[0]
+	if ag.ConversationID != subID {
+		t.Errorf("Agent.ConversationID = %q, want %q", ag.ConversationID, subID)
+	}
+	if ag.Model != "gemini-4-carbon-low" {
+		t.Errorf("Agent.Model = %q, want gemini-4-carbon-low", ag.Model)
+	}
+	if ag.Usage.InputTokens != 600 || ag.Usage.OutputTokens != 150 || ag.Usage.CacheReadTokens != 2000 || ag.Usage.TotalTokens != 750 {
+		t.Errorf("Agent.Usage = %+v, unexpected", ag.Usage)
+	}
+	m := st.Models["gemini-4-carbon-low"]
+	if m.Runs != 1 || m.Usage != ag.Usage {
+		t.Errorf("Models[subModel] = %+v, want Runs=1 Usage=%+v", m, ag.Usage)
+	}
+}
+
+func TestSyncSessionTranscriptsAutoDiscoverSubagentIgnoresRunner(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "a6e8b517-251e-4a5e-ae36-48bae8661fd3"
+	subID := "8dfd7320-3df9-4e64-9ac5-1122f8a32c74"
+	runnerID := "99999999-aaaa-bbbb-cccc-dddddddddddd"
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, parentID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":300,"output_tokens":60,"cache_read_tokens":900}`,
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","content":"Created the following subagent: conversationId: %s"}`, subID),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","exit_code":0,"content":"Created At: 2026-12-14T12:00:00Z\nCommand exited with code 0.\n\nCommand output:\n{\"conversation_id\":\"%s\",\"response\":\"ok\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":1000}}"}`, runnerID),
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, subID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-flash","input_tokens":120,"output_tokens":30,"cache_read_tokens":480}`,
+	)
+	// Even if a runner transcript exists on disk in BrainDir, it MUST NOT be auto-discovered from run_command output.
+	writeTranscriptLines(t, brainTranscriptPath(brain, runnerID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"claude-sonnet-5-5-high","input_tokens":9999,"output_tokens":1111,"cache_read_tokens":0}`,
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Models["gemini-4-neon-high"]; !ok {
+		t.Error("expected parent model usage")
+	}
+	if _, ok := st.Models["gemini-4-flash"]; !ok {
+		t.Error("expected auto-discovered native subagent model usage")
+	}
+	if _, ok := st.Models["claude-sonnet-5-5-high"]; ok {
+		t.Error("runner conversation from run_command MUST NOT be discovered or counted")
+	}
+	if _, ok := st.TranscriptCursors[runnerID]; ok {
+		t.Error("runner conversation MUST NOT have a transcript cursor")
+	}
+	if cur, ok := st.TranscriptCursors[subID]; !ok || !cur.IsSubagent {
+		t.Errorf("expected subagent cursor for %s, got %+v (ok=%v)", subID, cur, ok)
+	}
+}
+
+func TestSyncSessionTranscriptsPathAndSymlinkSafety(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.jsonl")
+	writeTranscriptLines(t, outsideFile,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"evil-model","input_tokens":999,"output_tokens":999}`,
+	)
+
+	// Invalid conversation IDs rejected.
+	for _, bad := range []string{"../evil", "a/b", "", "bad.id.1"} {
+		if err := AttachNativeAgentConversation(repo, "explore", bad); err == nil {
+			t.Errorf("AttachNativeAgentConversation(%q) expected error, got nil", bad)
+		}
+		if _, err := transcriptPathFor(bad, ""); err == nil {
+			t.Errorf("transcriptPathFor(%q, \"\") expected error, got nil", bad)
+		}
+	}
+	if err := RecordSessionTranscript(repo, "../evil", ""); err == nil {
+		t.Error("RecordSessionTranscript expected error for invalid conversationID")
+	}
+	if err := RecordSessionTranscript(repo, "valid-conv-0001", "/etc/passwd"); err == nil {
+		t.Error("RecordSessionTranscript expected error for unsafe explicit path")
+	}
+
+	// Symlink escaping BrainDir() must be rejected.
+	symID := "22222222-3333-4444-5555-666666666666"
+	symTarget := brainTranscriptPath(brain, symID)
+	if err := os.MkdirAll(filepath.Dir(symTarget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, symTarget); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transcriptPathFor(symID, ""); err == nil {
+		t.Fatal("expected transcriptPathFor to reject symlink escaping BrainDir")
+	}
+
+	if err := RecordSessionTranscript(repo, symID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts should safely skip symlinked transcript, got err=%v", err)
+	}
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Models) != 0 {
+		t.Errorf("symlink escaping BrainDir must not be read into Models, got %+v", st.Models)
+	}
+
+	// Verify serialized JSON omits empty optional fields cleanly for backward compatibility.
+	raw, err := json.Marshal(SessionInfo{State: "idle", ContextPct: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "transcript_path") {
+		t.Errorf("expected transcript_path omitempty, got %s", string(raw))
+	}
+}
+
+func TestSyncSessionTranscriptsConcurrentRace(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	subID := "ffffffff-1111-2222-3333-444444444444"
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, parentID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":50,"cache_read_tokens":200}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":50,"cache_read_tokens":200}`,
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, subID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-low","input_tokens":300,"output_tokens":40,"cache_read_tokens":600}`,
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartAgent(repo, AgentEntry{
+		ID:     "native-race-1",
+		Role:   "research",
+		Model:  "inherit",
+		Effort: "native",
+		Status: "running",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AttachNativeAgentConversation(repo, "research", subID); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 12
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			if err := SyncSessionTranscripts(repo); err != nil {
+				t.Errorf("concurrent SyncSessionTranscripts: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pModel := st.Models["gemini-4-neon-high"]
+	if pModel.Runs != 1 || pModel.Usage.InputTokens != 200 || pModel.Usage.OutputTokens != 100 || pModel.Usage.CacheReadTokens != 400 {
+		t.Errorf("concurrent parent totals mismatch: %+v", pModel)
+	}
+	sModel := st.Models["gemini-4-carbon-low"]
+	if sModel.Runs != 1 || sModel.Usage.InputTokens != 300 || sModel.Usage.OutputTokens != 40 || sModel.Usage.CacheReadTokens != 600 {
+		t.Errorf("concurrent subagent totals mismatch: %+v", sModel)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].Usage.InputTokens != 300 || st.Agents[0].Model != "gemini-4-carbon-low" {
+		t.Errorf("concurrent agent state mismatch: %+v", st.Agents)
+	}
+}
+
+func TestSyncSessionTranscriptsModelSwitchMalformedLineAndPreservesActiveModel(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "bbbbbbbb-1111-2222-3333-444444444444"
+	subID := "cccccccc-1111-2222-3333-444444444444"
+
+	// Pre-populate ActiveModel via statusline; sync must not clobber it.
+	if err := RecordStatusline(repo, "preset-active-model", 55); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, parentID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
+		`{not-valid-json`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"claude-sonnet-5-5-high","input_tokens":80,"output_tokens":30,"cache_read_tokens":120}`,
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","content":"subagent done: conversation://%s and self conversation://%s"}`, subID, parentID),
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, subID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-flash","input_tokens":50,"output_tokens":10,"cache_read_tokens":100}`,
+	)
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "preset-active-model" {
+		t.Errorf("ActiveModel = %q, want preset-active-model preserved", st.Session.ActiveModel)
+	}
+	if st.Models["gemini-4-neon-high"].Runs != 1 || st.Models["claude-sonnet-5-5-high"].Runs != 1 || st.Models["gemini-4-flash"].Runs != 1 {
+		t.Errorf("unexpected model runs on model switch + subagent: %+v", st.Models)
+	}
+	cur := st.TranscriptCursors[parentID]
+	if cur.IsSubagent {
+		t.Errorf("parent cursor must not be marked IsSubagent even if parent UUID appeared in content")
+	}
+	if len(cur.CountedModels) != 2 {
+		t.Errorf("CountedModels = %v, want 2 models", cur.CountedModels)
+	}
+}

@@ -533,3 +533,74 @@ func TestParseAndRefreshQuotaCLIJSON(t *testing.T) {
 		t.Fatalf("invalid cached quota JSON: %v", err)
 	}
 }
+
+func TestPruneTranscriptCursorsAndBackwardCompat(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", t.TempDir())
+
+	// Legacy v1 JSON without transcript_path, conversation_id, or transcript_cursors must load cleanly.
+	legacyJSON := `{
+		"version": "gentle-odd.live/v1",
+		"repo_root": "/tmp/repo",
+		"session": {"conversation_id": "conv-12345678", "state": "idle", "context_pct": 10},
+		"jobs": [],
+		"agents": [{"id": "ag-1", "role": "research", "model": "inherit", "effort": "native", "status": "done"}],
+		"models": {}
+	}`
+	var legacy RepoLiveState
+	if err := json.Unmarshal([]byte(legacyJSON), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy state: %v", err)
+	}
+	norm := normalizeRepoLiveState(&legacy, "/tmp/repo")
+	if norm.TranscriptCursors == nil {
+		t.Fatal("normalizeRepoLiveState must initialize TranscriptCursors")
+	}
+
+	now := time.Date(2026, 12, 14, 22, 0, 0, 0, time.UTC)
+	expired := now.Add(-25 * time.Hour)
+	recent := now.Add(-1 * time.Hour)
+
+	st := newRepoLiveState("/tmp/repo")
+	st.Session.ConversationID = "session-conv-0001"
+	st.Agents = []AgentEntry{
+		{
+			ID:             "ag-live",
+			Role:           "explore",
+			Model:          "inherit",
+			Effort:         "native",
+			Status:         "running",
+			StartedAt:      now.Add(-5 * time.Minute),
+			ConversationID: "agent-conv-00001",
+		},
+	}
+	// Protected cursors (>24h old, must still be kept).
+	st.TranscriptCursors["session-conv-0001"] = TranscriptCursor{ByteOffset: 100, LastStepIndex: 1, UpdatedAt: expired}
+	st.TranscriptCursors["agent-conv-00001"] = TranscriptCursor{ByteOffset: 200, LastStepIndex: 2, IsSubagent: true, UpdatedAt: expired}
+	// Unreferenced expired cursor (must be dropped).
+	st.TranscriptCursors["stale-unreferenced-01"] = TranscriptCursor{ByteOffset: 50, LastStepIndex: 0, UpdatedAt: expired}
+
+	// Add 70 recent unreferenced cursors; total cap is 64 so oldest unreferenced must be evicted.
+	for i := 0; i < 70; i++ {
+		id := "recent-cursor-" + string(rune('a'+(i/26))) + string(rune('a'+(i%26))) + "-000"
+		st.TranscriptCursors[id] = TranscriptCursor{
+			ByteOffset:    int64(i + 1),
+			LastStepIndex: i,
+			UpdatedAt:     recent.Add(time.Duration(i) * time.Second),
+		}
+	}
+
+	st.Prune(now)
+
+	if _, ok := st.TranscriptCursors["session-conv-0001"]; !ok {
+		t.Error("expected session cursor to be preserved across Prune")
+	}
+	if _, ok := st.TranscriptCursors["agent-conv-00001"]; !ok {
+		t.Error("expected active agent cursor to be preserved across Prune")
+	}
+	if _, ok := st.TranscriptCursors["stale-unreferenced-01"]; ok {
+		t.Error("expected expired unreferenced cursor to be dropped")
+	}
+	if len(st.TranscriptCursors) != 64 {
+		t.Errorf("TranscriptCursors len = %d, want 64 cap", len(st.TranscriptCursors))
+	}
+}

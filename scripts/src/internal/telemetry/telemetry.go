@@ -27,6 +27,7 @@ const (
 	staleRunningJobTTL   = 15 * time.Minute
 	staleBgJobTTL        = 30 * time.Minute
 	staleRunningAgentTT  = 30 * time.Minute
+	maxTranscriptCursors = 64
 
 	lockTimeout  = 2 * time.Second
 	quotaTimeout = 8 * time.Second
@@ -99,6 +100,7 @@ func QuotaCachePath() string {
 // SessionInfo tracks the active conversation state for a repository.
 type SessionInfo struct {
 	ConversationID string    `json:"conversation_id,omitempty"`
+	TranscriptPath string    `json:"transcript_path,omitempty"`
 	State          string    `json:"state"`
 	ActiveModel    string    `json:"active_model,omitempty"`
 	ContextPct     int       `json:"context_pct"`
@@ -140,15 +142,27 @@ func CacheHitPct(u TokenUsage) (float64, bool) {
 
 // AgentEntry tracks one bounded subagent invocation.
 type AgentEntry struct {
-	ID        string     `json:"id"`
-	Role      string     `json:"role"`
-	Model     string     `json:"model"`
-	Effort    string     `json:"effort,omitempty"`
-	Status    string     `json:"status"`
-	StartedAt time.Time  `json:"started_at"`
-	EndedAt   *time.Time `json:"ended_at,omitempty"`
-	ExitCode  *int       `json:"exit_code,omitempty"`
-	Usage     TokenUsage `json:"usage"`
+	ID             string     `json:"id"`
+	Role           string     `json:"role"`
+	Model          string     `json:"model"`
+	Effort         string     `json:"effort,omitempty"`
+	ConversationID string     `json:"conversation_id,omitempty"`
+	Status         string     `json:"status"`
+	StartedAt      time.Time  `json:"started_at"`
+	EndedAt        *time.Time `json:"ended_at,omitempty"`
+	ExitCode       *int       `json:"exit_code,omitempty"`
+	Usage          TokenUsage `json:"usage"`
+}
+
+// TranscriptCursor tracks incremental reading progress for a transcript.jsonl file.
+type TranscriptCursor struct {
+	Path          string    `json:"path,omitempty"`
+	ByteOffset    int64     `json:"byte_offset"`
+	LastStepIndex int       `json:"last_step_index"`
+	LastModel     string    `json:"last_model,omitempty"`
+	CountedModels []string  `json:"counted_models,omitempty"`
+	IsSubagent    bool      `json:"is_subagent,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // ModelUsageEntry aggregates runs and token usage for a single model.
@@ -161,13 +175,14 @@ type ModelUsageEntry struct {
 
 // RepoLiveState is the persisted per-repository live telemetry document.
 type RepoLiveState struct {
-	Version   string                     `json:"version"`
-	RepoRoot  string                     `json:"repo_root"`
-	UpdatedAt time.Time                  `json:"updated_at"`
-	Session   SessionInfo                `json:"session"`
-	Jobs      []JobEntry                 `json:"jobs"`
-	Agents    []AgentEntry               `json:"agents"`
-	Models    map[string]ModelUsageEntry `json:"models"`
+	Version           string                      `json:"version"`
+	RepoRoot          string                      `json:"repo_root"`
+	UpdatedAt         time.Time                   `json:"updated_at"`
+	Session           SessionInfo                 `json:"session"`
+	Jobs              []JobEntry                  `json:"jobs"`
+	Agents            []AgentEntry                `json:"agents"`
+	Models            map[string]ModelUsageEntry  `json:"models"`
+	TranscriptCursors map[string]TranscriptCursor `json:"transcript_cursors,omitempty"`
 }
 
 // QuotaBucket represents a single quota window (5h or weekly).
@@ -201,9 +216,10 @@ func newRepoLiveState(canonRoot string) *RepoLiveState {
 			State:      "idle",
 			ContextPct: -1,
 		},
-		Jobs:   []JobEntry{},
-		Agents: []AgentEntry{},
-		Models: map[string]ModelUsageEntry{},
+		Jobs:              []JobEntry{},
+		Agents:            []AgentEntry{},
+		Models:            map[string]ModelUsageEntry{},
+		TranscriptCursors: map[string]TranscriptCursor{},
 	}
 }
 
@@ -229,6 +245,9 @@ func normalizeRepoLiveState(st *RepoLiveState, canonRoot string) *RepoLiveState 
 	if st.Models == nil {
 		st.Models = map[string]ModelUsageEntry{}
 	}
+	if st.TranscriptCursors == nil {
+		st.TranscriptCursors = map[string]TranscriptCursor{}
+	}
 	return st
 }
 
@@ -239,6 +258,57 @@ func (s *RepoLiveState) Prune(now time.Time) {
 	}
 	s.Jobs = pruneJobs(s.Jobs, now)
 	s.Agents = pruneAgents(s.Agents, now)
+	s.TranscriptCursors = pruneTranscriptCursors(s.TranscriptCursors, s.Session.ConversationID, s.Agents, now)
+}
+
+func pruneTranscriptCursors(cursors map[string]TranscriptCursor, sessionConvID string, agents []AgentEntry, now time.Time) map[string]TranscriptCursor {
+	if len(cursors) == 0 {
+		return map[string]TranscriptCursor{}
+	}
+	protected := make(map[string]bool, len(agents)+1)
+	if id := strings.TrimSpace(sessionConvID); id != "" {
+		protected[id] = true
+	}
+	for _, ag := range agents {
+		if id := strings.TrimSpace(ag.ConversationID); id != "" {
+			protected[id] = true
+		}
+	}
+
+	type cursorItem struct {
+		id        string
+		cur       TranscriptCursor
+		protected bool
+	}
+	items := make([]cursorItem, 0, len(cursors))
+	for id, cur := range cursors {
+		isProt := protected[id]
+		if !isProt {
+			if cur.UpdatedAt.IsZero() || now.Sub(cur.UpdatedAt) > finishedRetentionTTL {
+				continue
+			}
+		}
+		items = append(items, cursorItem{id: id, cur: cur, protected: isProt})
+	}
+
+	if len(items) > maxTranscriptCursors {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].protected != items[j].protected {
+				return items[i].protected
+			}
+			if !items[i].cur.UpdatedAt.Equal(items[j].cur.UpdatedAt) {
+				return items[i].cur.UpdatedAt.After(items[j].cur.UpdatedAt)
+			}
+			return items[i].id < items[j].id
+		})
+		items = items[:maxTranscriptCursors]
+	}
+
+	out := make(map[string]TranscriptCursor, len(items))
+	for _, it := range items {
+		out[it.id] = it.cur
+	}
+	return out
 }
 
 func pruneJobs(jobs []JobEntry, now time.Time) []JobEntry {
