@@ -375,18 +375,46 @@ func resolveDirOrGitTop(dir string) string {
 	return cleaned
 }
 
-func sameCleanPath(a, b string) bool {
-	norm := func(p string) string {
-		c := filepath.Clean(strings.TrimSpace(p))
-		if abs, err := filepath.Abs(c); err == nil {
-			c = abs
-		}
-		if eval, err := filepath.EvalSymlinks(c); err == nil {
-			c = eval
-		}
-		return filepath.Clean(c)
+func normalizeCleanPath(p string) string {
+	c := filepath.Clean(strings.TrimSpace(p))
+	if abs, err := filepath.Abs(c); err == nil {
+		c = abs
 	}
-	return norm(a) == norm(b)
+	if eval, err := filepath.EvalSymlinks(c); err == nil {
+		c = eval
+	}
+	return filepath.Clean(c)
+}
+
+func sameCleanPath(a, b string) bool {
+	return normalizeCleanPath(a) == normalizeCleanPath(b)
+}
+
+func isPathInsideOrEqual(parent, child string) bool {
+	normParent := normalizeCleanPath(parent)
+	normChild := normalizeCleanPath(child)
+	if normParent == normChild {
+		return true
+	}
+	rel, err := filepath.Rel(normParent, normChild)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func resolveVerifierRepoRoot(cwd string) string {
+	if !guard.IsTempSubdir(cwd) {
+		return cwd
+	}
+	if envRoot := strings.TrimSpace(os.Getenv(EnvRepoRoot)); envRoot != "" {
+		return envRoot
+	}
+	wd, err := os.Getwd()
+	if err != nil || strings.TrimSpace(wd) == "" {
+		return cwd
+	}
+	if !isPathInsideOrEqual(cwd, wd) {
+		return wd // outside cwd (scratch launch); else keep cwd fail-closed
+	}
+	return cwd
 }
 
 func resolveTelemetryRepoRoot(cwd, telemetryCwd, repoRootEnv string) string {
@@ -482,18 +510,8 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	}
 
 	repoRootEnv := cwd
-	if spec.Role == "gentle-ai-verify" && guard.IsTempSubdir(cwd) {
-		if envRoot := strings.TrimSpace(os.Getenv(EnvRepoRoot)); envRoot != "" {
-			repoRootEnv = envRoot
-		} else if wd, err := os.Getwd(); err == nil && wd != "" {
-			rw := filepath.Clean(wd)
-			if r, e := filepath.EvalSymlinks(rw); e == nil { rw = r }
-			rc := filepath.Clean(cwd)
-			if r, e := filepath.EvalSymlinks(rc); e == nil { rc = r }
-			inside := rw == rc
-			if rel, e := filepath.Rel(rc, rw); e == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) { inside = true }
-			if !inside { repoRootEnv = wd } // outside cwd (scratch launch); else keep cwd fail-closed
-		}
+	if spec.Role == "gentle-ai-verify" {
+		repoRootEnv = resolveVerifierRepoRoot(cwd)
 	}
 	childEnv := append(os.Environ(),
 		EnvChild+"=1",
@@ -527,6 +545,21 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	var lastRawOutput string
 
 	for idx, model := range candidates {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if lastResult.Role == "" {
+				lastResult = RunResult{
+					ID:             spec.ID,
+					Role:           spec.Role,
+					Model:          model,
+					Effort:         resolved.Effort,
+					ExitCode:       1,
+					Error:          ctxErr.Error(),
+					AllowedSurface: validatedSurfaces,
+				}
+			}
+			finishTelemetry(lastResult, lastRawOutput, ctxErr)
+			return lastResult, ctxErr
+		}
 		attempted = append(attempted, model)
 		args := BuildAgyArgs(spec, model, resolved.Effort)
 
@@ -586,6 +619,9 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 				res.Error = failMsg
 				lastResult = res
 				failErr := fmt.Errorf("%s", failMsg)
+				if len(parsed.DeniedActions) == 0 && idx+1 < len(candidates) && ctx.Err() == nil && isRetryableModelFailure(rawOutput, res.Stderr) {
+					continue
+				}
 				finishTelemetry(res, rawOutput, failErr)
 				return res, failErr
 			}
@@ -596,7 +632,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			finishTelemetry(res, rawOutput, nil)
 			return res, nil
 		}
-		if idx+1 < len(candidates) && isRetryableModelFailure(res.Stderr+"\n"+rawOutput+"\n"+errMsg) {
+		if idx+1 < len(candidates) && ctx.Err() == nil && isRetryableModelFailure(res.Stderr, rawOutput, errMsg) {
 			continue
 		}
 		finishTelemetry(res, rawOutput, runErr)
@@ -609,9 +645,19 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 }
 
 type agyOutputEnvelope struct {
-	Status        string         `json:"status"`
-	Response      string         `json:"response"`
-	DeniedActions []DeniedAction `json:"denied_actions"`
+	Status         string         `json:"status"`
+	Response       string         `json:"response"`
+	DeniedActions  []DeniedAction `json:"denied_actions"`
+	ConversationID string         `json:"conversation_id"`
+	SessionID      string         `json:"session_id"`
+}
+
+func isAgyEnvelope(env agyOutputEnvelope) bool {
+	return env.Status != "" ||
+		env.Response != "" ||
+		len(env.DeniedActions) > 0 ||
+		env.ConversationID != "" ||
+		env.SessionID != ""
 }
 
 func parseAgyOutput(raw string) agyOutputEnvelope {
@@ -621,7 +667,10 @@ func parseAgyOutput(raw string) agyOutputEnvelope {
 	}
 	var env agyOutputEnvelope
 	if err := json.Unmarshal([]byte(trimmed), &env); err == nil {
-		return env
+		if isAgyEnvelope(env) {
+			return env
+		}
+		return agyOutputEnvelope{}
 	}
 	lines := strings.Split(trimmed, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -630,7 +679,7 @@ func parseAgyOutput(raw string) agyOutputEnvelope {
 			continue
 		}
 		var lineEnv agyOutputEnvelope
-		if err := json.Unmarshal([]byte(line), &lineEnv); err == nil {
+		if err := json.Unmarshal([]byte(line), &lineEnv); err == nil && isAgyEnvelope(lineEnv) {
 			return lineEnv
 		}
 	}
@@ -673,8 +722,8 @@ func classifyHeadlessFailure(parsed agyOutputEnvelope) string {
 	return ""
 }
 
-func isRetryableModelFailure(text string) bool {
-	lower := strings.ToLower(text)
+func isRetryableModelFailure(parts ...string) bool {
+	lower := strings.ToLower(strings.Join(parts, "\n"))
 	triggers := []string{
 		"quota", "rate limit", "rate_limit", "429", "resource_exhausted",
 		"overloaded", "503", "capacity", "model not available", "temporarily unavailable",
@@ -696,6 +745,13 @@ func countWriters(specs []TaskSpec) int {
 		}
 	}
 	return n
+}
+
+func parallelTaskLabel(idx int, spec TaskSpec) string {
+	if spec.ID != "" {
+		return spec.ID
+	}
+	return fmt.Sprintf("task-%d", idx)
 }
 
 // ValidateParallelSpecs checks preflight invariants before spawning any parallel children,
@@ -720,22 +776,14 @@ func ValidateParallelSpecs(specs []TaskSpec) error {
 		if strings.TrimSpace(prompt) == "" && strings.TrimSpace(s.PromptFile) != "" {
 			data, err := os.ReadFile(expandHomePath(s.PromptFile))
 			if err != nil {
-				label := s.ID
-				if label == "" {
-					label = fmt.Sprintf("task-%d", i)
-				}
-				return fmt.Errorf("task %s (%s): read prompt file %q: %w", label, s.Role, s.PromptFile, err)
+				return fmt.Errorf("task %s (%s): read prompt file %q: %w", parallelTaskLabel(i, s), s.Role, s.PromptFile, err)
 			}
 			prompt = string(data)
 		}
 		gated := s
 		gated.Prompt = prompt
 		if err := checkOrganicAdmission(cwd, gated, parallelBatch); err != nil {
-			label := s.ID
-			if label == "" {
-				label = fmt.Sprintf("task-%d", i)
-			}
-			return fmt.Errorf("task %s (%s): %w", label, s.Role, err)
+			return fmt.Errorf("task %s (%s): %w", parallelTaskLabel(i, s), s.Role, err)
 		}
 	}
 	type writerInfo struct {
@@ -749,11 +797,7 @@ func ValidateParallelSpecs(specs []TaskSpec) error {
 			if err != nil {
 				return fmt.Errorf("task %d (%s): %w", i, s.Role, err)
 			}
-			label := s.ID
-			if label == "" {
-				label = fmt.Sprintf("task-%d", i)
-			}
-			writers = append(writers, writerInfo{label: label, surfaces: validated})
+			writers = append(writers, writerInfo{label: parallelTaskLabel(i, s), surfaces: validated})
 		}
 	}
 	for i := 0; i < len(writers); i++ {
@@ -839,15 +883,9 @@ func RunCLI(args []string) error {
 			printAgentRoles(*cwd)
 			return nil
 		}
-		var out []map[string]any
+		out := make([]map[string]any, 0, len(profiles.ValidRoles))
 		for _, r := range profiles.ValidRoles {
-			kind := "verify"
-			if ReadOnlyRoles[r] {
-				kind = "read-only"
-			} else if WriterRoles[r] {
-				kind = "writer"
-			}
-			out = append(out, map[string]any{"role": r, "kind": kind})
+			out = append(out, map[string]any{"role": r, "kind": roleKind(r)})
 		}
 		return encodeJSON(out)
 
@@ -976,7 +1014,17 @@ func printAgentRoles(cwd string) {
 	fmt.Print(cliout.RenderBox("Gentle ODD · Agent Roles", [][]cliout.Row{rows}, color))
 }
 
-const maxPrettyOutputChars = 16384
+const (
+	maxPrettyOutputChars = 16384
+	maxPrettyStderrChars = 4096
+)
+
+func boundedFailureStderr(res RunResult) string {
+	if (res.ExitCode == 0 && res.Error == "") || strings.TrimSpace(res.Stderr) == "" {
+		return ""
+	}
+	return boundPrettyOutput(res.Stderr, maxPrettyStderrChars)
+}
 
 func boundPrettyOutput(s string, maxChars int) string {
 	s = strings.TrimSpace(cliout.SanitizeText(s))
@@ -1046,6 +1094,9 @@ func printAgentRun(res RunResult) {
 	if body := boundPrettyOutput(res.Output, maxPrettyOutputChars); body != "" {
 		fmt.Println(body)
 	}
+	if cleanStderr := boundedFailureStderr(res); cleanStderr != "" {
+		fmt.Printf("Stderr:\n%s\n", cleanStderr)
+	}
 }
 
 func printAgentParallel(results []RunResult) {
@@ -1090,7 +1141,8 @@ func printAgentParallel(results []RunResult) {
 	for i, res := range results {
 		body := boundPrettyOutput(res.Output, maxPrettyOutputChars)
 		cleanErr := strings.TrimSpace(cliout.SanitizeText(res.Error))
-		if body == "" && cleanErr == "" {
+		cleanStderr := boundedFailureStderr(res)
+		if body == "" && cleanErr == "" && cleanStderr == "" {
 			continue
 		}
 		fmt.Println(parallelBlockHeader(res, i))
@@ -1099,6 +1151,9 @@ func printAgentParallel(results []RunResult) {
 		}
 		if cleanErr != "" {
 			fmt.Printf("Error: %s\n", cleanErr)
+		}
+		if cleanStderr != "" {
+			fmt.Printf("Stderr:\n%s\n", cleanStderr)
 		}
 	}
 }

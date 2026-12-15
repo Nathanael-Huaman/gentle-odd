@@ -3,12 +3,15 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"gentle-odd/internal/guard"
 	"gentle-odd/internal/profiles"
@@ -1692,6 +1695,342 @@ func TestRunnerCompactJSONAndFullPrettyHandoffs(t *testing.T) {
 	}
 	if !strings.Contains(errOnlyPar, "--- err-1/review-risk (claude-opus-5-5-medium) ---") || !strings.Contains(errOnlyPar, "Error: exit status 2") {
 		t.Errorf("expected error-only parallel block, got:\n%s", errOnlyPar)
+	}
+}
+
+func TestRunTaskExitZeroRetryableHeadlessFailureFallsBack(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+
+	stubDir := t.TempDir()
+	callsFile := filepath.Join(stubDir, "calls.txt")
+	stub := filepath.Join(stubDir, "agy-exit0-retry.sh")
+	script := `#!/bin/sh
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '%s\n' "$MODEL" >> "` + callsFile + `"
+if [ "$MODEL" = "gemini-4-carbon-low" ]; then
+  echo "429 resource_exhausted quota exceeded" >&2
+  printf '{"status":"ERROR","response":""}\n'
+  exit 0
+fi
+printf '{"status":"SUCCESS","response":"recovered-on-fallback"}\n'
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "exp-retry-exit0",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Prompt: "map files",
+	})
+	if err != nil {
+		t.Fatalf("expected fallback to succeed on retryable exit-0 ERROR, got err=%v res=%+v", err, res)
+	}
+	if !res.FallbackUsed || res.Model != "gemini-4-hydrogen-low" {
+		t.Fatalf("expected fallback model gemini-4-hydrogen-low, got %+v", res)
+	}
+	if res.Output != "recovered-on-fallback" {
+		t.Fatalf("Output = %q, want %q", res.Output, "recovered-on-fallback")
+	}
+
+	callsBytes, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := strings.Fields(string(callsBytes))
+	if len(calls) != 2 || calls[0] != "gemini-4-carbon-low" || calls[1] != "gemini-4-hydrogen-low" {
+		t.Fatalf("expected 2 model attempts [gemini-4-carbon-low gemini-4-hydrogen-low], got %v", calls)
+	}
+}
+
+func TestRunTaskCancelledContextStopsFallbackLoop(t *testing.T) {
+	t.Run("pre-cancelled context spawns zero children", func(t *testing.T) {
+		dir := organicWorkspace(t, "")
+		clearRunnerChildAndOutputEnv(t)
+
+		stubDir := t.TempDir()
+		callsFile := filepath.Join(stubDir, "calls.txt")
+		stub := filepath.Join(stubDir, "agy-precancel.sh")
+		script := "#!/bin/sh\necho called >> \"" + callsFile + "\"\necho ok\n"
+		if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvAgyBin, stub)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		res, err := RunTask(ctx, TaskSpec{
+			ID:     "exp-precancel",
+			Role:   "gentle-ai-explore",
+			Cwd:    dir,
+			Prompt: "map",
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got err=%v res=%+v", err, res)
+		}
+		if len(res.Attempted) != 0 || res.FallbackUsed {
+			t.Fatalf("pre-cancelled context must not attempt any candidate; got Attempted=%v FallbackUsed=%v", res.Attempted, res.FallbackUsed)
+		}
+		if _, statErr := os.Stat(callsFile); !os.IsNotExist(statErr) {
+			t.Fatalf("pre-cancelled context must not invoke agy stub")
+		}
+	})
+
+	t.Run("mid-flight cancellation aborts before fallback candidate", func(t *testing.T) {
+		dir := organicWorkspace(t, "")
+		clearRunnerChildAndOutputEnv(t)
+
+		stubDir := t.TempDir()
+		callsFile := filepath.Join(stubDir, "calls.txt")
+		startedFile := filepath.Join(stubDir, "started")
+		stub := filepath.Join(stubDir, "agy-midcancel.sh")
+		script := `#!/bin/sh
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '%s\n' "$MODEL" >> "` + callsFile + `"
+echo "429 quota exceeded" >&2
+touch "` + startedFile + `"
+exec sleep 5
+`
+		if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvAgyBin, stub)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(startedFile); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+
+		res, err := RunTask(ctx, TaskSpec{
+			ID:     "exp-midcancel",
+			Role:   "gentle-ai-explore",
+			Cwd:    dir,
+			Prompt: "map",
+		})
+		if err == nil {
+			t.Fatalf("expected error on cancelled context, got res=%+v", res)
+		}
+		if res.FallbackUsed || len(res.Attempted) != 1 {
+			t.Fatalf("cancelled context must abort fallback loop immediately without attempting next candidate; got Attempted=%v FallbackUsed=%v", res.Attempted, res.FallbackUsed)
+		}
+		callsBytes, rErr := os.ReadFile(callsFile)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		calls := strings.Fields(string(callsBytes))
+		if len(calls) != 1 {
+			t.Fatalf("cancelled context must not launch fallback candidate; got calls=%v", calls)
+		}
+	})
+}
+
+func TestParseAgyOutputIgnoresTrailingNonEnvelopeJSON(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-trailing-json.sh")
+	script := `#!/bin/sh
+printf '{"conversation_id":"conv-1","status":"SUCCESS","response":"Actual handoff response"}\n'
+printf '{"ok":true,"debug":"trailing-noise"}\n'
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "exp-trailing",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Prompt: "map",
+	})
+	if err != nil {
+		t.Fatalf("RunTask failed: %v res=%+v", err, res)
+	}
+	if res.Output != "Actual handoff response" {
+		t.Fatalf("res.Output = %q, want %q (trailing non-envelope JSON shadowed valid envelope)", res.Output, "Actual handoff response")
+	}
+
+	// Trailing non-envelope JSON must also not mask an earlier ERROR envelope.
+	errStub := filepath.Join(stubDir, "agy-trailing-err.sh")
+	errScript := `#!/bin/sh
+printf '{"session_id":"s-1","status":"ERROR","response":""}\n'
+printf '{"ok":true}\n'
+`
+	if err := os.WriteFile(errStub, []byte(errScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, errStub)
+
+	resErr, runErr := RunTask(context.Background(), TaskSpec{
+		ID:     "exp-trailing-err",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Prompt: "map",
+	})
+	if runErr == nil || resErr.ExitCode == 0 {
+		t.Fatalf("expected ERROR envelope before trailing non-envelope JSON to fail, got err=%v res=%+v", runErr, resErr)
+	}
+}
+
+func TestRunnerPrettyRendersStderrOnFailureAndSkipsClean(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("GENTLE_ODD_COLOR", "never")
+
+	stubDir := t.TempDir()
+	failStub := filepath.Join(stubDir, "agy-fail-empty-stdout.sh")
+	failScript := `#!/bin/sh
+printf 'fatal: \033[31mpermission denied\033[0m on stderr\n' >&2
+exit 2
+`
+	if err := os.WriteFile(failStub, []byte(failScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, failStub)
+
+	// Single `agent run --pretty` with empty stdout renders sanitized Stderr.
+	prettyFailRun, runErr := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-explore", "--cwd", dir, "--prompt", "map", "--pretty"})
+	})
+	if runErr == nil {
+		t.Fatal("expected error from failing stub")
+	}
+	if !strings.Contains(prettyFailRun, "Stderr:") || !strings.Contains(prettyFailRun, "fatal: permission denied on stderr") {
+		t.Fatalf("agent run --pretty missing Stderr diagnostics on failure:\n%s", prettyFailRun)
+	}
+	if strings.Contains(prettyFailRun, "\x1b[31m") {
+		t.Fatalf("agent run --pretty leaked ANSI sequence in Stderr:\n%q", prettyFailRun)
+	}
+
+	// Parallel `agent run-parallel --pretty` with empty stdout renders sanitized Stderr.
+	specPath := filepath.Join(t.TempDir(), "specs.json")
+	specsJSON, _ := json.Marshal([]TaskSpec{
+		{ID: "f1", Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan A"},
+	})
+	if err := os.WriteFile(specPath, specsJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prettyFailPar, parErr := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run-parallel", "--spec", specPath, "--pretty"})
+	})
+	if parErr == nil {
+		t.Fatal("expected error from failing parallel stub")
+	}
+	if !strings.Contains(prettyFailPar, "--- f1/gentle-ai-explore (") || !strings.Contains(prettyFailPar, "Stderr:") || !strings.Contains(prettyFailPar, "fatal: permission denied on stderr") {
+		t.Fatalf("agent run-parallel --pretty missing Stderr diagnostics on failure:\n%s", prettyFailPar)
+	}
+	if strings.Contains(prettyFailPar, "\x1b[31m") {
+		t.Fatalf("agent run-parallel --pretty leaked ANSI sequence in Stderr:\n%q", prettyFailPar)
+	}
+
+	// Clean runs must NOT print Stderr noise even when Stderr is populated.
+	cleanRunOut, err := captureStdoutRunner(t, func() error {
+		printAgentRun(RunResult{Role: "gentle-ai-explore", Model: "gemini-4-carbon-low", ExitCode: 0, Output: "all good", Stderr: "noisy warning"})
+		printAgentParallel([]RunResult{{ID: "c1", Role: "gentle-ai-explore", Model: "gemini-4-carbon-low", ExitCode: 0, Output: "all good", Stderr: "noisy warning"}})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cleanRunOut, "Stderr:") || strings.Contains(cleanRunOut, "noisy warning") {
+		t.Fatalf("clean pretty output must suppress Stderr noise, got:\n%s", cleanRunOut)
+	}
+}
+
+func TestRunnerCLIPrettyUTF8TruncationEndToEnd(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("GENTLE_ODD_COLOR", "never")
+
+	unit := "café—✓日本語 "
+	unitRunes := utf8.RuneCountInString(unit)
+	repeats := (maxPrettyOutputChars / unitRunes) + 50
+	payloadText := strings.Repeat(unit, repeats)
+	totalRunes := utf8.RuneCountInString(payloadText)
+	if totalRunes <= maxPrettyOutputChars {
+		t.Fatalf("expected >%d runes, got %d", maxPrettyOutputChars, totalRunes)
+	}
+
+	stubDir := t.TempDir()
+	envelopeFile := filepath.Join(stubDir, "envelope.json")
+	envBytes, err := json.Marshal(map[string]any{
+		"status":   "SUCCESS",
+		"response": payloadText,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envelopeFile, envBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := filepath.Join(stubDir, "agy-utf8.sh")
+	script := "#!/bin/sh\ncat \"" + envelopeFile + "\"\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	prettyOut, runErr := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-explore", "--cwd", dir, "--prompt", "map", "--pretty"})
+	})
+	if runErr != nil {
+		t.Fatalf("RunCLI --pretty failed: %v", runErr)
+	}
+	if !utf8.ValidString(prettyOut) {
+		t.Fatalf("pretty output contains invalid UTF-8 bytes")
+	}
+	if strings.ContainsRune(prettyOut, utf8.RuneError) {
+		t.Fatalf("pretty output contains Unicode replacement rune U+FFFD")
+	}
+	wantMarker := "... [truncated "
+	if !strings.Contains(prettyOut, wantMarker) {
+		t.Fatalf("pretty output missing truncation marker %q", wantMarker)
+	}
+	// Verify body was bounded (total runes in prettyOut << original totalRunes + overhead, and includes truncated counts).
+	trimmedPayloadRunes := len([]rune(strings.TrimSpace(payloadText)))
+	if trimmedPayloadRunes <= maxPrettyOutputChars {
+		t.Fatalf("unexpected trimmedPayloadRunes=%d", trimmedPayloadRunes)
+	}
+	if gotRunes := utf8.RuneCountInString(prettyOut); gotRunes >= trimmedPayloadRunes {
+		t.Fatalf("pretty output not bounded: got %d runes, original payload %d runes", gotRunes, trimmedPayloadRunes)
+	}
+	for _, sample := range []string{"é", "—", "✓", "日本語"} {
+		if !strings.Contains(prettyOut, sample) {
+			t.Errorf("pretty output missing expected multi-byte UTF-8 token %q", sample)
+		}
 	}
 }
 
