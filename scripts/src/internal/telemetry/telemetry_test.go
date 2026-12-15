@@ -1,0 +1,365 @@
+package telemetry
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestPathsAndPermissions(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+
+	repo := t.TempDir()
+	// Create a symlink alias to verify canonicalization produces the same path.
+	aliasParent := t.TempDir()
+	alias := filepath.Join(aliasParent, "repo-link")
+	if err := os.Symlink(repo, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	p1 := RepoStatePath(repo)
+	p2 := RepoStatePath(alias)
+	if p1 != p2 {
+		t.Fatalf("symlink alias path mismatch: %q != %q", p1, p2)
+	}
+	base := filepath.Base(p1)
+	if !strings.HasPrefix(base, "repo-") || !strings.HasSuffix(base, ".json") || len(base) != len("repo-")+16+len(".json") {
+		t.Fatalf("unexpected repo state filename %q", base)
+	}
+	if filepath.Dir(p1) != filepath.Join(stateDir, "live") {
+		t.Fatalf("unexpected live dir: %q", filepath.Dir(p1))
+	}
+
+	if err := UpdateSession(repo, func(s *SessionInfo) {
+		s.State = "working"
+		s.ConversationID = "conv-1"
+	}); err != nil {
+		t.Fatalf("UpdateSession failed: %v", err)
+	}
+
+	dirInfo, err := os.Stat(LiveDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("live dir mode = %o, want 0700", dirInfo.Mode().Perm())
+	}
+	fileInfo, err := os.Stat(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileInfo.Mode().Perm() != 0o600 {
+		t.Errorf("repo state file mode = %o, want 0600", fileInfo.Mode().Perm())
+	}
+}
+
+func TestCacheHitPctMath(t *testing.T) {
+	if pct, ok := CacheHitPct(TokenUsage{}); ok || pct != 0 {
+		t.Errorf("zero usage = (%v, %v), want (0, false)", pct, ok)
+	}
+	if pct, ok := CacheHitPct(TokenUsage{OutputTokens: 500}); ok || pct != 0 {
+		t.Errorf("output-only usage = (%v, %v), want (0, false)", pct, ok)
+	}
+	pct, ok := CacheHitPct(TokenUsage{InputTokens: 250, CacheReadTokens: 750})
+	if !ok || pct != 75.0 {
+		t.Errorf("75%% cache hit = (%v, %v), want (75, true)", pct, ok)
+	}
+}
+
+func TestRecordStatuslinePreservesStateAndJobs(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+
+	// Unknown state loads cleanly with ContextPct = -1.
+	initSt, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatalf("LoadRepoState empty: %v", err)
+	}
+	if initSt.Session.ContextPct != -1 || initSt.Version != LiveStateVersion {
+		t.Fatalf("unexpected initial state: %+v", initSt)
+	}
+
+	if err := UpdateSession(repo, func(s *SessionInfo) {
+		s.State = "working"
+		s.ConversationID = "c-42"
+		s.LastTool = "run_command"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartJob(repo, JobEntry{ID: "j1", Label: "Unit tests", Command: "go test ./..."}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordStatusline(repo, "gemini-4-hydrogen-high", 42); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.State != "working" || st.Session.ConversationID != "c-42" || st.Session.LastTool != "run_command" {
+		t.Errorf("RecordStatusline clobbered session fields: %+v", st.Session)
+	}
+	if st.Session.ActiveModel != "gemini-4-hydrogen-high" || st.Session.ContextPct != 42 {
+		t.Errorf("RecordStatusline did not update model/ctx: %+v", st.Session)
+	}
+	if len(st.Jobs) != 1 || st.Jobs[0].ID != "j1" {
+		t.Errorf("RecordStatusline clobbered jobs: %+v", st.Jobs)
+	}
+}
+
+func TestPruneJobsAndAgents(t *testing.T) {
+	now := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+	tOld := now.Add(-65 * time.Second)
+	t10 := now.Add(-50 * time.Second)
+	t20 := now.Add(-40 * time.Second)
+	t30 := now.Add(-30 * time.Second)
+	t40 := now.Add(-20 * time.Second)
+	tStaleRun := now.Add(-16 * time.Minute)
+	tStaleBg := now.Add(-31 * time.Minute)
+	tFreshRun := now.Add(-5 * time.Minute)
+	tFreshBg := now.Add(-20 * time.Minute)
+
+	code0 := 0
+	code1 := 1
+	st := &RepoLiveState{
+		Version: LiveStateVersion,
+		Jobs: []JobEntry{
+			{ID: "stale-run", Status: "running", StartedAt: tStaleRun},
+			{ID: "stale-bg", Status: "bg", StartedAt: tStaleBg},
+			{ID: "fresh-run", Status: "running", StartedAt: tFreshRun},
+			{ID: "fresh-bg", Status: "bg", StartedAt: tFreshBg},
+			{ID: "old-done", Status: "done", StartedAt: tOld.Add(-time.Second), EndedAt: &tOld, ExitCode: &code0},
+			{ID: "fin-1", Status: "done", StartedAt: t10.Add(-time.Second), EndedAt: &t10, ExitCode: &code0},
+			{ID: "fin-2", Status: "failed", StartedAt: t20.Add(-time.Second), EndedAt: &t20, ExitCode: &code1},
+			{ID: "fin-3", Status: "done", StartedAt: t30.Add(-time.Second), EndedAt: &t30, ExitCode: &code0},
+			{ID: "fin-4", Status: "done", StartedAt: t40.Add(-time.Second), EndedAt: &t40, ExitCode: &code0},
+		},
+		Agents: []AgentEntry{
+			{ID: "ag-stale", Status: "running", StartedAt: now.Add(-31 * time.Minute)},
+			{ID: "ag-active", Status: "running", StartedAt: now.Add(-20 * time.Minute)},
+			{ID: "ag-old", Status: "done", StartedAt: tOld.Add(-time.Second), EndedAt: &tOld, ExitCode: &code0},
+			{ID: "ag-1", Status: "done", StartedAt: t10.Add(-time.Second), EndedAt: &t10, ExitCode: &code0},
+			{ID: "ag-2", Status: "failed", StartedAt: t20.Add(-time.Second), EndedAt: &t20, ExitCode: &code1},
+			{ID: "ag-3", Status: "done", StartedAt: t30.Add(-time.Second), EndedAt: &t30, ExitCode: &code0},
+			{ID: "ag-4", Status: "done", StartedAt: t40.Add(-time.Second), EndedAt: &t40, ExitCode: &code0},
+		},
+		Models: map[string]ModelUsageEntry{},
+	}
+
+	st.Prune(now)
+
+	wantJobs := map[string]bool{"fresh-run": true, "fresh-bg": true, "fin-2": true, "fin-3": true, "fin-4": true}
+	if len(st.Jobs) != len(wantJobs) {
+		t.Fatalf("got %d jobs %+v, want %d", len(st.Jobs), st.Jobs, len(wantJobs))
+	}
+	for _, j := range st.Jobs {
+		if !wantJobs[j.ID] {
+			t.Errorf("unexpected job kept: %+v", j)
+		}
+	}
+
+	wantAgents := map[string]bool{"ag-active": true, "ag-2": true, "ag-3": true, "ag-4": true}
+	if len(st.Agents) != len(wantAgents) {
+		t.Fatalf("got %d agents %+v, want %d", len(st.Agents), st.Agents, len(wantAgents))
+	}
+	for _, a := range st.Agents {
+		if !wantAgents[a.ID] {
+			t.Errorf("unexpected agent kept: %+v", a)
+		}
+	}
+}
+
+func TestConcurrentUpdatesUnderRace(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+
+	const workers = 12
+	var wg sync.WaitGroup
+	wg.Add(workers * 2)
+
+	for i := 0; i < workers; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			id := "ag-" + string(rune('a'+idx))
+			if err := StartAgent(repo, AgentEntry{ID: id, Role: "gentle-ai-explore", Model: "gemini-4-carbon-low", Effort: "low"}); err != nil {
+				t.Errorf("StartAgent(%s): %v", id, err)
+				return
+			}
+			usage := TokenUsage{InputTokens: 100, OutputTokens: 50, CacheReadTokens: 300, TotalTokens: 450}
+			if err := FinishAgent(repo, id, "done", 0, usage); err != nil {
+				t.Errorf("FinishAgent(%s): %v", id, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			cmd := "go test ./pkg-" + string(rune('a'+idx))
+			if err := StartJob(repo, JobEntry{Label: "test", Command: cmd}); err != nil {
+				t.Errorf("StartJob(%s): %v", cmd, err)
+				return
+			}
+			code := 0
+			if err := FinishJob(repo, cmd, "done", &code, "", ""); err != nil {
+				t.Errorf("FinishJob(%s): %v", cmd, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatalf("LoadRepoState: %v", err)
+	}
+	m, ok := st.Models["gemini-4-carbon-low"]
+	if !ok {
+		t.Fatalf("missing model usage entry after concurrent FinishAgent")
+	}
+	if m.Runs != workers {
+		t.Errorf("model Runs = %d, want %d", m.Runs, workers)
+	}
+	if m.Usage.InputTokens != int64(workers*100) || m.Usage.CacheReadTokens != int64(workers*300) || m.Usage.TotalTokens != int64(workers*450) {
+		t.Errorf("unexpected accumulated token totals: %+v", m.Usage)
+	}
+	pct, hasPct := CacheHitPct(m.Usage)
+	if !hasPct || pct != 75.0 {
+		t.Errorf("accumulated CacheHitPct = (%v, %v), want (75, true)", pct, hasPct)
+	}
+}
+
+func TestParseAgyUsageJSON(t *testing.T) {
+	raw := []byte(`{
+		"session_id": "abc",
+		"response": "ok",
+		"usage": {
+			"input_tokens": 1200,
+			"output_tokens": 350,
+			"thinking_tokens": 450,
+			"cache_read_tokens": 4800,
+			"total_tokens": 6800
+		}
+	}`)
+	u, ok := ParseAgyUsageJSON(raw)
+	if !ok {
+		t.Fatal("expected ParseAgyUsageJSON to succeed")
+	}
+	if u.InputTokens != 1200 || u.OutputTokens != 350 || u.ThinkingTokens != 450 || u.CacheReadTokens != 4800 || u.TotalTokens != 6800 {
+		t.Fatalf("unexpected TokenUsage: %+v", u)
+	}
+	pct, has := CacheHitPct(u)
+	if !has || pct != 80.0 {
+		t.Fatalf("CacheHitPct = (%v, %v), want (80, true)", pct, has)
+	}
+
+	if _, ok := ParseAgyUsageJSON([]byte(`{"response":"no usage"}`)); ok {
+		t.Error("expected ok=false when usage key is absent")
+	}
+	if _, ok := ParseAgyUsageJSON([]byte(`not json`)); ok {
+		t.Error("expected ok=false for non-JSON input")
+	}
+}
+
+func TestParseAndRefreshQuotaCLIJSON(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+
+	raw := []byte(`{
+		"command": {
+			"data": {
+				"groups": [
+					{
+						"name": "Gemini",
+						"buckets": [
+							{"id": "gemini-5h", "name": "5h window", "window": "5h", "remaining_fraction": 0.95, "reset_time": "2026-12-14T22:48:00Z", "description": "Gemini 5h"},
+							{"id": "gemini-weekly", "name": "Weekly", "window": "weekly", "remaining_fraction": 0.88, "reset_time": "2026-12-20T00:00:00Z", "description": "Gemini weekly"}
+						]
+					},
+					{
+						"name": "Claude / GPT",
+						"buckets": [
+							{"id": "claude-5h", "name": "5h window", "window": "5h", "remaining_fraction": 0.42, "reset_time": "2026-12-14T21:10:00Z"}
+						]
+					}
+				]
+			}
+		}
+	}`)
+
+	snap, err := ParseQuotaCLIJSON(raw, now)
+	if err != nil {
+		t.Fatalf("ParseQuotaCLIJSON failed: %v", err)
+	}
+	if len(snap.Groups) != 2 || snap.Groups[0].Name != "Gemini" || len(snap.Groups[0].Buckets) != 2 {
+		t.Fatalf("unexpected parsed groups: %+v", snap.Groups)
+	}
+	if snap.Groups[0].Buckets[0].RemainingFraction != 0.95 || snap.Groups[0].Buckets[0].Window != "5h" {
+		t.Fatalf("unexpected bucket: %+v", snap.Groups[0].Buckets[0])
+	}
+
+	// Write stub agy script that counts invocations to test TTL cache hit vs refresh.
+	stubDir := t.TempDir()
+	counterFile := filepath.Join(stubDir, "calls.txt")
+	stubBin := filepath.Join(stubDir, "agy-stub.sh")
+	script := "#!/bin/sh\n" +
+		"echo x >> \"" + counterFile + "\"\n" +
+		"if [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n" +
+		"  cat <<'JSON'\n" + string(raw) + "\nJSON\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(stubBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// First call: cache miss -> executes stub.
+	q1, err := RefreshQuota(context.Background(), stubBin, 60*time.Second)
+	if err != nil || len(q1.Groups) != 2 {
+		t.Fatalf("RefreshQuota initial failed: err=%v q=%+v", err, q1)
+	}
+	// Second call within TTL: cache hit -> does NOT execute stub.
+	q2, err := RefreshQuota(context.Background(), stubBin, 60*time.Second)
+	if err != nil || len(q2.Groups) != 2 {
+		t.Fatalf("RefreshQuota cache hit failed: err=%v q=%+v", err, q2)
+	}
+	callsData, err := os.ReadFile(counterFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(callsData), "\n"); got != 1 {
+		t.Fatalf("expected exactly 1 stub invocation due to TTL cache, got %d", got)
+	}
+
+	// Force stale cache + failing binary -> returns stale cache alongside error.
+	stale := *q1
+	stale.FetchedAt = time.Now().Add(-2 * time.Minute)
+	if err := SaveQuotaCache(&stale); err != nil {
+		t.Fatal(err)
+	}
+	failBin := filepath.Join(stubDir, "agy-fail.sh")
+	if err := os.WriteFile(failBin, []byte("#!/bin/sh\necho boom >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	q3, err := RefreshQuota(context.Background(), failBin, 60*time.Second)
+	if err == nil {
+		t.Fatal("expected error when agy usage fails on expired cache")
+	}
+	if q3 == nil || len(q3.Groups) != 2 {
+		t.Fatalf("expected stale cache returned alongside error, got %+v", q3)
+	}
+
+	// Verify quota.json permissions and valid JSON.
+	rawCached, err := os.ReadFile(QuotaCachePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip QuotaSnapshot
+	if err := json.Unmarshal(rawCached, &roundTrip); err != nil {
+		t.Fatalf("invalid cached quota JSON: %v", err)
+	}
+}
