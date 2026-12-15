@@ -693,29 +693,61 @@ func parseTaskLine(line string) (TaskItem, bool) {
 	}, true
 }
 
-// parseTaskBracketHeader strips leading metadata/status bracket tags such as
-// `[S1, S2]`, `[delegated]`, `[inline]`, `[done]` and returns the clean title
-// plus any normalized status found in those leading brackets.
+// parseTaskBracketHeader strips leading metadata/status bracket or parenthesized tags
+// such as `[S1, S2]`, `[delegated]`, `(delegated)`, `(inline+verify)`, `[done]`, and
+// optional delimited bare status words immediately following stripped tags, returning
+// the clean title plus any normalized status found in those header markers.
 func parseTaskBracketHeader(s string) (string, string) {
 	rem := strings.TrimSpace(s)
 	status := ""
-	for strings.HasPrefix(rem, "[") {
-		end := strings.IndexByte(rem, ']')
-		if end < 0 {
-			break
+	strippedTag := false
+
+tagLoop:
+	for rem != "" {
+		switch rem[0] {
+		case '[':
+			end := strings.IndexByte(rem, ']')
+			if end < 0 {
+				break tagLoop
+			}
+			tag := strings.TrimSpace(rem[1:end])
+			after := strings.TrimSpace(rem[end+1:])
+			st, isSt := parseStatusMarker(tag)
+			if !isSt && !isMetadataSegment(tag) && !hasColonAfterBrackets(after) {
+				break tagLoop
+			}
+			if isSt {
+				status = st
+			}
+			rem = after
+			strippedTag = true
+		case '(':
+			end := strings.IndexByte(rem, ')')
+			if end < 0 {
+				break tagLoop
+			}
+			tag := strings.TrimSpace(rem[1:end])
+			st, ok := parseParenMetadataTag(tag)
+			if !ok {
+				break tagLoop
+			}
+			if st != "" {
+				status = st
+			}
+			rem = strings.TrimSpace(rem[end+1:])
+			strippedTag = true
+		default:
+			break tagLoop
 		}
-		tag := strings.TrimSpace(rem[1:end])
-		after := strings.TrimSpace(rem[end+1:])
-		st, isSt := parseStatusMarker(tag)
-		if !isSt && !isMetadataSegment(tag) && !hasColonAfterBrackets(after) {
-			break
-		}
-		if isSt {
-			status = st
-		}
-		rem = after
 	}
-	return strings.TrimLeft(rem, ":.- "), status
+
+	if strippedTag {
+		if bareSt, afterBare, ok := consumeBareStatusWord(rem); ok {
+			status = bareSt
+			rem = afterBare
+		}
+	}
+	return strings.TrimLeft(rem, ":.-—– \t"), status
 }
 
 func hasColonAfterBrackets(s string) bool {
@@ -730,6 +762,101 @@ func hasColonAfterBrackets(s string) bool {
 	return strings.HasPrefix(rem, ":")
 }
 
+var taskStatusCandidates = []struct {
+	prefix string
+	status string
+}{
+	{"in_progress", "in_progress"},
+	{"in-progress", "in_progress"},
+	{"done", "done"},
+	{"skipped", "skipped"},
+	{"failed", "failed"},
+	{"pending", "pending"},
+}
+
+// parseParenMetadataTag accepts a leading parenthesized tag only when every
+// comma-separated token is a recognized spec ref, route token, or status marker.
+func parseParenMetadataTag(tag string) (string, bool) {
+	trimmed := strings.TrimSpace(tag)
+	if trimmed == "" {
+		return "", false
+	}
+	if specRefRe.MatchString(trimmed) {
+		return "", true
+	}
+	status := ""
+	for _, part := range strings.Split(trimmed, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			return "", false
+		}
+		if specRefRe.MatchString(tok) || isParenRouteToken(tok) {
+			continue
+		}
+		if st, ok := parseStatusMarker(tok); ok {
+			status = st
+			continue
+		}
+		return "", false
+	}
+	return status, true
+}
+
+func isParenRouteToken(tok string) bool {
+	low := strings.ToLower(strings.TrimSpace(tok))
+	if strings.HasPrefix(low, "route:") {
+		low = strings.TrimSpace(strings.TrimPrefix(low, "route:"))
+	}
+	switch low {
+	case "inline", "delegated", "inline+verify", "delegated+verify":
+		return true
+	default:
+		return false
+	}
+}
+
+// consumeBareStatusWord consumes a leading status word only when it reaches
+// end-of-line or is separated from the title by a delimiter (:, |, —, –, or space + -).
+func consumeBareStatusWord(s string) (string, string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return "", "", false
+	}
+	low := strings.ToLower(trimmed)
+	for _, cand := range taskStatusCandidates {
+		if !strings.HasPrefix(low, cand.prefix) {
+			continue
+		}
+		after := trimmed[len(cand.prefix):]
+		if strings.TrimSpace(after) == "" {
+			return cand.status, "", true
+		}
+		if hasLeadingBareStatusDelimiter(after) {
+			return cand.status, after, true
+		}
+		return "", "", false
+	}
+	return "", "", false
+}
+
+func hasLeadingBareStatusDelimiter(after string) bool {
+	if strings.HasPrefix(after, ":") ||
+		strings.HasPrefix(after, "|") ||
+		strings.HasPrefix(after, "—") ||
+		strings.HasPrefix(after, "–") {
+		return true
+	}
+	if strings.HasPrefix(after, " ") || strings.HasPrefix(after, "\t") {
+		afterSpaces := strings.TrimLeft(after, " \t")
+		return strings.HasPrefix(afterSpaces, ":") ||
+			strings.HasPrefix(afterSpaces, "|") ||
+			strings.HasPrefix(afterSpaces, "—") ||
+			strings.HasPrefix(afterSpaces, "–") ||
+			strings.HasPrefix(afterSpaces, "-")
+	}
+	return false
+}
+
 func parseStatusMarker(seg string) (string, bool) {
 	low := strings.ToLower(strings.TrimSpace(seg))
 	if low == "" {
@@ -738,17 +865,7 @@ func parseStatusMarker(seg string) (string, bool) {
 	if strings.HasPrefix(low, "status:") {
 		low = strings.TrimSpace(strings.TrimPrefix(low, "status:"))
 	}
-	for _, cand := range []struct {
-		prefix string
-		status string
-	}{
-		{"done", "done"},
-		{"in_progress", "in_progress"},
-		{"in-progress", "in_progress"},
-		{"skipped", "skipped"},
-		{"failed", "failed"},
-		{"pending", "pending"},
-	} {
+	for _, cand := range taskStatusCandidates {
 		if low == cand.prefix ||
 			strings.HasPrefix(low, cand.prefix+"(") ||
 			strings.HasPrefix(low, cand.prefix+" (") ||
@@ -771,7 +888,7 @@ func isMetadataSegment(seg string) bool {
 		return true
 	}
 	for _, prefix := range []string{
-		"inline", "delegated", "status:", "route:",
+		"inline+verify", "delegated+verify", "inline", "delegated", "status:", "route:",
 	} {
 		if low == prefix ||
 			strings.HasPrefix(low, prefix+"(") ||

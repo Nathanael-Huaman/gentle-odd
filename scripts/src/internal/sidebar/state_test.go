@@ -212,6 +212,169 @@ func TestParseTaskLineCheckboxAndODDFormats(t *testing.T) {
 	}
 }
 
+func TestParseTaskLineParenthesizedAndBareStatusFormats(t *testing.T) {
+	cases := []struct {
+		name       string
+		line       string
+		wantOK     bool
+		wantID     string
+		wantTitle  string
+		wantStatus string
+	}{
+		{
+			name:       "paren_delegated_bare_done_emdash_backtick",
+			line:       "- T1 [S3, S1] (delegated) done — `8abb54b` Fix transcript meter",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "`8abb54b` Fix transcript meter",
+			wantStatus: "done",
+		},
+		{
+			name:       "paren_inline_plus_verify_bare_done_emdash",
+			line:       "- T3 [S1, S2, S3] (inline+verify) done — Separate work-unit commits",
+			wantOK:     true,
+			wantID:     "T3",
+			wantTitle:  "Separate work-unit commits",
+			wantStatus: "done",
+		},
+		{
+			name:       "paren_inline_bare_in_progress_emdash",
+			line:       "- T4 [S1, S2] (inline) in_progress — Run rdd assess",
+			wantOK:     true,
+			wantID:     "T4",
+			wantTitle:  "Run rdd assess",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "paren_delegated_bare_pending_hyphen",
+			line:       "- T5 (delegated) pending - Wait for user",
+			wantOK:     true,
+			wantID:     "T5",
+			wantTitle:  "Wait for user",
+			wantStatus: "pending",
+		},
+		{
+			name:       "paren_combined_delegated_done_emdash",
+			line:       "- T6 (delegated, done) — Completed slice",
+			wantOK:     true,
+			wantID:     "T6",
+			wantTitle:  "Completed slice",
+			wantStatus: "done",
+		},
+		{
+			name:       "paren_inline_bare_skipped_colon",
+			line:       "- T7 [S1] (inline) skipped: Not needed",
+			wantOK:     true,
+			wantID:     "T7",
+			wantTitle:  "Not needed",
+			wantStatus: "skipped",
+		},
+		{
+			name:       "paren_delegated_bare_failed_emdash",
+			line:       "- T8 [S1] (delegated) failed — Worker blocked",
+			wantOK:     true,
+			wantID:     "T8",
+			wantTitle:  "Worker blocked",
+			wantStatus: "failed",
+		},
+		{
+			name:       "paren_delegated_plus_verify_hyphenated_in_progress_endash",
+			line:       "- T9 [S1] (delegated+verify) in-progress – En-dash separator",
+			wantOK:     true,
+			wantID:     "T9",
+			wantTitle:  "En-dash separator",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "paren_delegated_bare_done_pipe",
+			line:       "- T10 (delegated) done | Pipe separated title",
+			wantOK:     true,
+			wantID:     "T10",
+			wantTitle:  "Pipe separated title",
+			wantStatus: "done",
+		},
+		{
+			name:       "checkbox_paren_inline_bare_in_progress",
+			line:       "- [ ] T11 (inline) in_progress — Checkbox with parens and bare status",
+			wantOK:     true,
+			wantID:     "T11",
+			wantTitle:  "Checkbox with parens and bare status",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "safety_arbitrary_paren_wip_feature_preserved",
+			line:       "- T1 (WIP feature name) Build foo",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "(WIP feature name) Build foo",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_arbitrary_paren_macos_preserved",
+			line:       "- T1 (macOS) Fix launch",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "(macOS) Fix launch",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_arbitrary_paren_after_spec_tag_preserved",
+			line:       "- T1 [S1] (macOS) Fix launch",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "(macOS) Fix launch",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_bare_done_starting_sentence_not_stripped",
+			line:       "- T1 [S1] Done right away fix",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Done right away fix",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_bare_failed_starting_sentence_not_stripped",
+			line:       "- T1 [S1] Failed login screen redesign",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Failed login screen redesign",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_bare_done_without_metadata_tag_not_stripped",
+			line:       "- T1 Done — Not preceded by metadata tag",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Done — Not preceded by metadata tag",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_mixed_known_and_unknown_paren_preserved",
+			line:       "- T1 (done, custom note) — Mixed unknown paren phrase preserved",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "(done, custom note) — Mixed unknown paren phrase preserved",
+			wantStatus: "pending",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseTaskLine(tc.line)
+			if ok != tc.wantOK {
+				t.Fatalf("parseTaskLine(%q) ok=%v, want %v (got=%+v)", tc.line, ok, tc.wantOK, got)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if got.ID != tc.wantID || got.Title != tc.wantTitle || got.Status != tc.wantStatus {
+				t.Fatalf("parseTaskLine(%q) = %+v, want {ID:%q Title:%q Status:%q}", tc.line, got, tc.wantID, tc.wantTitle, tc.wantStatus)
+			}
+		})
+	}
+}
+
 func TestParseFeatureTasksMixedFormats(t *testing.T) {
 	root := t.TempDir()
 	tasksDir := filepath.Join(root, "odd", "tasks")
@@ -248,6 +411,51 @@ func TestParseFeatureTasksMixedFormats(t *testing.T) {
 	for i, want := range wantStatuses {
 		if ft.Items[i].Status != want {
 			t.Errorf("item[%d].Status = %q, want %q", i, ft.Items[i].Status, want)
+		}
+	}
+}
+
+func TestParseFeatureTasksParenthesizedFormats(t *testing.T) {
+	root := t.TempDir()
+	tasksDir := filepath.Join(root, "odd", "tasks")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := `# Feature Parenthesized
+
+## Specs
+- S1: spec one
+
+## Tasks
+- T1 [S3, S1] (delegated) done — ` + "`8abb54b`" + ` Fix transcript meter
+- T2 [S1] (inline+verify) done — Separate work-unit commits
+- T3 [S1] (inline) in_progress — Run rdd assess
+- T4 (delegated) pending - Wait for user
+- T5 (macOS) Fix launch
+
+## Log
+- L1: created
+`
+	if err := os.WriteFile(filepath.Join(tasksDir, "paren.md"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ft := ParseFeatureTasks(root)
+	if ft == nil {
+		t.Fatal("ParseFeatureTasks returned nil")
+	}
+	if ft.Done != 2 || ft.Total != 5 || len(ft.Items) != 5 {
+		t.Fatalf("got done=%d total=%d items=%+v, want done=2 total=5", ft.Done, ft.Total, ft.Items)
+	}
+	want := []TaskItem{
+		{ID: "T1", Status: "done", Title: "`8abb54b` Fix transcript meter"},
+		{ID: "T2", Status: "done", Title: "Separate work-unit commits"},
+		{ID: "T3", Status: "in_progress", Title: "Run rdd assess"},
+		{ID: "T4", Status: "pending", Title: "Wait for user"},
+		{ID: "T5", Status: "pending", Title: "(macOS) Fix launch"},
+	}
+	for i, w := range want {
+		if ft.Items[i] != w {
+			t.Errorf("item[%d] = %+v, want %+v", i, ft.Items[i], w)
 		}
 	}
 }
