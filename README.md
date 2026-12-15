@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/Nathanael-Huaman/gentle-odd/main/in
 Install a specific version or skip automatic `agy plugin enable`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Nathanael-Huaman/gentle-odd/main/install.sh | sh -s -- --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/Nathanael-Huaman/gentle-odd/main/install.sh | sh -s -- --version v1.5.5
 curl -fsSL https://raw.githubusercontent.com/Nathanael-Huaman/gentle-odd/main/install.sh | sh -s -- --no-enable
 ```
 
@@ -53,11 +53,11 @@ The installer:
 ```bash
 # Open interactive TUI control panel (Overview & Modes, Role Models, RDD & Status)
 gentle-odd
-gentle-odd ui [--cwd <repo>] [--snapshot]
+gentle-odd [ui|tui] [--cwd <repo>] [--snapshot]
 
 # Live right-hand terminal sidebar, split pane launcher, and agy statusLine bridge
-gentle-odd sidebar [--cwd <repo>] [--width 50] [--snapshot] [--json] [--no-color]
-gentle-odd split [--cwd <repo>] [--width 50] [--print-only] [--no-color]
+gentle-odd sidebar|hud [--cwd <repo>] [--width <38-64>] [--snapshot] [--json] [--no-color] [--refresh <ms>]
+gentle-odd split [--cwd <repo>] [--width <38-64>] [--print-only] [--no-color]
 gentle-odd statusline [--cwd <repo>] [--json] [--no-color]
 # TUI gestures:
 # - Modes tab: Enter/←→ adjust the focused setting; c/d duplicate the active profile,
@@ -68,26 +68,29 @@ gentle-odd statusline [--cwd <repo>] [--json] [--no-color]
 #   selected fallback up/down, x removes it, X clears the whole chain.
 
 # Orchestrator mode & per-role model profiles
-gentle-odd profile list
-gentle-odd profile show [--cwd <repo>]
-gentle-odd profile mode status|set organic|full-delegation [--scope profile|repo]
-gentle-odd profile set-role gentle-ai-explore --model gemini-4-carbon-low --effort low
-gentle-odd profile pin <name> --cwd <repo>
-gentle-odd profile create <name> [--mode organic|full-delegation]
-gentle-odd profile duplicate <from> <to>
-gentle-odd profile rename <from> <to> [--cwd <repo>]   # moves Active + Workflow; updates a repo pin naming <from>
-gentle-odd profile delete <name> [--cwd <repo>]        # refuses the last profile; clears a repo pin naming <name>
-gentle-odd profile export <name> [--out <file>]        # single-profile JSON payload (kind gentle-odd.agent_model_profile)
-gentle-odd profile import --in <file> [--name <override>] [--force]
+gentle-odd profile list [--pretty|--json]
+gentle-odd profile show [--cwd <repo>] [--pretty|--json]
+gentle-odd profile use <name> [--pretty|--json]
+gentle-odd profile mode status [--cwd <repo>] [--pretty|--json]
+gentle-odd profile mode set <organic|full-delegation> [--scope profile|repo] [--cwd <repo>] [--pretty|--json]
+gentle-odd profile set-role <role> [--model <id>] [--effort <level>] [--fallback <m1,m2>] [--profile <name>] [--pretty|--json]
+gentle-odd profile pin <name> --cwd <repo> [--pretty|--json]
+gentle-odd profile unpin [--cwd <repo>] [--pretty|--json]
+gentle-odd profile create <name> [--mode organic|full-delegation] [--pretty|--json]
+gentle-odd profile duplicate <from> <to> [--pretty|--json]
+gentle-odd profile rename <from> <to> [--cwd <repo>] [--pretty|--json]   # moves Active + Workflow; updates a repo pin naming <from>
+gentle-odd profile delete <name> [--cwd <repo>] [--pretty|--json]        # refuses the last profile; clears a repo pin naming <name>
+gentle-odd profile export <name> [--out <file>] [--pretty|--json]        # single-profile JSON payload (kind gentle-odd.agent_model_profile)
+gentle-odd profile import --in <file> [--name <override>] [--force] [--pretty|--json]
 # Profile names are validated (1-64 chars, letters/digits/./_/- starting alphanumerically;
 # no path separators, control chars, or reserved names). Import validates kind/version,
 # role names, and efforts, and never clobbers an existing profile without --force.
 # profiles.json stays byte-compatible with earlier stores.
 
 # Per-role subagent dispatch via agy -p --model
-gentle-odd agent roles
-gentle-odd agent run --role gentle-ai-explore --cwd <repo> --prompt "..."
-gentle-odd agent run-parallel --spec tasks.json
+gentle-odd agent roles [--cwd <repo>] [--pretty|--json]
+gentle-odd agent run --role <role> [--cwd <repo>] (--prompt "..." | --prompt-file <path>) [--model <id>] [--effort <level>] [--json-schema <schema|file>] [--timeout <sec>] [--surface <path> ...] [--pretty|--json]
+gentle-odd agent run-parallel --spec tasks.json [--concurrency <n>] [--pretty|--json]
 # Role-scoped headless policy & diagnostics:
 # - Read-only roles (`gentle-ai-explore`, `review-*`, `jd-judge-*`): strictly `--sandbox`.
 # - Writers (`gentle-ai-worker`, `jd-fix-agent`) & `gentle-ai-verify`: always-on `--sandbox`
@@ -109,27 +112,25 @@ gentle-odd agent run-parallel --spec tasks.json
 #   other safety checks still apply.
 
 # Native Receipt-Driven Development (RDD)
-gentle-odd rdd backend status [--cwd <repo>] [--json]
-gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <repo>] [--json]
-gentle-odd rdd mode status|enable|disable [--scope global|repo]
-gentle-odd rdd status [--cwd <repo>]
-gentle-odd rdd assess --cwd <repo> [--base-ref <ref>] [--committed-only] [--json]
-gentle-odd rdd freeze --cwd <repo> --lenses review-risk,review-reliability --lenses-reason "..."
-gentle-odd rdd record-lens --cwd <repo> --lineage <id> --lens review-risk --input findings.json
-gentle-odd rdd record-lens --cwd <repo> --lineage <id> --role refuter --input findings.json
-gentle-odd rdd record-lens --cwd <repo> --lineage <id> --role targeted-validator --input findings.json
-gentle-odd rdd ack --cwd <repo> --lineage <id>
+gentle-odd rdd backend status [--cwd <repo>] [--pretty|--json]
+gentle-odd rdd backend set <auto|native|gentle-ai> [--scope repo|global] [--cwd <repo>] [--pretty|--json]
+gentle-odd rdd mode status|enable|disable [--scope global|repo] [--cwd <repo>] [--pretty|--json]
+gentle-odd rdd status [--cwd <repo>] [--lineage <id>] [--pretty|--json]
+gentle-odd rdd assess --cwd <repo> [--base-ref <ref>] [--committed-only] [--escalate-item <1-6> --escalate-reason "..."] [--pretty|--json]
+gentle-odd rdd freeze --cwd <repo> --lenses review-risk,review-reliability --lenses-reason "..." [--base-ref <ref>] [--committed-only] [--escalate-item <1-6> --escalate-reason "..."] [--pretty|--json]
+gentle-odd rdd record-lens --cwd <repo> --lineage <id> (--lens <lens> | --role <refuter|targeted-validator> [--request-hash <hash>]) --input findings.json [--pretty|--json]
+gentle-odd rdd ack --cwd <repo> --lineage <id> [--pretty|--json]
 # Explicit RDD maintenance (never auto-invoked; fail closed without required flags/support):
-gentle-odd rdd recover --cwd <repo> --lineage <id> --successor-lineage <id> --actor <who> --reason <why> --confirm
+gentle-odd rdd recover --cwd <repo> --lineage <id> --successor-lineage <id> --actor <who> --reason <why> --confirm [--expected-predecessor-revision <rev>] [--disposition <scope_changed|invalidated|escalated>] [--base-ref <ref> --committed-only]
 gentle-odd rdd reset --cwd <dir> --lineage <id> --actor <who> --reason <why> --confirm
-gentle-odd rdd abandon --cwd <dir> --lineage <id> --actor <who> --reason <operator_disposition|retired_schema> --confirm
+gentle-odd rdd abandon --cwd <dir> --lineage <id> --actor <who> --reason <operator_disposition|retired_schema> --confirm [--expected-revision <rev>] [--snapshot-identity <id>] [--captured-lens-results <csv>] [--findings-present]
 # `rdd status`, `rdd freeze`, and `rdd record-lens` surface `cost_forecast`, protocol
 # `forecast` (steps/horizon/action/reason_code), typed `stop` reasons with continuation
 # instructions, and pending `refuter` / `targeted-validator` capture slots.
 
 # Gentle Design MCP & Canvas Studio
 gentle-odd design mcp [--cwd <repo>]
-gentle-odd design serve [--cwd <repo>] [--slug <slug>] [--port <n>] [--no-open]
+gentle-odd design serve [--cwd <repo>] [--slug <slug>] [--port <n>] [--no-open] [slug]
 gentle-odd design list [--cwd <repo>] [--json]
 gentle-odd design status [--cwd <repo>]
 
@@ -157,6 +158,8 @@ Bridge Antigravity's native bottom status bar (`statusLine`) into `gentle-odd st
   }
 }
 ```
+
+Optional cost-estimation rate overrides for the sidebar (`MODEL USAGE`) can be placed at `~/.gemini/config/plugins/gentle-odd/.state/pricing.json` (or `$GENTLE_ODD_PRICING_FILE`), mapping normalized model names (or a `"models"` object) to `{"input_per_1m", "output_per_1m", "cache_read_per_1m"}`.
 
 ### CLI Output Formatting (`--pretty` / `--json`)
 
