@@ -252,8 +252,7 @@ func runWatch(cwd string, widthOverride int, color bool, interval time.Duration)
 		if !hasRendered || digest != lastDigest {
 			lastDigest = digest
 			hasRendered = true
-			rawFrame := strings.ReplaceAll(frame, "\n", "\r\n")
-			fmt.Print("\x1b[H\x1b[2J" + rawFrame)
+			fmt.Print("\x1b[H\x1b[2J" + formatWatchFrame(frame))
 		}
 	}
 
@@ -320,6 +319,10 @@ func resolveWatchWidth(override, termCols int) int {
 		return DefaultWidth
 	}
 	return ClampWidth(termCols)
+}
+
+func formatWatchFrame(frame string) string {
+	return strings.ReplaceAll(strings.TrimSuffix(frame, "\n"), "\n", "\r\n")
 }
 
 func frameDigest(frame string) uint64 {

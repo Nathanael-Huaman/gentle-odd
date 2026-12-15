@@ -489,10 +489,12 @@ func RecordStatusline(repoRoot, activeModel string, contextPct int) error {
 		if m := strings.TrimSpace(activeModel); m != "" {
 			st.Session.ActiveModel = m
 		}
-		if contextPct < -1 {
-			contextPct = -1
+		if contextPct >= 0 {
+			if contextPct > 100 {
+				contextPct = 100
+			}
+			st.Session.ContextPct = contextPct
 		}
-		st.Session.ContextPct = contextPct
 		st.Session.UpdatedAt = now
 	})
 }

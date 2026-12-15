@@ -372,13 +372,15 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) (mode, backend, backen
 		return mode, backend, backendVer, "no git", "", false, ""
 	}
 
-	if rep, err := rdd.Status(repoRoot, ""); err == nil && rep != nil && rep.LatestReceipt != nil {
+	rep, statusErr := rdd.Status(repoRoot, "")
+	if statusErr == nil && rep != nil && rep.LatestReceipt != nil {
 		lineage = rep.LatestReceipt.LineageID
 		status = rep.LatestReceipt.Status
 	}
 
 	committedOnly := gitSum.DirtyCount == 0
-	if ass, err := rdd.Assess(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: committedOnly}); err == nil && ass != nil {
+	ass, assessErr := rdd.Assess(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: committedOnly})
+	if assessErr == nil && ass != nil {
 		tier = ass.Tier
 		reviewDue = ass.ReviewDue
 		switch {
@@ -396,7 +398,11 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) (mode, backend, backen
 	}
 
 	if status == "" {
-		status = "up to date"
+		if statusErr != nil && assessErr != nil {
+			status = "unavailable"
+		} else {
+			status = "up to date"
+		}
 	}
 	return mode, backend, backendVer, status, lineage, reviewDue, tier
 }

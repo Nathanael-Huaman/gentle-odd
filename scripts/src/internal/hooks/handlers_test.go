@@ -2204,3 +2204,88 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 		t.Fatalf("expected Stop to preserve bg and reconcile running->done, got %+v", st.Jobs)
 	}
 }
+
+func TestHandleStopNonIdlePreservesWorkingAndRunningJobs(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv(runner.EnvChild, "")
+
+	repo := initHookRepo(t)
+	conv := "conv-nonidle-stop"
+
+	// Put session in working state with an active running job.
+	_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv}})
+	preOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			Name: "run_command",
+			Args: map[string]any{"CommandLine": "go test ./...", "toolSummary": "Active test run"},
+		},
+	})
+	if preOut.Decision != "allow" {
+		t.Fatalf("expected allow, got %+v", preOut)
+	}
+
+	// 1. ContinuationActive: true must preserve working state and running job.
+	stopCont := HandleStop(StopInput{
+		CommonInput:        CommonInput{Cwd: repo, ConversationID: conv},
+		TerminationReason:  "NO_TOOL_CALL",
+		ContinuationActive: true,
+	})
+	if stopCont.Decision != "stop" {
+		t.Fatalf("expected stop decision, got %+v", stopCont)
+	}
+	st, err := telemetry.LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.State != "working" {
+		t.Errorf("ContinuationActive=true prematurely set state to %q, want working", st.Session.State)
+	}
+	if len(st.Jobs) != 1 || st.Jobs[0].Status != "running" {
+		t.Errorf("ContinuationActive=true prematurely reconciled jobs: %+v", st.Jobs)
+	}
+
+	// 2. FullyIdle: false must preserve working state and running job.
+	notIdle := false
+	stopBusy := HandleStop(StopInput{
+		CommonInput:       CommonInput{Cwd: repo, ConversationID: conv},
+		TerminationReason: "NO_TOOL_CALL",
+		FullyIdle:         &notIdle,
+	})
+	if stopBusy.Decision != "stop" {
+		t.Fatalf("expected stop decision, got %+v", stopBusy)
+	}
+	st, err = telemetry.LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.State != "working" {
+		t.Errorf("FullyIdle=false prematurely set state to %q, want working", st.Session.State)
+	}
+	if len(st.Jobs) != 1 || st.Jobs[0].Status != "running" {
+		t.Errorf("FullyIdle=false prematurely reconciled jobs: %+v", st.Jobs)
+	}
+
+	// 3. Normal idle HandleStop sets idle and reconciles running job to done.
+	idle := true
+	stopIdle := HandleStop(StopInput{
+		CommonInput:        CommonInput{Cwd: repo, ConversationID: conv},
+		TerminationReason:  "NO_TOOL_CALL",
+		ContinuationActive: false,
+		FullyIdle:          &idle,
+	})
+	if stopIdle.Decision != "stop" {
+		t.Fatalf("expected stop decision, got %+v", stopIdle)
+	}
+	st, err = telemetry.LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.State != "idle" {
+		t.Errorf("normal idle Stop did not set state=idle, got %q", st.Session.State)
+	}
+	if len(st.Jobs) != 1 || st.Jobs[0].Status != "done" {
+		t.Errorf("normal idle Stop did not reconcile running job to done: %+v", st.Jobs)
+	}
+}

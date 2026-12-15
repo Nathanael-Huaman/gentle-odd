@@ -929,7 +929,7 @@ func HandleStop(in StopInput) StopOutput {
 		return StopOutput{Decision: "stop"}
 	}
 	recordStopTelemetry := func() {
-		if !isAnyChild(in.CommonInput) {
+		if !isAnyChild(in.CommonInput) && !in.ContinuationActive && (in.FullyIdle == nil || *in.FullyIdle) {
 			repoRoot := resolveTelemetryRepoRoot(resolveWorkingDir(in.CommonInput))
 			_ = telemetry.CompleteSessionStop(repoRoot, in.ConversationID)
 		}

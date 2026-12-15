@@ -114,6 +114,81 @@ func TestRecordStatuslinePreservesStateAndJobs(t *testing.T) {
 	}
 }
 
+func TestRecordStatuslinePreservesPriorContextPct(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+
+	if err := RecordStatusline(repo, "model-a", 42); err != nil {
+		t.Fatalf("RecordStatusline initial failed: %v", err)
+	}
+	if err := RecordStatusline(repo, "model-b", -1); err != nil {
+		t.Fatalf("RecordStatusline partial failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatalf("LoadRepoState failed: %v", err)
+	}
+	if st.Session.ContextPct != 42 {
+		t.Errorf("ContextPct = %d, want 42 preserved across partial update", st.Session.ContextPct)
+	}
+	if st.Session.ActiveModel != "model-b" {
+		t.Errorf("ActiveModel = %q, want model-b", st.Session.ActiveModel)
+	}
+
+	// Verify clamping 0..100 when contextPct >= 0.
+	if err := RecordStatusline(repo, "model-c", 150); err != nil {
+		t.Fatalf("RecordStatusline clamp failed: %v", err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatalf("LoadRepoState failed: %v", err)
+	}
+	if st.Session.ContextPct != 100 {
+		t.Errorf("ContextPct = %d, want 100 clamped", st.Session.ContextPct)
+	}
+}
+
+func TestCorruptLiveStateRecoversWith0600Permissions(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	path := RepoStatePath(repo)
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{corrupt json!!!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadRepoState(repo); err == nil {
+		t.Fatal("expected LoadRepoState to return error on corrupt JSON")
+	}
+
+	if err := UpdateSession(repo, func(s *SessionInfo) {
+		s.State = "working"
+		s.ConversationID = "recovered-conv"
+	}); err != nil {
+		t.Fatalf("UpdateSession recovery failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatalf("LoadRepoState after recovery failed: %v", err)
+	}
+	if st.Session.State != "working" || st.Session.ConversationID != "recovered-conv" || st.Session.ContextPct != -1 {
+		t.Fatalf("unexpected recovered session state: %+v", st.Session)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("recovered repo state file mode = %o, want 0600", info.Mode().Perm())
+	}
+}
+
 func TestPruneJobsAndAgents(t *testing.T) {
 	now := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
 	tOld := now.Add(-65 * time.Second)

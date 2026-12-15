@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/rdd"
 	"gentle-odd/internal/telemetry"
 )
 
@@ -571,6 +572,42 @@ func TestWatchKeyAndDigestHelpers(t *testing.T) {
 	}
 	if d1, d2 := frameDigest("abc"), frameDigest("abd"); d1 == d2 {
 		t.Fatalf("different frames should produce different digest")
+	}
+}
+
+func TestCollectRDDStatusUnavailableOnErrors(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	rdd.SetProbeHookForTest(func() rdd.ProbeResult {
+		return rdd.ProbeResult{
+			Binary:    filepath.Join(t.TempDir(), "missing-gentle-ai"),
+			Version:   "2.0.0",
+			Available: true,
+		}
+	})
+	t.Cleanup(func() {
+		rdd.SetProbeHookForTest(nil)
+	})
+
+	dir := t.TempDir()
+	_, _, _, status, _, _, _ := collectRDDStatus(dir, GitSummary{IsRepo: true})
+	if status != "unavailable" {
+		t.Fatalf("collectRDDStatus on errors = %q, want %q", status, "unavailable")
+	}
+}
+
+func TestWatchFrameOmitsTrailingNewlineAtExactHeight(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+
+	for _, color := range []bool{false, true} {
+		frame, _ := RenderFrame(snap, ViewState{Width: 50, Height: 14}, color)
+		got := formatWatchFrame(frame)
+		if seps := strings.Count(got, "\r\n"); seps != 13 {
+			t.Fatalf("color=%v: got %d CRLF separators, want 13\nframe=%q", color, seps, got)
+		}
+		if strings.HasSuffix(got, "\n") || strings.HasSuffix(got, "\r") {
+			t.Fatalf("color=%v: formatted watch frame must not end in CR or LF: %q", color, got)
+		}
 	}
 }
 

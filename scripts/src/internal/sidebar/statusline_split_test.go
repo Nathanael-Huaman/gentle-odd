@@ -461,3 +461,75 @@ func TestRunSplitCLI_TmuxExecArgsAndError(t *testing.T) {
 		t.Errorf("expected tmux stderr detail in error, got: %v", err)
 	}
 }
+
+func TestRunSplitCLI_EscapesTmuxFormatHashInCwd(t *testing.T) {
+	base := t.TempDir()
+	evilDir := filepath.Join(base, "proj-#(id)")
+	if err := os.MkdirAll(evilDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	absEvilDir, err := filepath.Abs(evilDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTmuxCwd := strings.ReplaceAll(absEvilDir, "#", "##")
+
+	origExec := splitExecFn
+	origSelf := splitExecutableFn
+	t.Cleanup(func() {
+		splitExecFn = origExec
+		splitExecutableFn = origSelf
+	})
+
+	var gotArgs []string
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		gotArgs = append([]string(nil), args...)
+		return nil, nil
+	}
+	splitExecutableFn = func() (string, error) {
+		return "/opt/bin/gentle-odd", nil
+	}
+
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,42,0")
+	var out bytes.Buffer
+	if err := RunSplitCLI([]string{"--cwd", evilDir, "--width", "50", "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI failed: %v", err)
+	}
+
+	wantArgs := []string{
+		"split-window", "-h", "-d", "-l", "50", "-c", wantTmuxCwd,
+		"/opt/bin/gentle-odd", "sidebar", "--cwd", absEvilDir, "--width", "50",
+	}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Fatalf("tmux args =\n  %#v\nwant:\n  %#v", gotArgs, wantArgs)
+	}
+}
+
+func TestRenderStatusline_SanitizesUnsafeFields(t *testing.T) {
+	data := StatuslineData{
+		Mode:       "organic\x1b[31m\nMODE2",
+		ShortModel: "opus\x1b]0;pwn\x07\r\nMODEL2",
+		ContextPct: 42,
+		Branch:     "feat/\x1b[2Jevil\x07\nBRANCH2",
+		RDDStatus:  "up\x1b]52;c;YQ==\x07\nSTATUS2",
+	}
+
+	for _, color := range []bool{false, true} {
+		out := renderStatusline(data, color)
+		if strings.ContainsAny(out, "\n\r\x07") {
+			t.Fatalf("control chars/newlines leaked into statusline (color=%v): %q", color, out)
+		}
+		if strings.Contains(out, "\x1b]0;") || strings.Contains(out, "\x1b]52;") || strings.Contains(out, "\x1b[2J") {
+			t.Fatalf("unsafe escape sequence leaked into statusline (color=%v): %q", color, out)
+		}
+		if !color && strings.Contains(out, "\x1b") {
+			t.Fatalf("unexpected ANSI escape in plain statusline: %q", out)
+		}
+		plain := cliout.StripANSI(out)
+		for _, expected := range []string{"organic", "opus", "42%", "feat/", "up"} {
+			if !strings.Contains(plain, expected) {
+				t.Errorf("sanitized statusline missing %q: %q", expected, plain)
+			}
+		}
+	}
+}

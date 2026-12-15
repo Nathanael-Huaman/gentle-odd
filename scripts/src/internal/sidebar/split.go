@@ -66,12 +66,13 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 
 	color := splitColorEnabled(*noColor, stdout)
 
+	tmuxCwd := strings.ReplaceAll(absCwd, "#", "##")
 	sidebarCmdDisplay := fmt.Sprintf("%s sidebar --cwd %s --width %s", shellQuote(selfBin), shellQuote(absCwd), widthStr)
-	tmuxCmdDisplay := fmt.Sprintf("tmux split-window -h -d -l %s -c %s %s", widthStr, shellQuote(absCwd), sidebarCmdDisplay)
+	tmuxCmdDisplay := fmt.Sprintf("tmux split-window -h -d -l %s -c %s %s", widthStr, shellQuote(tmuxCwd), sidebarCmdDisplay)
 
 	if !*printOnly && strings.TrimSpace(os.Getenv("TMUX")) != "" {
 		tmuxArgs := []string{
-			"split-window", "-h", "-d", "-l", widthStr, "-c", absCwd,
+			"split-window", "-h", "-d", "-l", widthStr, "-c", tmuxCwd,
 			selfBin, "sidebar", "--cwd", absCwd, "--width", widthStr,
 		}
 		out, execErr := splitExecFn("tmux", tmuxArgs...)
