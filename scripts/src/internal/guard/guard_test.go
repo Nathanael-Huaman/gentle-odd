@@ -129,6 +129,129 @@ func TestVerifierNodeScratchHardening(t *testing.T) {
 	}
 }
 
+func TestVerifierGoRunScratch(t *testing.T) {
+	scratch := t.TempDir()
+	repoRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(scratch, "cmd", "gentle-odd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scratch, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scratch, "helper.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoRoot, "cmd", "gentle-odd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repoRoot, filepath.Join(scratch, "repo-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(repoRoot, "main.go"), filepath.Join(scratch, "escape-main.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-outside-temp", filepath.Join(scratch, "dangling-link")); err != nil {
+		t.Fatal(err)
+	}
+	scratchAlias := filepath.Join(t.TempDir(), "link-to-repo")
+	if err := os.Symlink(repoRoot, scratchAlias); err != nil {
+		t.Fatal(err)
+	}
+	nestedRepo := filepath.Join(scratch, "nested-repo")
+	nestedRepoSub := filepath.Join(nestedRepo, "sub")
+	if err := os.MkdirAll(nestedRepoSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"package help", "go run ./cmd/gentle-odd --help"},
+		{"package subcommand and passthrough dash-dash", "go run ./cmd/gentle-odd start --print-only --no-color -- --resume sess1"},
+		{"race flag", "go run -race ./cmd/gentle-odd --version"},
+		{"mod readonly", "go run -mod=readonly ./main.go"},
+		{"mod vendor space", "go run -mod vendor ./main.go"},
+		{"v and trimpath and tags", "go run -v -trimpath -tags foo,bar ./cmd/gentle-odd --help"},
+		{"dot target", "go run . --help"},
+		{"bare local go file", "go run main.go --help"},
+		{"multiple local go files", "go run ./main.go helper.go"},
+		{"go file with post-target dash-dash", "go run ./main.go -- ../outside.go"},
+	}
+	for _, tc := range allowed {
+		t.Run("allowed/"+tc.name, func(t *testing.T) {
+			if reason, blocked := CheckChildShellMutationForRole(tc.cmd, repoRoot, true, nil, "gentle-ai-verify", scratch); blocked {
+				t.Errorf("expected allowed for gentle-ai-verify in scratch, got blocked (%s): %s", reason, tc.cmd)
+			}
+		})
+	}
+
+	blocked := []struct {
+		name string
+		cmd  string
+		cwd  string
+		root string
+	}{
+		{"exec flag", "go run -exec /bin/sh ./main.go", scratch, repoRoot},
+		{"toolexec flag", "go run -toolexec evil ./main.go", scratch, repoRoot},
+		{"modfile flag", "go run -modfile evil.mod ./main.go", scratch, repoRoot},
+		{"overlay flag", "go run -overlay evil.json ./main.go", scratch, repoRoot},
+		{"output flag", "go run -o /tmp/out ./main.go", scratch, repoRoot},
+		{"pre-target -C flag", "go run -C /tmp ./main.go", scratch, repoRoot},
+		{"pre-subcommand -C flag", "go -C /tmp run ./main.go", scratch, repoRoot},
+		{"-a flag", "go run -a ./main.go", scratch, repoRoot},
+		{"pre-target dash-dash", "go run -- ./main.go", scratch, repoRoot},
+		{"mod=mod disallowed", "go run -mod=mod ./main.go", scratch, repoRoot},
+		{"missing target", "go run -race", scratch, repoRoot},
+		{"parent traversal", "go run ../escape/main.go", scratch, repoRoot},
+		{"nested parent traversal", "go run ./cmd/../../escape/main.go", scratch, repoRoot},
+		{"absolute path", "go run /tmp/abs.go", scratch, repoRoot},
+		{"remote module with version", "go run example.com/pkg@latest", scratch, repoRoot},
+		{"remote module without version", "go run example.com/pkg", scratch, repoRoot},
+		{"dynamic target", "go run ./cmd/$X", scratch, repoRoot},
+		{"dynamic post-target arg", "go run ./cmd/gentle-odd --flag=$X", scratch, repoRoot},
+		{"dollar quote post-target arg", "go run ./cmd/gentle-odd $'a\\nb'", scratch, repoRoot},
+		{"glob target", "go run ./cmd/*", scratch, repoRoot},
+		{"secondary go file traversal", "go run ./main.go ../escape.go", scratch, repoRoot},
+		{"go build disallowed", "go build ./cmd/gentle-odd", scratch, repoRoot},
+		{"go install disallowed", "go install ./cmd/gentle-odd", scratch, repoRoot},
+		{"symlink dir escaping to repoRoot", "go run ./repo-link/cmd/gentle-odd", scratch, repoRoot},
+		{"symlink file escaping to repoRoot", "go run ./escape-main.go", scratch, repoRoot},
+		{"dangling symlink", "go run ./dangling-link/main.go", scratch, repoRoot},
+		{"cwd is repoRoot", "go run ./cmd/gentle-odd --help", repoRoot, repoRoot},
+		{"cwd is symlink to repoRoot", "go run ./cmd/gentle-odd --help", scratchAlias, repoRoot},
+		{"cwd is nested repoRoot", "go run ./cmd/gentle-odd --help", nestedRepo, nestedRepo},
+		{"cwd is subdir of nested repoRoot", "go run ./cmd/gentle-odd --help", nestedRepoSub, nestedRepo},
+		{"cwd overlaps parent of repoRoot", "go run ./cmd/gentle-odd --help", scratch, nestedRepo},
+		{"cwd is os.TempDir", "go run ./main.go", os.TempDir(), repoRoot},
+		{"cwd is /tmp", "go run ./main.go", "/tmp", repoRoot},
+		{"empty repoRoot", "go run ./cmd/gentle-odd --help", scratch, ""},
+		{"empty cwd", "go run ./cmd/gentle-odd --help", "", repoRoot},
+	}
+	for _, tc := range blocked {
+		t.Run("blocked/"+tc.name, func(t *testing.T) {
+			if _, isBlocked := CheckChildShellMutationForRole(tc.cmd, tc.root, true, nil, "gentle-ai-verify", tc.cwd); !isBlocked {
+				t.Errorf("expected blocked for gentle-ai-verify: cmd=%q cwd=%q root=%q", tc.cmd, tc.cwd, tc.root)
+			}
+		})
+	}
+
+	otherRoles := []string{"gentle-ai-worker", "gentle-ai-explore", "review-risk", ""}
+	for _, role := range otherRoles {
+		t.Run("role/"+role, func(t *testing.T) {
+			if _, isBlocked := CheckChildShellMutationForRole("go run ./cmd/gentle-odd --help", repoRoot, true, nil, role, scratch); !isBlocked {
+				t.Errorf("expected go run blocked for role %q even in scratch", role)
+			}
+		})
+	}
+	if _, isBlocked := CheckChildShellMutation("go run ./cmd/gentle-odd --help", repoRoot, true, nil); !isBlocked {
+		t.Error("expected CheckChildShellMutation to block go run")
+	}
+}
+
 func TestRecognizeDestructiveCommands(t *testing.T) {
 	destructive := []struct {
 		cmd  string

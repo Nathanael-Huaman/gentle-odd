@@ -2325,7 +2325,13 @@ func checkChildCallExpr(call *syntax.CallExpr, role, cwd, repoRoot string) (stri
 	case "git":
 		return checkChildGitCommand(args)
 	case "go":
-		return checkChildGoCommand(args)
+		if reason, blocked := checkChildGoCommand(args); blocked {
+			if role == "gentle-ai-verify" && verifierGoRunScratch(args, cwd, repoRoot) {
+				return "", false
+			}
+			return reason, true
+		}
+		return "", false
 	case "node":
 		if reason, blocked := checkChildNodeCommand(args); blocked {
 			if role == "gentle-ai-verify" && verifierNodeScratch(args, cwd, repoRoot) {
@@ -3341,18 +3347,192 @@ func IsSafeTempCleanupForRepo(command, repoRoot, cwd string) bool {
 	return recursive && force && targets > 0
 }
 
-func verifierNodeScratch(args []parsedWord, cwd, repoRoot string) bool {
-	if !tempDescendant(cwd) { return false }
+func resolveVerifierScratch(cwd, repoRoot string, requireRepoRoot bool) (string, string, bool) {
+	if strings.TrimSpace(cwd) == "" || !tempDescendant(cwd) {
+		return "", "", false
+	}
 	resolvedCwd, err := filepath.EvalSymlinks(cwd)
-	if err != nil { return false }
+	if err != nil {
+		return "", "", false
+	}
+	resolvedCwd = filepath.Clean(resolvedCwd)
 	info, err := os.Stat(resolvedCwd)
-	if err != nil || !info.IsDir() { return false }
+	if err != nil || !info.IsDir() {
+		return "", "", false
+	}
 	var resolvedRepoRoot string
 	if strings.TrimSpace(repoRoot) != "" && filepath.IsAbs(repoRoot) {
-		if root, err := resolveDeepestSymlink(repoRoot); err == nil {
-			resolvedRepoRoot = filepath.Clean(root)
-			if resolvedRepoRoot == resolvedCwd || strictDescendant(resolvedRepoRoot, resolvedCwd) { return false }
+		resolvedRepoRoot = resolveAbsForOverlap(repoRoot)
+		if resolvedRepoRoot == "" || pathsOverlap(resolvedRepoRoot, resolvedCwd) {
+			return "", "", false
 		}
+	} else if requireRepoRoot {
+		return "", "", false
+	}
+	return resolvedCwd, resolvedRepoRoot, true
+}
+
+func isSafeVerifierGoRunTarget(w parsedWord, resolvedCwd, resolvedRepoRoot string) bool {
+	if !literalSafePath(w) {
+		return false
+	}
+	target := w.value
+	if target == "" || strings.HasPrefix(target, "-") || filepath.IsAbs(target) {
+		return false
+	}
+	if strings.ContainsAny(target, "*?[]@\\") {
+		return false
+	}
+	isDot := target == "."
+	isDotSlash := strings.HasPrefix(target, "./")
+	isBareGoFile := !strings.ContainsRune(target, '/') && strings.HasSuffix(target, ".go") && len(target) > len(".go")
+	if !isDot && !isDotSlash && !isBareGoFile {
+		return false
+	}
+	for _, seg := range strings.Split(target, "/") {
+		if seg == "..." {
+			return false
+		}
+	}
+	candidate := filepath.Join(resolvedCwd, target)
+	cleaned := filepath.Clean(candidate)
+	if cleaned != resolvedCwd && !strictDescendant(resolvedCwd, cleaned) {
+		return false
+	}
+	resolvedTarget := resolveAbsForOverlap(candidate)
+	if resolvedTarget == "" {
+		return false
+	}
+	if resolvedTarget != resolvedCwd && !strictDescendant(resolvedCwd, resolvedTarget) {
+		return false
+	}
+	if pathsOverlap(resolvedRepoRoot, resolvedTarget) {
+		return false
+	}
+	if evaled, err := filepath.EvalSymlinks(candidate); err == nil {
+		evaled = filepath.Clean(evaled)
+		if evaled != resolvedCwd && !strictDescendant(resolvedCwd, evaled) {
+			return false
+		}
+		if pathsOverlap(resolvedRepoRoot, evaled) {
+			return false
+		}
+	}
+	return true
+}
+
+func verifierGoRunScratch(args []parsedWord, cwd, repoRoot string) bool {
+	resolvedCwd, resolvedRepoRoot, ok := resolveVerifierScratch(cwd, repoRoot, true)
+	if !ok {
+		return false
+	}
+	if len(args) < 2 || args[0].value != "run" || !literalSafePath(args[0]) {
+		return false
+	}
+
+	boolFlags := map[string]bool{
+		"race":     true,
+		"v":        true,
+		"trimpath": true,
+	}
+
+	i := 1
+	targetIdx := -1
+	for i < len(args) {
+		a := args[i]
+		if a.hasDynamic || a.hasDollarQuote {
+			return false
+		}
+		if a.value == "--" || a.value == "-" {
+			return false
+		}
+		name, val, hasVal, isFlag, malformed := normalizeGoFlag(a.value)
+		if malformed {
+			return false
+		}
+		if !isFlag {
+			if !isSafeVerifierGoRunTarget(a, resolvedCwd, resolvedRepoRoot) {
+				return false
+			}
+			targetIdx = i
+			break
+		}
+		if name == "mod" {
+			modVal := val
+			if !hasVal {
+				if i+1 >= len(args) {
+					return false
+				}
+				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+					return false
+				}
+				modVal = args[i+1].value
+				i++
+			}
+			if modVal != "readonly" && modVal != "vendor" {
+				return false
+			}
+			i++
+			continue
+		}
+		if name == "tags" {
+			tagVal := val
+			if !hasVal {
+				if i+1 >= len(args) {
+					return false
+				}
+				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+					return false
+				}
+				tagVal = args[i+1].value
+				i++
+			}
+			if strings.TrimSpace(tagVal) == "" || strings.HasPrefix(tagVal, "-") {
+				return false
+			}
+			i++
+			continue
+		}
+		if boolFlags[name] {
+			if hasVal && val != "true" && val != "false" {
+				return false
+			}
+			i++
+			continue
+		}
+		return false
+	}
+	if targetIdx < 0 {
+		return false
+	}
+
+	inGoFileList := strings.HasSuffix(args[targetIdx].value, ".go")
+	for j := targetIdx + 1; j < len(args); j++ {
+		rest := args[j]
+		if rest.hasDynamic || rest.hasDollarQuote {
+			return false
+		}
+		if rest.value == "--" {
+			inGoFileList = false
+			continue
+		}
+		if inGoFileList {
+			if strings.HasSuffix(rest.value, ".go") && !strings.HasPrefix(rest.value, "-") {
+				if !isSafeVerifierGoRunTarget(rest, resolvedCwd, resolvedRepoRoot) {
+					return false
+				}
+				continue
+			}
+			inGoFileList = false
+		}
+	}
+	return true
+}
+
+func verifierNodeScratch(args []parsedWord, cwd, repoRoot string) bool {
+	resolvedCwd, resolvedRepoRoot, ok := resolveVerifierScratch(cwd, repoRoot, false)
+	if !ok {
+		return false
 	}
 	for i, a := range args {
 		if !literalSafePath(a) { return false }
