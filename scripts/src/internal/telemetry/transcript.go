@@ -18,6 +18,9 @@ const maxTranscriptLineBytes = 4 * 1024 * 1024
 var (
 	validConversationIDRe = regexp.MustCompile(`\A[A-Za-z0-9][A-Za-z0-9_-]{7,63}\z`)
 
+	brainUUIDSegmentRe = regexp.MustCompile(`(?:^|/)brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:/|$)`)
+	brainLogsUUIDRe    = regexp.MustCompile(`(?:^|/)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/\.system_generated/logs/transcript\.jsonl$`)
+
 	subagentIDPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`"conversation_?[Ii][Dd]"\s*:\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"`),
 		regexp.MustCompile(`\bconversation_?[Ii][Dd]\s*:\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b`),
@@ -232,11 +235,14 @@ func RecordSessionTranscript(repoRoot, conversationID, transcriptPath string) er
 		}
 	}
 	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+		prevID := st.Session.ConversationID
 		if id != "" {
 			st.Session.ConversationID = id
 		}
 		if cleanTP != "" {
 			st.Session.TranscriptPath = cleanTP
+		} else if id != "" && prevID != "" && id != prevID {
+			st.Session.TranscriptPath = ""
 		}
 		st.Session.UpdatedAt = now
 	})
@@ -476,6 +482,9 @@ func collectSyncCandidates(st *RepoLiveState) ([]syncCandidate, string) {
 		parentID = st.Session.ConversationID
 	}
 	explicitPath := strings.TrimSpace(st.Session.TranscriptPath)
+	if parentID != "" && explicitPath != "" && transcriptPathMismatchesConversation(explicitPath, parentID) {
+		explicitPath = ""
+	}
 	if parentID == "" && explicitPath != "" {
 		if extracted := ExtractSubagentConversationID(explicitPath); ValidConversationID(extracted) {
 			parentID = extracted
@@ -781,6 +790,43 @@ func readLineBounded(r *bufio.Reader, maxBytes int) (line []byte, complete bool,
 	}
 }
 
+func transcriptPathMismatchesConversation(explicitPath, convID string) bool {
+	if convID == "" || strings.TrimSpace(explicitPath) == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(strings.TrimSpace(explicitPath))
+	slashTarget := filepath.ToSlash(cleanTarget)
+	if m := brainUUIDSegmentRe.FindStringSubmatch(slashTarget); len(m) >= 2 {
+		if !strings.EqualFold(m[1], convID) {
+			return true
+		}
+	}
+	if m := brainLogsUUIDRe.FindStringSubmatch(slashTarget); len(m) >= 2 {
+		if !strings.EqualFold(m[1], convID) {
+			return true
+		}
+	}
+	cleanBrain := filepath.Clean(BrainDir())
+	if isWithinDir(cleanBrain, cleanTarget) {
+		if rel, err := filepath.Rel(cleanBrain, cleanTarget); err == nil {
+			first := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
+			if ValidConversationID(first) && first != convID {
+				return true
+			}
+		}
+	} else if resolvedBrain, errB := evalSymlinksWithMissing(cleanBrain); errB == nil {
+		if resolvedTarget, errT := evalSymlinksWithMissing(cleanTarget); errT == nil && isWithinDir(resolvedBrain, resolvedTarget) {
+			if rel, err := filepath.Rel(resolvedBrain, resolvedTarget); err == nil {
+				first := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
+				if ValidConversationID(first) && first != convID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isNativeSubagentResultLine(line transcriptLine) bool {
 	if line.Type == "PLANNER_RESPONSE" || line.Type == "USER_INPUT" || line.Type == "SYSTEM_MESSAGE" {
 		return false
@@ -792,15 +838,7 @@ func isNativeSubagentResultLine(line transcriptLine) bool {
 	if strings.Contains(line.Content, "Command exited with code") || strings.Contains(line.Content, "Command output:") {
 		return false
 	}
-	lower := strings.ToLower(line.Content)
-	if strings.Contains(lower, "created the following subagent") ||
-		strings.Contains(lower, "invoke_subagent") ||
-		strings.Contains(line.Content, "conversation://") {
-		return true
-	}
-	return strings.Contains(lower, "subagent") &&
-		strings.Contains(line.Content, ".system_generated") &&
-		strings.Contains(line.Content, "transcript.jsonl")
+	return strings.Contains(strings.ToLower(line.Content), "created the following subagent")
 }
 
 func applyCandidateSyncResult(st *RepoLiveState, res candidateSyncResult, now time.Time) {

@@ -546,8 +546,13 @@ func updateRepoState(repoRoot string, fn func(st *RepoLiveState, now time.Time))
 // UpdateSession atomically updates Session fields for repoRoot.
 func UpdateSession(repoRoot string, fn func(*SessionInfo)) error {
 	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+		prevID := st.Session.ConversationID
+		prevPath := st.Session.TranscriptPath
 		if fn != nil {
 			fn(&st.Session)
+		}
+		if prevID != "" && st.Session.ConversationID != "" && st.Session.ConversationID != prevID && st.Session.TranscriptPath == prevPath {
+			st.Session.TranscriptPath = ""
 		}
 		st.Session.UpdatedAt = now
 	})

@@ -518,7 +518,7 @@ func TestSyncSessionTranscriptsModelSwitchMalformedLineAndPreservesActiveModel(t
 		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
 		`{not-valid-json`,
 		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"claude-sonnet-5-5-high","input_tokens":80,"output_tokens":30,"cache_read_tokens":120}`,
-		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","content":"subagent done: conversation://%s and self conversation://%s"}`, subID, parentID),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","content":"Created the following subagent: conversation://%s and self conversation://%s"}`, subID, parentID),
 	)
 	writeTranscriptLines(t, brainTranscriptPath(brain, subID),
 		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-flash","input_tokens":50,"output_tokens":10,"cache_read_tokens":100}`,
@@ -740,5 +740,207 @@ func TestSyncSessionTranscriptsDeduplicatesPreToolUseNativeAgent(t *testing.T) {
 	}
 	if ag.Usage.InputTokens != 200 || ag.Usage.OutputTokens != 40 || ag.Usage.CacheReadTokens != 600 {
 		t.Errorf("unexpected agent usage: %+v", ag.Usage)
+	}
+}
+
+func TestSyncSessionTranscriptsConversationSwitchClearsStaleTranscriptPath(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convA := "aaaaaaaa-1111-2222-3333-444444444444"
+	convB := "bbbbbbbb-1111-2222-3333-444444444444"
+	convC := "cccccccc-1111-2222-3333-444444444444"
+
+	pathA := brainTranscriptPath(brain, convA)
+	pathB := brainTranscriptPath(brain, convB)
+	pathC := brainTranscriptPath(brain, convC)
+
+	writeTranscriptLines(t, pathA,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"model-a","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
+	)
+	writeTranscriptLines(t, pathB,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"model-b","input_tokens":300,"output_tokens":40,"cache_read_tokens":600}`,
+	)
+	writeTranscriptLines(t, pathC,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"model-c","input_tokens":500,"output_tokens":60,"cache_read_tokens":1000}`,
+	)
+
+	// Start in conversation A with explicit TranscriptPath A.
+	if err := RecordSessionTranscript(repo, convA, pathA); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch to conversation B via RecordSessionTranscript with empty transcriptPath.
+	if err := RecordSessionTranscript(repo, convB, ""); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ConversationID != convB {
+		t.Fatalf("ConversationID = %q, want %q", st.Session.ConversationID, convB)
+	}
+	if st.Session.TranscriptPath != "" {
+		t.Fatalf("expected stale TranscriptPath cleared on RecordSessionTranscript switch, got %q", st.Session.TranscriptPath)
+	}
+
+	// Append a new step to convA's transcript; syncing convB must NOT read pathA or double-count model-a.
+	fA, err := os.OpenFile(pathA, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fA.WriteString(`{"step_index":1,"type":"PLANNER_RESPONSE","model":"model-a","input_tokens":999,"output_tokens":999}` + "\n"); err != nil {
+		fA.Close()
+		t.Fatal(err)
+	}
+	fA.Close()
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mA := st.Models["model-a"]; mA.Runs != 1 || mA.Usage.InputTokens != 100 {
+		t.Errorf("model-a must not be re-read or double-counted after switch to convB: %+v", mA)
+	}
+	if mB := st.Models["model-b"]; mB.Runs != 1 || mB.Usage.InputTokens != 300 || mB.Usage.OutputTokens != 40 || mB.Usage.CacheReadTokens != 600 {
+		t.Errorf("expected convB model-b usage recorded, got %+v", mB)
+	}
+
+	// Set explicit pathB for convB, then switch to convC via UpdateSession without modifying TranscriptPath.
+	if err := RecordSessionTranscript(repo, convB, pathB); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSession(repo, func(s *SessionInfo) {
+		s.ConversationID = convC
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ConversationID != convC {
+		t.Fatalf("ConversationID = %q, want %q", st.Session.ConversationID, convC)
+	}
+	if st.Session.TranscriptPath != "" {
+		t.Fatalf("expected stale TranscriptPath cleared on UpdateSession switch, got %q", st.Session.TranscriptPath)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mB := st.Models["model-b"]; mB.Runs != 1 || mB.Usage.InputTokens != 300 {
+		t.Errorf("model-b must not be double-counted after switch to convC: %+v", mB)
+	}
+	if mC := st.Models["model-c"]; mC.Runs != 1 || mC.Usage.InputTokens != 500 {
+		t.Errorf("expected convC model-c usage recorded, got %+v", mC)
+	}
+
+	// Defense-in-depth: collectSyncCandidates ignores a mismatched /brain/<other-uuid>/ explicit path.
+	mismatchedBrainPath := "/Users/x/.gemini/antigravity-cli/brain/" + convA + "/.system_generated/logs/transcript.jsonl"
+	cands, parentID := collectSyncCandidates(&RepoLiveState{
+		Session: SessionInfo{
+			ConversationID: convC,
+			TranscriptPath: mismatchedBrainPath,
+		},
+	})
+	if parentID != convC || len(cands) != 1 || cands[0].explicitPath != "" {
+		t.Errorf("expected mismatched /brain/<other-uuid>/ explicitPath ignored, got parentID=%q cands=%+v", parentID, cands)
+	}
+
+	// Defense-in-depth end-to-end: even if state on disk had stale TranscriptPath=pathA with ConversationID=convC,
+	// SyncSessionTranscripts derives pathC instead of reading pathA.
+	if err := UpdateSession(repo, func(s *SessionInfo) {
+		s.TranscriptPath = pathA
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fC, err := os.OpenFile(pathC, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fC.WriteString(`{"step_index":1,"type":"PLANNER_RESPONSE","model":"model-c","input_tokens":50,"output_tokens":10,"cache_read_tokens":100}` + "\n"); err != nil {
+		fC.Close()
+		t.Fatal(err)
+	}
+	fC.Close()
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mA := st.Models["model-a"]; mA.Runs != 1 || mA.Usage.InputTokens != 100 {
+		t.Errorf("stale pathA must not be read when ConversationID=convC, got model-a=%+v", mA)
+	}
+	if mC := st.Models["model-c"]; mC.Runs != 1 || mC.Usage.InputTokens != 550 {
+		t.Errorf("expected convC step 1 read via derived path, got model-c=%+v", mC)
+	}
+}
+
+func TestSyncSessionTranscriptsIgnoresReadFileSubagentMentions(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "dddddddd-1111-2222-3333-444444444444"
+	unrelatedID1 := "eeeeeeee-1111-2222-3333-444444444444"
+	unrelatedID2 := "ffffffff-1111-2222-3333-444444444444"
+	realSubID := "11111111-aaaa-bbbb-cccc-444444444444"
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, parentID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","content":"Showing lines 1-10 of transcript.jsonl\ninvoke_subagent docs: conversation://%s"}`, unrelatedID1),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","content":"Showing lines 1-5 of notes.md\nMentioned subagent invoke_subagent at brain/%s/.system_generated/logs/transcript.jsonl"}`, unrelatedID2),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","content":"Created the following subagent: conversationId: %s"}`, realSubID),
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, unrelatedID1),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"phantom-model-1","input_tokens":5000,"output_tokens":500}`,
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, unrelatedID2),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"phantom-model-2","input_tokens":6000,"output_tokens":600}`,
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, realSubID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":80,"output_tokens":15,"cache_read_tokens":160}`,
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Models["phantom-model-1"]; ok {
+		t.Error("read_file output with invoke_subagent + conversation:// MUST NOT credit phantom-model-1")
+	}
+	if _, ok := st.Models["phantom-model-2"]; ok {
+		t.Error("read_file output with invoke_subagent + brain/.../transcript.jsonl MUST NOT credit phantom-model-2")
+	}
+	if _, ok := st.TranscriptCursors[unrelatedID1]; ok {
+		t.Error("unrelatedID1 MUST NOT have a transcript cursor")
+	}
+	if _, ok := st.TranscriptCursors[unrelatedID2]; ok {
+		t.Error("unrelatedID2 MUST NOT have a transcript cursor")
+	}
+	if len(st.Agents) != 1 || st.Agents[0].ConversationID != realSubID {
+		t.Errorf("expected only realSubID (%s) in Agents, got %+v", realSubID, st.Agents)
+	}
+	if m := st.Models["gemini-4-flash"]; m.Runs != 1 || m.Usage.InputTokens != 80 {
+		t.Errorf("expected real subagent model usage, got %+v", m)
+	}
+	if m := st.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 100 {
+		t.Errorf("expected parent model usage, got %+v", m)
 	}
 }
