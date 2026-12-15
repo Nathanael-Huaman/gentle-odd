@@ -167,17 +167,6 @@ func validateExplicitTranscriptSyntax(rawPath string) (string, error) {
 	return clean, nil
 }
 
-func isSystemGeneratedLogsFile(p, base string) bool {
-	if filepath.Base(p) != base {
-		return false
-	}
-	logsDir := filepath.Dir(p)
-	if filepath.Base(logsDir) != "logs" {
-		return false
-	}
-	return filepath.Base(filepath.Dir(logsDir)) == ".system_generated"
-}
-
 func isTranscriptVariantBase(base string) bool {
 	return base == "transcript.jsonl" || base == "transcript_full.jsonl"
 }
@@ -227,23 +216,7 @@ func transcriptPathFor(conversationID, explicitPath string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if isSystemGeneratedLogsFile(clean, "transcript_full.jsonl") {
-			sibling := filepath.Join(filepath.Dir(clean), "transcript.jsonl")
-			if sibResolved, sibErr := validateExplicitRegularTranscript(sibling); sibErr == nil {
-				return sibResolved, nil
-			}
-		}
-		resolved, err := validateExplicitRegularTranscript(clean)
-		if err != nil {
-			return "", err
-		}
-		if isSystemGeneratedLogsFile(resolved, "transcript_full.jsonl") {
-			sibling := filepath.Join(filepath.Dir(resolved), "transcript.jsonl")
-			if sibResolved, sibErr := validateExplicitRegularTranscript(sibling); sibErr == nil {
-				return sibResolved, nil
-			}
-		}
-		return resolved, nil
+		return validateExplicitRegularTranscript(clean)
 	}
 
 	if !ValidConversationID(conversationID) {

@@ -1325,7 +1325,8 @@ func TestSyncSessionTranscriptsCanonicalizesAndFlipsTranscriptFull(t *testing.T)
 		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"extra":"verbose"}`,
 	)
 
-	// When explicit path points to transcript_full.jsonl and sibling transcript.jsonl exists, prefer canonical sibling.
+	// When explicit path points to transcript_full.jsonl (even when sibling transcript.jsonl exists),
+	// keep cur.Path pointing to transcript_full.jsonl so older running binaries never see a path mismatch.
 	if err := RecordSessionTranscript(repo, convID1, fullPath1); err != nil {
 		t.Fatal(err)
 	}
@@ -1337,18 +1338,22 @@ func TestSyncSessionTranscriptsCanonicalizesAndFlipsTranscriptFull(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolvedCanon1, err := filepath.EvalSymlinks(canonPath1)
+	resolvedFull1, err := filepath.EvalSymlinks(fullPath1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cur := st.TranscriptCursors[convID1]; cur.Path != resolvedCanon1 {
-		t.Errorf("expected canonical sibling cursor path %q, got %q", resolvedCanon1, cur.Path)
+	if st.Session.TranscriptPath != fullPath1 {
+		t.Errorf("expected Session.TranscriptPath preserved as %q, got %q", fullPath1, st.Session.TranscriptPath)
+	}
+	if cur := st.TranscriptCursors[convID1]; cur.Path != resolvedFull1 || cur.LastStepIndex != 0 {
+		t.Errorf("expected explicit transcript_full.jsonl cursor path %q (lastStep=0), got %+v", resolvedFull1, cur)
 	}
 	if m := st.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 100 {
 		t.Errorf("expected 100 input tokens and Runs=1, got %+v", m)
 	}
 
-	// Flip between transcript_full.jsonl and transcript.jsonl for the same conversation without double-counting.
+	// Flip from explicit transcript_full.jsonl -> cleared TranscriptPath (transcript.jsonl) -> explicit transcript_full.jsonl
+	// without resetting LastStepIndex or double-counting tokens.
 	repo2, brain2 := setupTranscriptEnv(t)
 	convID2 := "b2222222-1111-2222-3333-444444444444"
 	canonPath2 := brainTranscriptPath(brain2, convID2)
@@ -1365,33 +1370,45 @@ func TestSyncSessionTranscriptsCanonicalizesAndFlipsTranscriptFull(t *testing.T)
 		t.Fatalf("SyncSessionTranscripts on fullPath2 failed: %v", err)
 	}
 
-	// Now sibling transcript.jsonl appears with steps 0, 1 plus new step 2.
+	// Sibling transcript.jsonl exists with steps 0, 1 plus new step 2; clear Session.TranscriptPath so SyncSessionTranscripts falls back to transcript.jsonl.
 	writeTranscriptLines(t, canonPath2,
 		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
 		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":200,"output_tokens":30,"cache_read_tokens":400}`,
 		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":50,"output_tokens":10,"cache_read_tokens":100}`,
 	)
+	if err := UpdateSession(repo2, func(s *SessionInfo) {
+		s.TranscriptPath = ""
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := SyncSessionTranscripts(repo2); err != nil {
-		t.Fatalf("SyncSessionTranscripts after canonPath2 created failed: %v", err)
+		t.Fatalf("SyncSessionTranscripts after clearing TranscriptPath failed: %v", err)
 	}
 	st2, err := LoadRepoState(repo2)
 	if err != nil {
 		t.Fatal(err)
 	}
+	resolvedCanon2, err := filepath.EvalSymlinks(canonPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur := st2.TranscriptCursors[convID2]; cur.Path != resolvedCanon2 || cur.LastStepIndex != 2 {
+		t.Fatalf("expected fallback cursor %q with LastStepIndex=2, got %+v", resolvedCanon2, cur)
+	}
 	if m := st2.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 350 || m.Usage.OutputTokens != 60 || m.Usage.CacheReadTokens != 700 {
 		t.Fatalf("flip full->canon double-counted or missed step 2: %+v", m)
 	}
 
-	// Flip back canon->full (remove transcript.jsonl, add step 3 to transcript_full.jsonl).
-	if err := os.Remove(canonPath2); err != nil {
-		t.Fatal(err)
-	}
+	// Flip back canon->full while sibling transcript.jsonl still exists: append step 3 to transcript_full.jsonl and restore explicit TranscriptPath.
 	writeTranscriptLines(t, fullPath2,
 		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"extra":"verbose-payload-0"}`,
 		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":200,"output_tokens":30,"cache_read_tokens":400,"extra":"verbose-payload-1"}`,
 		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":50,"output_tokens":10,"cache_read_tokens":100,"extra":"verbose-payload-2"}`,
 		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":75,"output_tokens":15,"cache_read_tokens":150,"extra":"verbose-payload-3"}`,
 	)
+	if err := RecordSessionTranscript(repo2, convID2, fullPath2); err != nil {
+		t.Fatal(err)
+	}
 	if err := SyncSessionTranscripts(repo2); err != nil {
 		t.Fatalf("SyncSessionTranscripts after flip back to fullPath2 failed: %v", err)
 	}
@@ -1399,27 +1416,42 @@ func TestSyncSessionTranscriptsCanonicalizesAndFlipsTranscriptFull(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	resolvedFull2, err := filepath.EvalSymlinks(fullPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur := st2.TranscriptCursors[convID2]; cur.Path != resolvedFull2 || cur.LastStepIndex != 3 {
+		t.Fatalf("expected flipped-back cursor %q with LastStepIndex=3, got %+v", resolvedFull2, cur)
+	}
 	if m := st2.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 425 || m.Usage.OutputTokens != 75 || m.Usage.CacheReadTokens != 850 {
 		t.Fatalf("flip canon->full double-counted or missed step 3: %+v", m)
 	}
 
-	// Unsafe sibling symlink transcript.jsonl escaping BrainDir must NOT be preferred over transcript_full.jsonl.
+	// Unsafe symlink escaping BrainDir must never be read even when explicit path points to it or fallback transcript.jsonl is a symlink.
 	outsideFile := filepath.Join(t.TempDir(), "escape.jsonl")
 	writeTranscriptLines(t, outsideFile,
 		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"evil-sibling-model","input_tokens":9999,"output_tokens":999}`,
 	)
+	if err := os.Remove(canonPath2); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(outsideFile, canonPath2); err != nil {
 		t.Fatal(err)
 	}
+	if err := UpdateSession(repo2, func(s *SessionInfo) {
+		s.TranscriptPath = ""
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := SyncSessionTranscripts(repo2); err != nil {
-		t.Fatalf("SyncSessionTranscripts with symlinked sibling failed: %v", err)
+		t.Fatalf("SyncSessionTranscripts with symlinked fallback failed: %v", err)
 	}
 	st2, err = LoadRepoState(repo2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := st2.Models["evil-sibling-model"]; ok {
-		t.Fatalf("escaping sibling symlink must never be preferred or read")
+		t.Fatalf("escaping symlink must never be read")
 	}
 }
 
