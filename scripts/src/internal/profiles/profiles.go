@@ -578,6 +578,25 @@ func SyncRepoPinOnDelete(cwd, deletedName string) {
 	}
 }
 
+func parseFlagSet(fs *flag.FlagSet, args []string) (bool, error) {
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return true, nil
+	}
+	return false, err
+}
+
+func isHelpArg(s string) bool {
+	return s == "-h" || s == "--help"
+}
+
+func printProfileUsage() {
+	fmt.Println(`gentle-odd profile — Manage agent model profiles and orchestrator mode
+
+Usage:
+  gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role|duplicate|rename|delete|export|import> [flags]`)
+}
+
 // RunCLI handles `gentle-odd profile ...` subcommands.
 func RunCLI(args []string) error {
 	if len(args) == 0 {
@@ -587,10 +606,14 @@ func RunCLI(args []string) error {
 	rest := args[1:]
 
 	switch sub {
+	case "-h", "--help", "help":
+		printProfileUsage()
+		return nil
+
 	case "list":
 		fs := flag.NewFlagSet("profile list", flag.ContinueOnError)
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -620,7 +643,7 @@ func RunCLI(args []string) error {
 		fs := flag.NewFlagSet("profile show", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "workspace directory")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -648,6 +671,10 @@ func RunCLI(args []string) error {
 		if len(rest) == 0 {
 			return fmt.Errorf("usage: gentle-odd profile create <name> [--mode organic|full-delegation] [--pretty|--json]")
 		}
+		if isHelpArg(rest[0]) {
+			fmt.Println("usage: gentle-odd profile create <name> [--mode organic|full-delegation] [--pretty|--json]")
+			return nil
+		}
 		name := rest[0]
 		if !isValidProfileName(name) {
 			return fmt.Errorf("invalid profile name %q", name)
@@ -655,7 +682,7 @@ func RunCLI(args []string) error {
 		fs := flag.NewFlagSet("profile create", flag.ContinueOnError)
 		mode := fs.String("mode", ModeOrganic, "orchestrator mode")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest[1:]); err != nil {
+		if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -700,10 +727,14 @@ func RunCLI(args []string) error {
 		if len(rest) == 0 {
 			return fmt.Errorf("usage: gentle-odd profile use <name> [--pretty|--json]")
 		}
+		if isHelpArg(rest[0]) {
+			fmt.Println("usage: gentle-odd profile use <name> [--pretty|--json]")
+			return nil
+		}
 		name := rest[0]
 		fs := flag.NewFlagSet("profile use", flag.ContinueOnError)
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest[1:]); err != nil {
+		if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -734,11 +765,15 @@ func RunCLI(args []string) error {
 		if len(rest) == 0 {
 			return fmt.Errorf("usage: gentle-odd profile pin <name> [--cwd <dir>] [--pretty|--json]")
 		}
+		if isHelpArg(rest[0]) {
+			fmt.Println("usage: gentle-odd profile pin <name> [--cwd <dir>] [--pretty|--json]")
+			return nil
+		}
 		name := rest[0]
 		fs := flag.NewFlagSet("profile pin", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest[1:]); err != nil {
+		if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -774,7 +809,7 @@ func RunCLI(args []string) error {
 		fs := flag.NewFlagSet("profile unpin", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -805,6 +840,10 @@ func RunCLI(args []string) error {
 		if len(rest) == 0 {
 			return fmt.Errorf("usage: gentle-odd profile set-role <role> --model <id> [--effort <level>] [--fallback <m1,m2>] [--profile <name>] [--pretty|--json]")
 		}
+		if isHelpArg(rest[0]) {
+			fmt.Println("usage: gentle-odd profile set-role <role> --model <id> [--effort <level>] [--fallback <m1,m2>] [--profile <name>] [--pretty|--json]")
+			return nil
+		}
 		role := rest[0]
 		if !validRoleSet[role] {
 			return fmt.Errorf("unknown role %q (valid: %s)", role, strings.Join(ValidRoles, ", "))
@@ -815,7 +854,7 @@ func RunCLI(args []string) error {
 		fallback := fs.String("fallback", "", "comma-separated fallback model ids")
 		profileName := fs.String("profile", "", "target profile (default active)")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest[1:]); err != nil {
+		if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -869,13 +908,17 @@ func RunCLI(args []string) error {
 		return printJSON(map[string]any{"profile": targetProfile, "role": role, "routing": cur})
 
 	case "duplicate":
+		if len(rest) > 0 && (isHelpArg(rest[0]) || (len(rest) > 1 && isHelpArg(rest[1]))) {
+			fmt.Println("usage: gentle-odd profile duplicate <from> <to> [--pretty|--json]")
+			return nil
+		}
 		if len(rest) < 2 {
 			return fmt.Errorf("usage: gentle-odd profile duplicate <from> <to> [--pretty|--json]")
 		}
 		// Strict parsing BEFORE any mutation: no unexpected trailing args or flags.
 		fs := flag.NewFlagSet("profile duplicate", flag.ContinueOnError)
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest[2:]); err != nil {
+		if helped, err := parseFlagSet(fs, rest[2:]); helped || err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
@@ -906,6 +949,10 @@ func RunCLI(args []string) error {
 		return printJSON(map[string]any{"duplicated": rest[1], "from": rest[0]})
 
 	case "rename":
+		if len(rest) > 0 && (isHelpArg(rest[0]) || (len(rest) > 1 && isHelpArg(rest[1]))) {
+			fmt.Println("usage: gentle-odd profile rename <from> <to> [--cwd <dir>] [--pretty|--json]")
+			return nil
+		}
 		if len(rest) < 2 {
 			return fmt.Errorf("usage: gentle-odd profile rename <from> <to> [--cwd <dir>] [--pretty|--json]")
 		}
@@ -913,7 +960,7 @@ func RunCLI(args []string) error {
 		fs := flag.NewFlagSet("profile rename", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory (syncs its profile pin)")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest[2:]); err != nil {
+		if helped, err := parseFlagSet(fs, rest[2:]); helped || err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
@@ -949,11 +996,15 @@ func RunCLI(args []string) error {
 		if len(rest) == 0 {
 			return fmt.Errorf("usage: gentle-odd profile delete <name> [--cwd <dir>] [--pretty|--json]")
 		}
+		if isHelpArg(rest[0]) {
+			fmt.Println("usage: gentle-odd profile delete <name> [--cwd <dir>] [--pretty|--json]")
+			return nil
+		}
 		name := rest[0]
 		fs := flag.NewFlagSet("profile delete", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "repository directory (clears its pin if it names the profile)")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest[1:]); err != nil {
+		if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
@@ -988,11 +1039,15 @@ func RunCLI(args []string) error {
 		if len(rest) == 0 {
 			return fmt.Errorf("usage: gentle-odd profile export <name> [--out <file>] [--pretty|--json]")
 		}
+		if isHelpArg(rest[0]) {
+			fmt.Println("usage: gentle-odd profile export <name> [--out <file>] [--pretty|--json]")
+			return nil
+		}
 		name := rest[0]
 		fs := flag.NewFlagSet("profile export", flag.ContinueOnError)
 		outFile := fs.String("out", "", "write payload to file instead of stdout")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest[1:]); err != nil {
+		if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
@@ -1052,7 +1107,7 @@ func RunCLI(args []string) error {
 		nameOverride := fs.String("name", "", "import under this name instead of the payload name")
 		force := fs.Bool("force", false, "overwrite an existing profile with the same name")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
@@ -1125,12 +1180,16 @@ func RunCLI(args []string) error {
 }
 
 func runModeCLI(args []string) error {
+	if len(args) > 0 && (isHelpArg(args[0]) || args[0] == "help") {
+		fmt.Println("usage: gentle-odd profile mode <status|set> [flags]")
+		return nil
+	}
 	if len(args) == 0 || args[0] == "status" {
 		fs := flag.NewFlagSet("profile mode status", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "workspace directory")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if len(args) > 0 {
-			if err := fs.Parse(args[1:]); err != nil {
+			if helped, err := parseFlagSet(fs, args[1:]); helped || err != nil {
 				return err
 			}
 		}
@@ -1149,6 +1208,10 @@ func runModeCLI(args []string) error {
 		if len(args) < 2 {
 			return fmt.Errorf("usage: gentle-odd profile mode set <organic|full-delegation> [--scope profile|repo] [--cwd <dir>] [--pretty|--json]")
 		}
+		if isHelpArg(args[1]) {
+			fmt.Println("usage: gentle-odd profile mode set <organic|full-delegation> [--scope profile|repo] [--cwd <dir>] [--pretty|--json]")
+			return nil
+		}
 		mode := args[1]
 		if mode != ModeOrganic && mode != ModeFullDelegation {
 			return fmt.Errorf("invalid mode %q (use organic or full-delegation)", mode)
@@ -1157,7 +1220,7 @@ func runModeCLI(args []string) error {
 		scope := fs.String("scope", "profile", "scope: profile or repo")
 		cwd := fs.String("cwd", "", "workspace directory")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(args[2:]); err != nil {
+		if helped, err := parseFlagSet(fs, args[2:]); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)

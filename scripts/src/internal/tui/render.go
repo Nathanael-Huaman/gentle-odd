@@ -8,6 +8,9 @@ import (
 	"gentle-odd/internal/profiles"
 )
 
+// Version is the plugin release version displayed in the TUI header, synced from main.
+var Version = "1.5.5"
+
 const (
 	ansiReset = "\x1b[0m"
 	ansiBold  = "\x1b[1m"
@@ -115,7 +118,11 @@ func (a *App) Render() string {
 	var b strings.Builder
 
 	// Top Header Card
-	b.WriteString(boxTop(ansiPink+ansiBold+"gentle-odd v1.7.0"+ansiReset+ansiDim+" · ODD Control Panel"+ansiReset, w))
+	ver := strings.TrimSpace(Version)
+	if ver == "" {
+		ver = "1.5.5"
+	}
+	b.WriteString(boxTop(ansiPink+ansiBold+"gentle-odd v"+ver+ansiReset+ansiDim+" · ODD Control Panel"+ansiReset, w))
 	b.WriteString(boxLine(ansiDim+"Workspace: "+ansiReset+truncatePlain(a.Cwd, w-16), w))
 
 	modeColor := ansiGreen

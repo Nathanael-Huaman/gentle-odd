@@ -3,6 +3,7 @@ package sidebar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -35,6 +36,9 @@ func RunCLI(args []string) error {
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	refreshMS := fs.Int("refresh", defaultRefreshMS, "watch refresh interval in milliseconds")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -87,6 +88,9 @@ func RunCLI(args []string) error {
 	cwd := fs.String("cwd", "", "workspace directory")
 	snapshot := fs.Bool("snapshot", false, "print a non-interactive status snapshot and exit")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	dir := strings.TrimSpace(*cwd)

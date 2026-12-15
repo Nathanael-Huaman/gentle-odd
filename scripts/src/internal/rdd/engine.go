@@ -2,6 +2,7 @@ package rdd
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -789,6 +790,14 @@ func Status(cwd, lineageID string) (*StatusReport, error) {
 	return rep, nil
 }
 
+func parseFlagSet(fs *flag.FlagSet, args []string) (bool, error) {
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return true, nil
+	}
+	return false, err
+}
+
 // RunCLI handles `gentle-odd rdd ...` subcommands.
 func RunCLI(args []string) error {
 	if len(args) == 0 {
@@ -812,12 +821,16 @@ func RunCLI(args []string) error {
 		return runBackendCLI(rest)
 
 	case "mode":
+		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
+			fmt.Println("usage: gentle-odd rdd mode <status|enable|disable> [--scope global|repo] [--cwd <dir>] [--pretty|--json]")
+			return nil
+		}
 		if len(rest) == 0 || rest[0] == "status" {
 			fs := flag.NewFlagSet("rdd mode status", flag.ContinueOnError)
 			cwd := fs.String("cwd", "", "repository directory")
 			prettyFlag := cliout.RegisterOutputFlags(fs)
 			if len(rest) > 0 {
-				if err := fs.Parse(rest[1:]); err != nil {
+				if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 					return err
 				}
 			}
@@ -840,7 +853,7 @@ func RunCLI(args []string) error {
 			scope := fs.String("scope", "repo", "scope: global or repo")
 			cwd := fs.String("cwd", "", "repository directory")
 			prettyFlag := cliout.RegisterOutputFlags(fs)
-			if err := fs.Parse(rest[1:]); err != nil {
+			if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 				return err
 			}
 			pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -868,7 +881,7 @@ func RunCLI(args []string) error {
 		cwd := fs.String("cwd", "", "repository directory")
 		lineage := fs.String("lineage", "", "optional lineage id")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -893,7 +906,7 @@ func RunCLI(args []string) error {
 		escItem := fs.Int("escalate-item", 0, "high-risk item 1-6 to escalate")
 		escReason := fs.String("escalate-reason", "", "one-line escalation reason")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -926,7 +939,7 @@ func RunCLI(args []string) error {
 		escItem := fs.Int("escalate-item", 0, "high-risk item 1-6 to escalate")
 		escReason := fs.String("escalate-reason", "", "one-line escalation reason")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -958,7 +971,7 @@ func RunCLI(args []string) error {
 		requestHash := fs.String("request-hash", "", "targeted-validator request hash (role slots)")
 		inputPath := fs.String("input", "", "path to compact-v2 JSON output file")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -1009,7 +1022,7 @@ func RunCLI(args []string) error {
 		cwd := fs.String("cwd", "", "repository directory")
 		lineage := fs.String("lineage", "", "lineage id")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -1063,7 +1076,7 @@ func runMaintenanceCLI(op string, rest []string) error {
 	default:
 		return fmt.Errorf("unknown rdd maintenance operation %q (use recover, reset, or abandon)", op)
 	}
-	if err := fs.Parse(rest); err != nil {
+	if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 		return err
 	}
 	pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -1163,7 +1176,7 @@ func runBackendCLI(rest []string) error {
 		if len(rest) > 0 && rest[0] == "status" {
 			parseArgs = rest[1:]
 		}
-		if err := fs.Parse(parseArgs); err != nil {
+		if helped, err := parseFlagSet(fs, parseArgs); helped || err != nil {
 			return err
 		}
 		if fs.NArg() > 0 {
@@ -1188,7 +1201,7 @@ func runBackendCLI(rest []string) error {
 		scope := fs.String("scope", "repo", "scope: repo or global")
 		cwd := fs.String("cwd", "", "repository directory")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest[1:]); err != nil {
+		if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 			return err
 		}
 		if fs.NArg() == 0 {
@@ -1209,7 +1222,7 @@ func runBackendCLI(rest []string) error {
 		backendVal := fs.Arg(0)
 		pretty := pretty1
 		if restTail := fs.Args()[1:]; len(restTail) > 0 {
-			if err := fs.Parse(restTail); err != nil {
+			if helped, err := parseFlagSet(fs, restTail); helped || err != nil {
 				return err
 			}
 			if fs.NArg() > 0 {

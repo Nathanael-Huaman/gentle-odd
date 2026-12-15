@@ -1,6 +1,7 @@
 package sidebar
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -38,6 +39,9 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 	printOnly := fs.Bool("print-only", false, "print copyable split commands instead of executing tmux")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 

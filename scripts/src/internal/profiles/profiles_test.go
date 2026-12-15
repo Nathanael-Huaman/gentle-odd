@@ -540,3 +540,30 @@ func TestProfileCLIOutputFormatting(t *testing.T) {
 		t.Fatalf("profile export --out --pretty unexpected: err=%v\n%s", err, prettyExport)
 	}
 }
+
+func TestProfileHelpExitsNil(t *testing.T) {
+	for _, args := range [][]string{
+		{"-h"},
+		{"--help"},
+		{"help"},
+		{"list", "--help"},
+		{"show", "--help"},
+		{"mode", "--help"},
+		{"mode", "status", "--help"},
+		{"mode", "set", "--help"},
+		{"create", "--help"},
+		{"use", "--help"},
+		{"pin", "--help"},
+		{"unpin", "--help"},
+		{"set-role", "--help"},
+		{"duplicate", "--help"},
+		{"rename", "--help"},
+		{"delete", "--help"},
+		{"export", "--help"},
+		{"import", "--help"},
+	} {
+		if err := RunCLI(args); err != nil {
+			t.Errorf("profiles.RunCLI(%v) returned %v, want nil", args, err)
+		}
+	}
+}

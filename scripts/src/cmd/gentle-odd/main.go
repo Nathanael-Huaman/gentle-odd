@@ -13,9 +13,10 @@ import (
 	"gentle-odd/internal/tui"
 )
 
-const version = "1.7.0"
+var version = "1.5.5"
 
 func main() {
+	tui.Version = version
 	if len(os.Args) < 2 {
 		// Default to interactive TUI when invoked with no arguments
 		if err := tui.RunCLI(nil); err != nil {

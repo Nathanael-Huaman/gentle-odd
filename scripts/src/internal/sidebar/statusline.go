@@ -3,6 +3,7 @@ package sidebar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -92,6 +93,9 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	jsonFlag := fs.Bool("json", false, "print structured statusline data as JSON")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 

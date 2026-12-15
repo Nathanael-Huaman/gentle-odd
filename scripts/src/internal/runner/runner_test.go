@@ -1078,3 +1078,18 @@ printf '{"status":"OK","response":"ok %s","denied_actions":[{"action":"command",
 	}
 }
 
+func TestRunnerHelpExitsNil(t *testing.T) {
+	for _, args := range [][]string{
+		{"-h"},
+		{"--help"},
+		{"help"},
+		{"roles", "--help"},
+		{"run", "--help"},
+		{"run-parallel", "--help"},
+	} {
+		if err := RunCLI(args); err != nil {
+			t.Errorf("runner.RunCLI(%v) returned %v, want nil", args, err)
+		}
+	}
+}
+

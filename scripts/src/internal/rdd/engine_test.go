@@ -1399,3 +1399,29 @@ func TestRDDCLIOutputFormatting(t *testing.T) {
 		t.Fatalf("StripANSI(coloredStatus) != plainStatusAfterAck\nCOLORED STRIPPED:\n%s\nPLAIN:\n%s", cliout.StripANSI(coloredStatus), plainStatusAfterAck)
 	}
 }
+
+func TestRDDHelpExitsNil(t *testing.T) {
+	for _, args := range [][]string{
+		{"-h"},
+		{"--help"},
+		{"help"},
+		{"mode", "--help"},
+		{"mode", "status", "--help"},
+		{"mode", "enable", "--help"},
+		{"backend", "--help"},
+		{"backend", "status", "--help"},
+		{"backend", "set", "--help"},
+		{"status", "--help"},
+		{"assess", "--help"},
+		{"freeze", "--help"},
+		{"record-lens", "--help"},
+		{"ack", "--help"},
+		{"recover", "--help"},
+		{"reset", "--help"},
+		{"abandon", "--help"},
+	} {
+		if err := RunCLI(args); err != nil {
+			t.Errorf("rdd.RunCLI(%v) returned %v, want nil", args, err)
+		}
+	}
+}

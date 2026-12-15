@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -733,6 +734,14 @@ func RunParallel(ctx context.Context, specs []TaskSpec, maxConcurrency int) ([]R
 	return results, firstErr
 }
 
+func parseFlagSet(fs *flag.FlagSet, args []string) (bool, error) {
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return true, nil
+	}
+	return false, err
+}
+
 // RunCLI handles `gentle-odd agent ...` subcommands.
 func RunCLI(args []string) error {
 	if len(args) == 0 {
@@ -750,7 +759,7 @@ func RunCLI(args []string) error {
 		fs := flag.NewFlagSet("agent roles", flag.ContinueOnError)
 		cwd := fs.String("cwd", "", "workspace directory")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -786,7 +795,7 @@ func RunCLI(args []string) error {
 		var surfaces stringList
 		fs.Var(&surfaces, "surface", "allowed edit surface (repeatable; required for writers)")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
@@ -817,7 +826,7 @@ func RunCLI(args []string) error {
 		specPath := fs.String("spec", "", "JSON file with array of task specs")
 		maxConc := fs.Int("concurrency", 4, "max concurrent children")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
-		if err := fs.Parse(rest); err != nil {
+		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)

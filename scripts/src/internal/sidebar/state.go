@@ -30,6 +30,7 @@ const (
 
 var (
 	specRefRe        = regexp.MustCompile(`(?i)^s\d+(?:\s*[,;/]\s*s\d+)*$`)
+	oddTaskIDRe      = regexp.MustCompile(`(?i)^t\d+(?:[.-]\d+)*$`)
 	engramHTTPClient = &http.Client{Timeout: engramTimeout}
 )
 
@@ -37,7 +38,7 @@ var (
 type TaskItem struct {
 	ID     string `json:"id"`
 	Title  string `json:"title"`
-	Status string `json:"status"` // "done", "in_progress", "pending"
+	Status string `json:"status"` // "done", "in_progress", "pending", "skipped", "failed"
 }
 
 // FeatureTasks holds the parsed tasks for the most recently updated feature task file.
@@ -588,16 +589,23 @@ func parseTasksMarkdown(raw string) []TaskItem {
 }
 
 func parseTaskLine(line string) (TaskItem, bool) {
+	var isCheckbox bool
 	var doneBox bool
 	var rest string
 
 	switch {
-	case strings.HasPrefix(line, "- [x] "), strings.HasPrefix(line, "- [X] "):
+	case strings.HasPrefix(line, "- [x] "), strings.HasPrefix(line, "- [X] "),
+		strings.HasPrefix(line, "* [x] "), strings.HasPrefix(line, "* [X] "):
+		isCheckbox = true
 		doneBox = true
 		rest = strings.TrimSpace(line[6:])
-	case strings.HasPrefix(line, "- [ ] "):
+	case strings.HasPrefix(line, "- [ ] "), strings.HasPrefix(line, "* [ ] "):
+		isCheckbox = true
 		doneBox = false
 		rest = strings.TrimSpace(line[6:])
+	case strings.HasPrefix(line, "- "), strings.HasPrefix(line, "* "):
+		isCheckbox = false
+		rest = strings.TrimSpace(line[2:])
 	default:
 		return TaskItem{}, false
 	}
@@ -613,20 +621,29 @@ func parseTaskLine(line string) (TaskItem, bool) {
 	}
 
 	id := strings.TrimRight(fields[0], ":.-")
-	inlineTitle := strings.TrimSpace(strings.TrimPrefix(firstSeg, fields[0]))
-	inlineTitle = strings.TrimLeft(inlineTitle, ":.- ")
+	if !isCheckbox && !oddTaskIDRe.MatchString(id) {
+		return TaskItem{}, false
+	}
+
+	afterID := strings.TrimSpace(strings.TrimPrefix(firstSeg, fields[0]))
+	inlineTitle, bracketStatus := parseTaskBracketHeader(afterID)
 
 	status := "pending"
 	if doneBox {
 		status = "done"
-	} else if strings.Contains(strings.ToLower(rest), "status: in_progress") || strings.Contains(strings.ToLower(rest), "status:in_progress") {
-		status = "in_progress"
+	} else if bracketStatus != "" {
+		status = bracketStatus
 	} else {
 		for _, seg := range segments[1:] {
-			low := strings.ToLower(strings.TrimSpace(seg))
-			if isInProgressMarker(low) {
-				status = "in_progress"
+			if st, ok := parseStatusMarker(seg); ok {
+				status = st
 				break
+			}
+		}
+		if status == "pending" {
+			lowRest := strings.ToLower(rest)
+			if strings.Contains(lowRest, "status: in_progress") || strings.Contains(lowRest, "status:in_progress") {
+				status = "in_progress"
 			}
 		}
 	}
@@ -653,11 +670,70 @@ func parseTaskLine(line string) (TaskItem, bool) {
 	}, true
 }
 
-func isInProgressMarker(low string) bool {
-	if low == "in_progress" || low == "in-progress" || low == "status: in_progress" || low == "status:in_progress" {
-		return true
+// parseTaskBracketHeader strips leading metadata/status bracket tags such as
+// `[S1, S2]`, `[delegated]`, `[inline]`, `[done]` and returns the clean title
+// plus any normalized status found in those leading brackets.
+func parseTaskBracketHeader(s string) (string, string) {
+	rem := strings.TrimSpace(s)
+	status := ""
+	for strings.HasPrefix(rem, "[") {
+		end := strings.IndexByte(rem, ']')
+		if end < 0 {
+			break
+		}
+		tag := strings.TrimSpace(rem[1:end])
+		after := strings.TrimSpace(rem[end+1:])
+		st, isSt := parseStatusMarker(tag)
+		if !isSt && !isMetadataSegment(tag) && !hasColonAfterBrackets(after) {
+			break
+		}
+		if isSt {
+			status = st
+		}
+		rem = after
 	}
-	return strings.HasPrefix(low, "in_progress ") || strings.HasPrefix(low, "in_progress(")
+	return strings.TrimLeft(rem, ":.- "), status
+}
+
+func hasColonAfterBrackets(s string) bool {
+	rem := strings.TrimSpace(s)
+	for strings.HasPrefix(rem, "[") {
+		end := strings.IndexByte(rem, ']')
+		if end < 0 {
+			return false
+		}
+		rem = strings.TrimSpace(rem[end+1:])
+	}
+	return strings.HasPrefix(rem, ":")
+}
+
+func parseStatusMarker(seg string) (string, bool) {
+	low := strings.ToLower(strings.TrimSpace(seg))
+	if low == "" {
+		return "", false
+	}
+	if strings.HasPrefix(low, "status:") {
+		low = strings.TrimSpace(strings.TrimPrefix(low, "status:"))
+	}
+	for _, cand := range []struct {
+		prefix string
+		status string
+	}{
+		{"done", "done"},
+		{"in_progress", "in_progress"},
+		{"in-progress", "in_progress"},
+		{"skipped", "skipped"},
+		{"failed", "failed"},
+		{"pending", "pending"},
+	} {
+		if low == cand.prefix ||
+			strings.HasPrefix(low, cand.prefix+"(") ||
+			strings.HasPrefix(low, cand.prefix+" (") ||
+			strings.HasPrefix(low, cand.prefix+":") {
+			return cand.status, true
+		}
+	}
+	return "", false
 }
 
 func isMetadataSegment(seg string) bool {
@@ -668,13 +744,18 @@ func isMetadataSegment(seg string) bool {
 	if specRefRe.MatchString(low) {
 		return true
 	}
+	if _, ok := parseStatusMarker(low); ok {
+		return true
+	}
 	for _, prefix := range []string{
-		"inline", "delegated", "done", "in_progress", "in-progress",
-		"pending", "skipped", "failed", "status:", "route:",
+		"inline", "delegated", "status:", "route:",
 	} {
-		if low == prefix || strings.HasPrefix(low, prefix+" ") || strings.HasPrefix(low, prefix+"(") || strings.HasPrefix(low, prefix+":") {
+		if low == prefix ||
+			strings.HasPrefix(low, prefix+"(") ||
+			strings.HasPrefix(low, prefix+" (") ||
+			strings.HasPrefix(low, prefix+":") {
 			return true
 		}
 	}
-	return false
+	return strings.HasPrefix(low, "status:") || strings.HasPrefix(low, "route:")
 }
