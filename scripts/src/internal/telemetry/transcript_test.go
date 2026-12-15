@@ -1281,9 +1281,9 @@ func TestSyncSessionTranscriptsParallelToolCallsRejectsSpoofWithoutStealing(t *t
 }
 
 func TestPopPendingSubagentCallStrictNonEmptyID(t *testing.T) {
-	pending := []pendingSubagentCall{
-		{callID: "tc-1", role: "gentle-ai-explore", model: "inherit"},
-		{callID: "tc-2", role: "gentle-ai-worker", model: "gemini-4-flash"},
+	pending := []PendingSubagentCall{
+		{CallID: "tc-1", Role: "gentle-ai-explore", Model: "inherit"},
+		{CallID: "tc-2", Role: "gentle-ai-worker", Model: "gemini-4-flash"},
 	}
 
 	if got, ok := popPendingSubagentCall(&pending, "tc-unmatched"); ok {
@@ -1295,16 +1295,16 @@ func TestPopPendingSubagentCallStrictNonEmptyID(t *testing.T) {
 
 	// Matching non-empty ID (with whitespace) pops only that entry.
 	got, ok := popPendingSubagentCall(&pending, " tc-2 ")
-	if !ok || got.callID != "tc-2" || got.role != "gentle-ai-worker" {
+	if !ok || got.CallID != "tc-2" || got.Role != "gentle-ai-worker" {
 		t.Fatalf("expected tc-2 popped, got (%+v, ok=%v)", got, ok)
 	}
-	if len(pending) != 1 || pending[0].callID != "tc-1" {
+	if len(pending) != 1 || pending[0].CallID != "tc-1" {
 		t.Fatalf("expected tc-1 remaining, got %+v", pending)
 	}
 
 	// Empty tool_call_id preserves FIFO fallback.
 	got, ok = popPendingSubagentCall(&pending, "   ")
-	if !ok || got.callID != "tc-1" || got.role != "gentle-ai-explore" {
+	if !ok || got.CallID != "tc-1" || got.Role != "gentle-ai-explore" {
 		t.Fatalf("expected FIFO pop of tc-1 for empty tool_call_id, got (%+v, ok=%v)", got, ok)
 	}
 	if len(pending) != 0 {
@@ -1710,5 +1710,383 @@ func TestSyncSessionTranscriptsRewindDoesNotResurrectEvictedSubagent(t *testing.
 	}
 	if m := st.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 230 {
 		t.Errorf("expected parent usage 100+50+80=230, got %+v", m)
+	}
+}
+
+func TestApplyCandidateSyncResultRejectsStaleNonResetIncrementalScan(t *testing.T) {
+	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	convID := "10101010-1111-2222-3333-444444444444"
+	pathA := "/tmp/brain/10101010/logs/transcript.jsonl"
+	pathB := "/tmp/brain/10101010/logs/transcript_full.jsonl"
+
+	// Case 1: Rotation shrunk ByteOffset below expectedPrevOffset (100 < 500).
+	st := newRepoLiveState("/tmp/repo")
+	st.TranscriptCursors[convID] = TranscriptCursor{
+		Path:          pathA,
+		ByteOffset:    100,
+		LastStepIndex: 0,
+		HeadDigest:    "new-digest",
+		LastModel:     "gemini-4-neon-high",
+		CountedModels: []string{"gemini-4-neon-high"},
+		UpdatedAt:     now,
+	}
+	st.Models["gemini-4-neon-high"] = ModelUsageEntry{
+		Model: "gemini-4-neon-high",
+		Runs:  1,
+		Usage: TokenUsage{InputTokens: 500},
+	}
+
+	applyCandidateSyncResult(st, candidateSyncResult{
+		convID:             convID,
+		path:               pathA,
+		headDigest:         "old-digest",
+		expectedPrevPath:   pathA,
+		expectedPrevOffset: 500,
+		newOffset:          700,
+		steps: []transcriptStepDelta{
+			{stepIndex: 6, model: "gemini-4-neon-high", usage: TokenUsage{InputTokens: 999}},
+		},
+	}, now)
+
+	if cur := st.TranscriptCursors[convID]; cur.ByteOffset != 100 || cur.LastStepIndex != 0 || cur.HeadDigest != "new-digest" {
+		t.Fatalf("stale incremental scan corrupted post-rotation cursor: %+v", cur)
+	}
+	if got := st.Models["gemini-4-neon-high"].Usage.InputTokens; got != 500 {
+		t.Fatalf("stale incremental scan credited post-rotation tokens: got %d, want 500", got)
+	}
+
+	// Case 2: Path flipped to pathB while stale scan on pathA arrives with cur.ByteOffset >= expectedPrevOffset.
+	st.TranscriptCursors[convID] = TranscriptCursor{
+		Path:          pathB,
+		ByteOffset:    600,
+		LastStepIndex: 3,
+		HeadDigest:    "digest-b",
+		LastModel:     "gemini-4-neon-high",
+		CountedModels: []string{"gemini-4-neon-high"},
+		UpdatedAt:     now,
+	}
+	applyCandidateSyncResult(st, candidateSyncResult{
+		convID:             convID,
+		path:               pathA,
+		headDigest:         "digest-a",
+		expectedPrevPath:   pathA,
+		expectedPrevOffset: 500,
+		newOffset:          700,
+		steps: []transcriptStepDelta{
+			{stepIndex: 4, model: "gemini-4-neon-high", usage: TokenUsage{InputTokens: 888}},
+		},
+	}, now)
+
+	if cur := st.TranscriptCursors[convID]; cur.Path != pathB || cur.ByteOffset != 600 || cur.LastStepIndex != 3 {
+		t.Fatalf("stale incremental scan overwrote flipped cursor: %+v", cur)
+	}
+	if got := st.Models["gemini-4-neon-high"].Usage.InputTokens; got != 500 {
+		t.Fatalf("stale path-flip incremental scan credited tokens: got %d, want 500", got)
+	}
+
+	// Case 3: Same path, cur.ByteOffset >= expectedPrevOffset, but HeadDigest mismatched due to rotation to larger file.
+	st.TranscriptCursors[convID] = TranscriptCursor{
+		Path:          pathA,
+		ByteOffset:    650,
+		LastStepIndex: 2,
+		HeadDigest:    "digest-rotated",
+		LastModel:     "gemini-4-neon-high",
+		CountedModels: []string{"gemini-4-neon-high"},
+		UpdatedAt:     now,
+	}
+	applyCandidateSyncResult(st, candidateSyncResult{
+		convID:             convID,
+		path:               pathA,
+		headDigest:         "digest-original",
+		expectedPrevPath:   pathA,
+		expectedPrevOffset: 500,
+		newOffset:          700,
+		steps: []transcriptStepDelta{
+			{stepIndex: 5, model: "gemini-4-neon-high", usage: TokenUsage{InputTokens: 777}},
+		},
+	}, now)
+
+	if cur := st.TranscriptCursors[convID]; cur.ByteOffset != 650 || cur.LastStepIndex != 2 || cur.HeadDigest != "digest-rotated" {
+		t.Fatalf("stale digest-mismatched incremental scan corrupted cursor: %+v", cur)
+	}
+	if got := st.Models["gemini-4-neon-high"].Usage.InputTokens; got != 500 {
+		t.Fatalf("stale digest-mismatched incremental scan credited tokens: got %d, want 500", got)
+	}
+}
+
+func TestSyncSessionTranscriptsVariantFlipToEmptyClearsHeadDigest(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convID := "20202020-1111-2222-3333-444444444444"
+	canonPath := brainTranscriptPath(brain, convID)
+	fullPath := filepath.Join(filepath.Dir(canonPath), "transcript_full.jsonl")
+
+	writeTranscriptLines(t, fullPath,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"extra":"full"}`,
+	)
+	if err := RecordSessionTranscript(repo, convID, fullPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("initial SyncSessionTranscripts failed: %v", err)
+	}
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.TranscriptCursors[convID].HeadDigest == "" {
+		t.Fatalf("expected non-empty HeadDigest after initial fullPath sync")
+	}
+
+	// Flip to an empty transcript.jsonl (no complete lines yet -> headDigest == "").
+	if err := os.MkdirAll(filepath.Dir(canonPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(canonPath, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSession(repo, func(s *SessionInfo) {
+		s.TranscriptPath = ""
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts after flip to empty target failed: %v", err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedCanon, err := filepath.EvalSymlinks(canonPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := st.TranscriptCursors[convID]
+	if cur.Path != resolvedCanon || cur.ByteOffset != 0 {
+		t.Fatalf("expected cursor flipped to %q with ByteOffset=0, got %+v", resolvedCanon, cur)
+	}
+	if cur.HeadDigest != "" {
+		t.Fatalf("expected stale HeadDigest cleared on flip to empty target, got %q", cur.HeadDigest)
+	}
+}
+
+func TestSyncSessionTranscriptsRewindSuppressesEvictedSubagentPastLastTokenStep(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "30303030-1111-2222-3333-444444444444"
+	evictedSubID := "31313131-1111-2222-3333-444444444444"
+	newSubID := "32323232-1111-2222-3333-444444444444"
+	parentPath := brainTranscriptPath(brain, parentID)
+	nowTS := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second).Format(time.RFC3339)
+
+	// Step 0 is the ONLY token-bearing PLANNER_RESPONSE (LastStepIndex = 0), while evictedSubID's
+	// TOOL_RESULT is at step_index = 1 (> LastStepIndex), followed by a large step 2 GENERIC line.
+	line0 := fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"created_at":"%s","tool_calls":[{"id":"tc-old","name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore","Model":"inherit"}}]}`, nowTS)
+	line1 := fmt.Sprintf(`{"step_index":1,"type":"TOOL_RESULT","status":"DONE","tool_call_id":"tc-old","created_at":"%s","content":"Created the following subagent: conversationId: %s"}`, nowTS, evictedSubID)
+	bigLine2 := fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","content":%q}`, strings.Repeat("z", 600))
+
+	writeTranscriptLines(t, parentPath, line0, line1, bigLine2)
+	writeTranscriptLines(t, brainTranscriptPath(brain, evictedSubID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":400,"output_tokens":50,"cache_read_tokens":800,"created_at":"%s"}`, nowTS),
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("initial SyncSessionTranscripts failed: %v", err)
+	}
+
+	// Evict evictedSubID cursor and AgentEntry via >24h retention pruning.
+	if err := updateRepoState(repo, func(st *RepoLiveState, now time.Time) {
+		expired := now.Add(-25 * time.Hour)
+		for i := range st.Agents {
+			if st.Agents[i].ConversationID == evictedSubID {
+				st.Agents[i].EndedAt = &expired
+			}
+		}
+		if cur, ok := st.TranscriptCursors[evictedSubID]; ok {
+			cur.UpdatedAt = expired
+			st.TranscriptCursors[evictedSubID] = cur
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rewind parent transcript (same line0 -> same HeadDigest, compacted line2) + add newSubID at step 3-4.
+	compactLine2 := `{"step_index":2,"type":"GENERIC","status":"DONE","content":"ok"}`
+	line3 := fmt.Sprintf(`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":80,"output_tokens":15,"cache_read_tokens":160,"created_at":"%s","tool_calls":[{"id":"tc-new","name":"invoke_subagent","args":{"TypeName":"gentle-ai-worker","Model":"inherit"}}]}`, nowTS)
+	line4 := fmt.Sprintf(`{"step_index":4,"type":"TOOL_RESULT","status":"DONE","tool_call_id":"tc-new","created_at":"%s","content":"Created the following subagent: conversationId: %s"}`, nowTS, newSubID)
+	writeTranscriptLines(t, parentPath, line0, line1, compactLine2, line3, line4)
+	writeTranscriptLines(t, brainTranscriptPath(brain, newSubID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":120,"output_tokens":30,"cache_read_tokens":240,"created_at":"%s"}`, nowTS),
+	)
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("post-rewind SyncSessionTranscripts failed: %v", err)
+	}
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.TranscriptCursors[evictedSubID]; ok {
+		t.Errorf("evictedSubID cursor must NOT be resurrected when its TOOL_RESULT step > last token-bearing step")
+	}
+	if m := st.Models["gemini-4-carbon-low"]; m.Runs != 1 || m.Usage.InputTokens != 400 {
+		t.Errorf("evictedSubID model must NOT be double-counted: %+v", m)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].ConversationID != newSubID {
+		t.Errorf("expected only newSubID in Agents, got %+v", st.Agents)
+	}
+}
+
+func TestApplyCandidateSyncResultDoesNotSeedActiveModelForStaleSession(t *testing.T) {
+	now := time.Date(2026, 12, 15, 14, 5, 0, 0, time.UTC)
+	convOld := "40404040-1111-2222-3333-444444444444"
+	convNew := "41414141-1111-2222-3333-444444444444"
+
+	st := newRepoLiveState("/tmp/repo")
+	st.Session.ConversationID = convNew
+	st.Session.ActiveModel = ""
+
+	applyCandidateSyncResult(st, candidateSyncResult{
+		convID:     convOld,
+		path:       "/tmp/brain/40404040/logs/transcript.jsonl",
+		isSubagent: false,
+		newOffset:  200,
+		steps: []transcriptStepDelta{
+			{stepIndex: 0, model: "stale-old-model", usage: TokenUsage{InputTokens: 100}},
+		},
+	}, now)
+
+	if st.Session.ActiveModel != "" {
+		t.Fatalf("stale parent scan seeded ActiveModel after session switch: got %q, want empty", st.Session.ActiveModel)
+	}
+
+	applyCandidateSyncResult(st, candidateSyncResult{
+		convID:     convNew,
+		path:       "/tmp/brain/41414141/logs/transcript.jsonl",
+		isSubagent: false,
+		newOffset:  200,
+		steps: []transcriptStepDelta{
+			{stepIndex: 0, model: "active-new-model", usage: TokenUsage{InputTokens: 150}},
+		},
+	}, now)
+
+	if st.Session.ActiveModel != "active-new-model" {
+		t.Fatalf("current session scan did not seed ActiveModel: got %q, want active-new-model", st.Session.ActiveModel)
+	}
+}
+
+func TestSyncSessionTranscriptsCrossWindowInvokeSubagentDiscovery(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "50505050-1111-2222-3333-444444444444"
+	subID := "51515151-1111-2222-3333-444444444444"
+	parentPath := brainTranscriptPath(brain, parentID)
+	nowTS := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second).Format(time.RFC3339)
+
+	// Window 1: parent invokes subagent; TOOL_RESULT has not been written yet.
+	writeTranscriptLines(t, parentPath,
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"created_at":"%s","tool_calls":[{"id":"tc-sub","name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore","Model":"inherit"}}]}`, nowTS),
+	)
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("Window 1 SyncSessionTranscripts failed: %v", err)
+	}
+
+	// Window 2: another PLANNER_RESPONSE with read_file tool_calls arrives BEFORE subagent TOOL_RESULT.
+	f, err := os.OpenFile(parentPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window2 := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":60,"output_tokens":10,"cache_read_tokens":120,"created_at":"%s","tool_calls":[{"id":"tc-read","name":"read_file","args":{"Path":"notes.md"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"TOOL_RESULT","status":"DONE","tool_call_id":"tc-sub","created_at":"%s","content":"Created the following subagent: conversationId: %s"}`, nowTS, subID),
+	}, "\n") + "\n"
+	if _, err := f.WriteString(window2); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, subID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":150,"output_tokens":30,"cache_read_tokens":300,"created_at":"%s"}`, nowTS),
+	)
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("Window 2 SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 {
+		t.Fatalf("expected 1 cross-window discovered subagent, got %d: %+v", len(st.Agents), st.Agents)
+	}
+	ag := st.Agents[0]
+	if ag.ConversationID != subID || ag.Role != "gentle-ai-explore" || ag.Model != "gemini-4-flash" || ag.Status != "done" || ag.Usage.InputTokens != 150 {
+		t.Errorf("cross-window discovered subagent mismatch: %+v", ag)
+	}
+	if m := st.Models["gemini-4-flash"]; m.Runs != 1 || m.Usage.InputTokens != 150 {
+		t.Errorf("expected subagent model usage counted, got %+v", m)
+	}
+	if len(st.TranscriptCursors[parentID].PendingSubagentCalls) != 0 {
+		t.Errorf("expected matched pending call cleared, got %+v", st.TranscriptCursors[parentID].PendingSubagentCalls)
+	}
+}
+
+func TestPendingSubagentCallsBoundedAndRegularFileGuards(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "60606060-1111-2222-3333-444444444444"
+	parentPath := brainTranscriptPath(brain, parentID)
+
+	// Verify >32 pending invoke_subagent calls cap cleanly at 32 (keeping newest).
+	var lines []string
+	for i := 0; i < 40; i++ {
+		lines = append(lines, fmt.Sprintf(
+			`{"step_index":%d,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":10,"output_tokens":5,"tool_calls":[{"id":"tc-%02d","name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore"}}]}`,
+			i, i,
+		))
+	}
+	writeTranscriptLines(t, parentPath, lines...)
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := st.TranscriptCursors[parentID].PendingSubagentCalls
+	if len(pending) != maxPendingSubagentCalls {
+		t.Fatalf("PendingSubagentCalls len = %d, want %d", len(pending), maxPendingSubagentCalls)
+	}
+	if pending[0].CallID != "tc-08" || pending[len(pending)-1].CallID != "tc-39" {
+		t.Errorf("unexpected bounded pending window: first=%q last=%q", pending[0].CallID, pending[len(pending)-1].CallID)
+	}
+
+	// Verify readTranscriptHeadDigest and scanTranscriptRange fail closed on non-regular files (e.g. a directory).
+	dirPath := t.TempDir()
+	if got := readTranscriptHeadDigest(dirPath); got != "" {
+		t.Errorf("expected empty head digest for non-regular file, got %q", got)
+	}
+	if _, err := scanTranscriptRange(dirPath, 0, -1, -1, true, parentID, nil); err == nil {
+		t.Errorf("expected scanTranscriptRange to reject non-regular file")
+	}
+
+	// Verify isAllowedTranscriptPath containment.
+	outsideTemp := filepath.Join(t.TempDir(), "explicit.jsonl")
+	resolvedTemp, err := evalSymlinksWithMissing(outsideTemp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isAllowedTranscriptPath(resolvedTemp, false) {
+		t.Errorf("expected temp path outside BrainDir rejected when allowTemp=false")
+	}
+	if !isAllowedTranscriptPath(resolvedTemp, true) {
+		t.Errorf("expected explicit temp path allowed when allowTemp=true")
 	}
 }

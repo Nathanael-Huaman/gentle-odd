@@ -26,7 +26,7 @@ const (
 	maxFinishedEntries   = 3
 	staleRunningJobTTL   = 15 * time.Minute
 	staleBgJobTTL        = 30 * time.Minute
-	staleRunningAgentTT  = 30 * time.Minute
+	staleRunningAgentTTL = 30 * time.Minute
 	maxTranscriptCursors = 64
 
 	lockTimeout  = 2 * time.Second
@@ -154,16 +154,27 @@ type AgentEntry struct {
 	Usage          TokenUsage `json:"usage"`
 }
 
+// PendingSubagentCall stores bounded metadata for an in-flight invoke_subagent tool call
+// across incremental transcript sync windows.
+type PendingSubagentCall struct {
+	CallID    string    `json:"call_id,omitempty"`
+	Role      string    `json:"role,omitempty"`
+	Model     string    `json:"model,omitempty"`
+	StartedAt time.Time `json:"started_at,omitempty"`
+}
+
 // TranscriptCursor tracks incremental reading progress for a transcript.jsonl file.
 type TranscriptCursor struct {
-	Path          string    `json:"path,omitempty"`
-	ByteOffset    int64     `json:"byte_offset"`
-	LastStepIndex int       `json:"last_step_index"`
-	HeadDigest    string    `json:"head_digest,omitempty"`
-	LastModel     string    `json:"last_model,omitempty"`
-	CountedModels []string  `json:"counted_models,omitempty"`
-	IsSubagent    bool      `json:"is_subagent,omitempty"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	Path                 string                `json:"path,omitempty"`
+	ByteOffset           int64                 `json:"byte_offset"`
+	LastStepIndex        int                   `json:"last_step_index"`
+	LastSyncedStep       int                   `json:"last_synced_step,omitempty"`
+	HeadDigest           string                `json:"head_digest,omitempty"`
+	LastModel            string                `json:"last_model,omitempty"`
+	CountedModels        []string              `json:"counted_models,omitempty"`
+	PendingSubagentCalls []PendingSubagentCall `json:"pending_subagent_calls,omitempty"`
+	IsSubagent           bool                  `json:"is_subagent,omitempty"`
+	UpdatedAt            time.Time             `json:"updated_at"`
 }
 
 // ModelUsageEntry aggregates runs and token usage for a single model.
@@ -313,33 +324,35 @@ func pruneTranscriptCursors(cursors map[string]TranscriptCursor, sessionConvID s
 	return out
 }
 
-func pruneJobs(jobs []JobEntry, now time.Time) []JobEntry {
+// pruneTimedEntries retains active entries within their TTL and up to maxFinishedEntries
+// recently finished entries within finishedRetentionTTL.
+func pruneTimedEntries[T any](
+	entries []T,
+	now time.Time,
+	describe func(T) (startedAt time.Time, endedAt *time.Time, activeTTL time.Duration, isActive bool),
+) []T {
 	type finishedItem struct {
 		idx     int
 		endedAt time.Time
 		started time.Time
 	}
-	keepIdx := make([]bool, len(jobs))
+	keepIdx := make([]bool, len(entries))
 	var finished []finishedItem
 
-	for i, j := range jobs {
-		switch j.Status {
-		case "running":
-			if j.StartedAt.IsZero() || now.Sub(j.StartedAt) <= staleRunningJobTTL {
+	for i, entry := range entries {
+		startedAt, endedAt, activeTTL, isActive := describe(entry)
+		if isActive {
+			if startedAt.IsZero() || now.Sub(startedAt) <= activeTTL {
 				keepIdx[i] = true
 			}
-		case "bg":
-			if j.StartedAt.IsZero() || now.Sub(j.StartedAt) <= staleBgJobTTL {
-				keepIdx[i] = true
-			}
-		default: // "done", "failed"
-			end := j.StartedAt
-			if j.EndedAt != nil {
-				end = *j.EndedAt
-			}
-			if !end.IsZero() && now.Sub(end) <= finishedRetentionTTL {
-				finished = append(finished, finishedItem{idx: i, endedAt: end, started: j.StartedAt})
-			}
+			continue
+		}
+		end := startedAt
+		if endedAt != nil {
+			end = *endedAt
+		}
+		if !end.IsZero() && now.Sub(end) <= finishedRetentionTTL {
+			finished = append(finished, finishedItem{idx: i, endedAt: end, started: startedAt})
 		}
 	}
 
@@ -356,61 +369,35 @@ func pruneJobs(jobs []JobEntry, now time.Time) []JobEntry {
 		keepIdx[finished[i].idx] = true
 	}
 
-	out := make([]JobEntry, 0, len(jobs))
-	for i, j := range jobs {
+	out := make([]T, 0, len(entries))
+	for i, entry := range entries {
 		if keepIdx[i] {
-			out = append(out, j)
+			out = append(out, entry)
 		}
 	}
 	return out
 }
 
-func pruneAgents(agents []AgentEntry, now time.Time) []AgentEntry {
-	type finishedItem struct {
-		idx     int
-		endedAt time.Time
-		started time.Time
-	}
-	keepIdx := make([]bool, len(agents))
-	var finished []finishedItem
-
-	for i, a := range agents {
-		switch a.Status {
+func pruneJobs(jobs []JobEntry, now time.Time) []JobEntry {
+	return pruneTimedEntries(jobs, now, func(j JobEntry) (time.Time, *time.Time, time.Duration, bool) {
+		switch j.Status {
 		case "running":
-			if a.StartedAt.IsZero() || now.Sub(a.StartedAt) <= staleRunningAgentTT {
-				keepIdx[i] = true
-			}
-		default: // "done", "failed"
-			end := a.StartedAt
-			if a.EndedAt != nil {
-				end = *a.EndedAt
-			}
-			if !end.IsZero() && now.Sub(end) <= finishedRetentionTTL {
-				finished = append(finished, finishedItem{idx: i, endedAt: end, started: a.StartedAt})
-			}
+			return j.StartedAt, j.EndedAt, staleRunningJobTTL, true
+		case "bg":
+			return j.StartedAt, j.EndedAt, staleBgJobTTL, true
+		default:
+			return j.StartedAt, j.EndedAt, 0, false
 		}
-	}
-
-	sort.Slice(finished, func(i, j int) bool {
-		if !finished[i].endedAt.Equal(finished[j].endedAt) {
-			return finished[i].endedAt.After(finished[j].endedAt)
-		}
-		if !finished[i].started.Equal(finished[j].started) {
-			return finished[i].started.After(finished[j].started)
-		}
-		return finished[i].idx > finished[j].idx
 	})
-	for i := 0; i < len(finished) && i < maxFinishedEntries; i++ {
-		keepIdx[finished[i].idx] = true
-	}
+}
 
-	out := make([]AgentEntry, 0, len(agents))
-	for i, a := range agents {
-		if keepIdx[i] {
-			out = append(out, a)
+func pruneAgents(agents []AgentEntry, now time.Time) []AgentEntry {
+	return pruneTimedEntries(agents, now, func(a AgentEntry) (time.Time, *time.Time, time.Duration, bool) {
+		if a.Status == "running" {
+			return a.StartedAt, a.EndedAt, staleRunningAgentTTL, true
 		}
-	}
-	return out
+		return a.StartedAt, a.EndedAt, 0, false
+	})
 }
 
 func ensureLiveDir(dir string) error {
@@ -757,11 +744,7 @@ func FinishAgentWithModel(repoRoot, id, model, status string, exitCode int, usag
 			entry := st.Models[effectiveModel]
 			entry.Model = effectiveModel
 			entry.Runs++
-			entry.Usage.InputTokens += usage.InputTokens
-			entry.Usage.OutputTokens += usage.OutputTokens
-			entry.Usage.ThinkingTokens += usage.ThinkingTokens
-			entry.Usage.CacheReadTokens += usage.CacheReadTokens
-			entry.Usage.TotalTokens += usage.TotalTokens
+			addTokenUsage(&entry.Usage, usage)
 			entry.LastUsedAt = now
 			st.Models[effectiveModel] = entry
 		}
