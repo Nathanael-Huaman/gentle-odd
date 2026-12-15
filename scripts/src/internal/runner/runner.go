@@ -513,8 +513,8 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		Status:    "running",
 		StartedAt: time.Now().UTC(),
 	})
-	finishTelemetry := func(res RunResult, runErr error) {
-		usage, _ := telemetry.ParseAgyUsageJSON([]byte(res.Output))
+	finishTelemetry := func(res RunResult, rawOutput string, runErr error) {
+		usage, _ := telemetry.ParseAgyUsageJSON([]byte(rawOutput))
 		status := "done"
 		if runErr != nil || res.ExitCode != 0 {
 			status = "failed"
@@ -524,6 +524,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 
 	var attempted []string
 	var lastResult RunResult
+	var lastRawOutput string
 
 	for idx, model := range candidates {
 		attempted = append(attempted, model)
@@ -554,6 +555,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			}
 		}
 
+		rawOutput := strings.TrimSpace(stdout.String())
 		res := RunResult{
 			ID:             spec.ID,
 			Role:           spec.Role,
@@ -563,16 +565,20 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			FallbackUsed:   idx > 0,
 			ExitCode:       exitCode,
 			DurationMs:     elapsed,
-			Output:         strings.TrimSpace(stdout.String()),
+			Output:         rawOutput,
 			Stderr:         strings.TrimSpace(stderr.String()),
 			Error:          errMsg,
 			AllowedSurface: validatedSurfaces,
 		}
-		parsed := parseAgyOutput(res.Output)
+		parsed := parseAgyOutput(rawOutput)
 		if len(parsed.DeniedActions) > 0 {
 			res.DeniedActions = parsed.DeniedActions
 		}
+		if unwrapped := strings.TrimSpace(parsed.Response); unwrapped != "" {
+			res.Output = unwrapped
+		}
 		lastResult = res
+		lastRawOutput = rawOutput
 
 		if runErr == nil {
 			if failMsg := classifyHeadlessFailure(parsed); failMsg != "" {
@@ -580,21 +586,25 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 				res.Error = failMsg
 				lastResult = res
 				failErr := fmt.Errorf("%s", failMsg)
-				finishTelemetry(res, failErr)
+				finishTelemetry(res, rawOutput, failErr)
 				return res, failErr
 			}
-			finishTelemetry(res, nil)
+			if res.ExitCode == 0 && res.Error == "" {
+				res.Stderr = ""
+				res.AllowedSurface = nil
+			}
+			finishTelemetry(res, rawOutput, nil)
 			return res, nil
 		}
-		if idx+1 < len(candidates) && isRetryableModelFailure(res.Stderr+"\n"+res.Output+"\n"+errMsg) {
+		if idx+1 < len(candidates) && isRetryableModelFailure(res.Stderr+"\n"+rawOutput+"\n"+errMsg) {
 			continue
 		}
-		finishTelemetry(res, runErr)
+		finishTelemetry(res, rawOutput, runErr)
 		return res, runErr
 	}
 
 	allFailedErr := fmt.Errorf("all model candidates failed for role %s", spec.Role)
-	finishTelemetry(lastResult, allFailedErr)
+	finishTelemetry(lastResult, lastRawOutput, allFailedErr)
 	return lastResult, allFailedErr
 }
 
@@ -919,9 +929,7 @@ func RunCLI(args []string) error {
 }
 
 func encodeJSON(v any) error {
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(v)
+	return json.NewEncoder(os.Stdout).Encode(v)
 }
 
 func roleKind(role string) string {
@@ -968,25 +976,46 @@ func printAgentRoles(cwd string) {
 	fmt.Print(cliout.RenderBox("Gentle ODD · Agent Roles", [][]cliout.Row{rows}, color))
 }
 
-func previewOutput(s string, maxChars int) string {
+const maxPrettyOutputChars = 16384
+
+func boundPrettyOutput(s string, maxChars int) string {
 	s = strings.TrimSpace(cliout.SanitizeText(s))
-	if s == "" {
-		return "(empty)"
+	if s == "" || maxChars <= 0 {
+		return s
 	}
 	runes := []rune(s)
 	if len(runes) <= maxChars {
 		return s
 	}
-	return string(runes[:maxChars-1]) + "…"
+	return fmt.Sprintf("%s\n... [truncated %d chars; total %d chars]", string(runes[:maxChars]), len(runes)-maxChars, len(runes))
+}
+
+func sanitizedModel(res RunResult) string {
+	if model := cliout.SanitizeText(res.Model); model != "" {
+		return model
+	}
+	return "(unset)"
+}
+
+func parallelBlockHeader(res RunResult, index int) string {
+	role := cliout.SanitizeText(res.Role)
+	id := cliout.SanitizeText(res.ID)
+	label := role
+	switch {
+	case id != "" && role != "":
+		label = id + "/" + role
+	case id != "":
+		label = id
+	case label == "":
+		label = fmt.Sprintf("task-%d", index+1)
+	}
+	return fmt.Sprintf("--- %s (%s) ---", label, sanitizedModel(res))
 }
 
 func printAgentRun(res RunResult) {
 	color := cliout.ColorEnabled(os.Stdout)
 	role := cliout.SanitizeText(res.Role)
-	model := cliout.SanitizeText(res.Model)
-	if model == "" {
-		model = "(unset)"
-	}
+	model := sanitizedModel(res)
 	effort := cliout.SanitizeText(res.Effort)
 	if effort == "" {
 		effort = "default"
@@ -1006,7 +1035,6 @@ func printAgentRun(res RunResult) {
 		{Label: "Model", Value: modelVal},
 		{Label: "Status", Value: fmt.Sprintf("%s (exit %d)", statusBadge, res.ExitCode)},
 		{Label: "Duration", Value: fmt.Sprintf("%d ms", res.DurationMs)},
-		{Label: "Output", Value: previewOutput(res.Output, 300)},
 	}
 	if len(res.DeniedActions) > 0 {
 		rows = append(rows, cliout.Row{Label: "Denied", Value: cliout.Style(formatDeniedActions(res.DeniedActions), cliout.Amber, color)})
@@ -1015,6 +1043,9 @@ func printAgentRun(res RunResult) {
 		rows = append(rows, cliout.Row{Label: "Error", Value: cliout.Style(cleanErr, cliout.Red, color)})
 	}
 	fmt.Print(cliout.RenderBox("Gentle ODD · Agent Run", [][]cliout.Row{rows}, color))
+	if body := boundPrettyOutput(res.Output, maxPrettyOutputChars); body != "" {
+		fmt.Println(body)
+	}
 }
 
 func printAgentParallel(results []RunResult) {
@@ -1023,10 +1054,7 @@ func printAgentParallel(results []RunResult) {
 	for i, res := range results {
 		role := cliout.SanitizeText(res.Role)
 		id := cliout.SanitizeText(res.ID)
-		model := cliout.SanitizeText(res.Model)
-		if model == "" {
-			model = "(unset)"
-		}
+		model := sanitizedModel(res)
 		effort := cliout.SanitizeText(res.Effort)
 		if effort == "" {
 			effort = "default"
@@ -1059,4 +1087,18 @@ func printAgentParallel(results []RunResult) {
 		rows = append(rows, cliout.Row{Label: label, Value: val})
 	}
 	fmt.Print(cliout.RenderBox("Gentle ODD · Parallel Run", [][]cliout.Row{rows}, color))
+	for i, res := range results {
+		body := boundPrettyOutput(res.Output, maxPrettyOutputChars)
+		cleanErr := strings.TrimSpace(cliout.SanitizeText(res.Error))
+		if body == "" && cleanErr == "" {
+			continue
+		}
+		fmt.Println(parallelBlockHeader(res, i))
+		if body != "" {
+			fmt.Println(body)
+		}
+		if cleanErr != "" {
+			fmt.Printf("Error: %s\n", cleanErr)
+		}
+	}
 }

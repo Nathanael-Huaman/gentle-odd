@@ -1436,3 +1436,263 @@ printf '{"session_id":"s-v","response":"pwd=%s","usage":{"input_tokens":100,"out
 	})
 }
 
+func TestRunnerUnwrapsAgyResponsePreservesTelemetryAndFallbacks(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+
+	// (a) Full agy JSON envelope unwraps response into res.Output while preserving exact usage telemetry.
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-envelope.sh")
+	script := `#!/bin/sh
+cat <<'EOF'
+{"conversation_id":"conv-123","status":"SUCCESS","response":"## Summary\n\nClean handoff with \"quotes\" and\nmultiple lines.","usage":{"input_tokens":1200,"output_tokens":340,"thinking_tokens":80,"cache_read_tokens":2400,"total_tokens":4020}}
+EOF
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "unwrap-1",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Prompt: "map",
+	})
+	if err != nil {
+		t.Fatalf("RunTask failed: %v res=%+v", err, res)
+	}
+	wantOut := "## Summary\n\nClean handoff with \"quotes\" and\nmultiple lines."
+	if res.Output != wantOut {
+		t.Errorf("res.Output = %q, want unwrapped %q", res.Output, wantOut)
+	}
+	if strings.Contains(res.Output, `"conversation_id"`) || strings.Contains(res.Output, `"usage"`) {
+		t.Errorf("res.Output must not retain agy JSON envelope wrapper: %q", res.Output)
+	}
+
+	st, err := telemetry.LoadRepoState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 {
+		t.Fatalf("expected 1 agent telemetry entry, got %+v", st.Agents)
+	}
+	u := st.Agents[0].Usage
+	if u.InputTokens != 1200 || u.OutputTokens != 340 || u.ThinkingTokens != 80 || u.CacheReadTokens != 2400 || u.TotalTokens != 4020 {
+		t.Fatalf("telemetry usage lost or altered after unwrap: %+v", u)
+	}
+
+	// (b) Non-agy plain text and JSON without response preserve raw stdout in res.Output.
+	t.Run("plain text fallback", func(t *testing.T) {
+		plainStub := filepath.Join(stubDir, "agy-plain.sh")
+		if err := os.WriteFile(plainStub, []byte("#!/bin/sh\necho 'plain-diagnostic-line'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvAgyBin, plainStub)
+		r, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"})
+		if err != nil {
+			t.Fatalf("plain RunTask failed: %v", err)
+		}
+		if r.Output != "plain-diagnostic-line" {
+			t.Errorf("plain Output = %q, want %q", r.Output, "plain-diagnostic-line")
+		}
+	})
+
+	t.Run("json without response fallback", func(t *testing.T) {
+		noRespStub := filepath.Join(stubDir, "agy-noresp.sh")
+		if err := os.WriteFile(noRespStub, []byte("#!/bin/sh\nprintf '{\"custom\":\"payload\",\"ok\":true}\\n'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvAgyBin, noRespStub)
+		r, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"})
+		if err != nil {
+			t.Fatalf("no-response JSON RunTask failed: %v", err)
+		}
+		if r.Output != `{"custom":"payload","ok":true}` {
+			t.Errorf("no-response Output = %q, want raw JSON", r.Output)
+		}
+	})
+}
+
+func TestRunnerCleanRunDropsStderrAndAllowedSurfacesFailurePreserves(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+
+	stubDir := t.TempDir()
+	cleanStub := filepath.Join(stubDir, "agy-clean-stderr.sh")
+	cleanScript := `#!/bin/sh
+echo "noisy startup warning on stderr" >&2
+printf '{"status":"SUCCESS","response":"clean-ok"}\n'
+`
+	if err := os.WriteFile(cleanStub, []byte(cleanScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, cleanStub)
+
+	rawClean, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{
+			"run", "--role", "gentle-ai-worker", "--cwd", dir,
+			"--surface", "scripts/src/**", "--prompt", "Spec: odd/tasks/feature.md, T1\nwork", "--json",
+		})
+	})
+	if err != nil {
+		t.Fatalf("clean run failed: %v", err)
+	}
+	var cleanRes RunResult
+	if err := json.Unmarshal([]byte(rawClean), &cleanRes); err != nil {
+		t.Fatalf("unmarshal clean json: %v\n%s", err, rawClean)
+	}
+	if cleanRes.Stderr != "" {
+		t.Errorf("clean run must clear Stderr, got %q", cleanRes.Stderr)
+	}
+	if len(cleanRes.AllowedSurface) != 0 {
+		t.Errorf("clean run must omit AllowedSurface, got %v", cleanRes.AllowedSurface)
+	}
+	if strings.Contains(rawClean, `"stderr"`) || strings.Contains(rawClean, `"allowedSurfaces"`) {
+		t.Errorf("clean JSON must not echo stderr or allowedSurfaces: %s", rawClean)
+	}
+
+	// Failed run preserves both stderr and allowedSurfaces for diagnostics.
+	failStub := filepath.Join(stubDir, "agy-fail-stderr.sh")
+	failScript := `#!/bin/sh
+echo "fatal permission stderr" >&2
+echo "stdout failure detail"
+exit 2
+`
+	if err := os.WriteFile(failStub, []byte(failScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, failStub)
+
+	rawFail, runErr := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{
+			"run", "--role", "gentle-ai-worker", "--cwd", dir,
+			"--surface", "scripts/src/**", "--prompt", "Spec: odd/tasks/feature.md, T1\nwork", "--json",
+		})
+	})
+	if runErr == nil {
+		t.Fatal("expected error from failing stub")
+	}
+	var failRes RunResult
+	if err := json.Unmarshal([]byte(rawFail), &failRes); err != nil {
+		t.Fatalf("unmarshal fail json: %v\n%s", err, rawFail)
+	}
+	if !strings.Contains(failRes.Stderr, "fatal permission stderr") {
+		t.Errorf("failed run must preserve Stderr, got %q", failRes.Stderr)
+	}
+	if len(failRes.AllowedSurface) != 1 || failRes.AllowedSurface[0] != "scripts/src/**" {
+		t.Errorf("failed run must preserve AllowedSurface, got %v", failRes.AllowedSurface)
+	}
+}
+
+func TestRunnerCompactJSONAndFullPrettyHandoffs(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("GENTLE_ODD_COLOR", "never")
+
+	longBody := strings.Repeat("FINDING-LINE-", 100) + "END_OF_1300_CHAR_HANDOFF"
+	if len(longBody) <= 1200 {
+		t.Fatalf("expected longBody > 1200 chars, got %d", len(longBody))
+	}
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-long.sh")
+	script := "#!/bin/sh\n" +
+		"printf '{\"status\":\"SUCCESS\",\"response\":\"%s\"}\\n' \"" + longBody + "\"\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	// (d) --json emits compact single-line JSON without pretty indentation.
+	rawRun, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-explore", "--cwd", dir, "--prompt", "map", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("agent run --json failed: %v", err)
+	}
+	trimmedRun := strings.TrimRight(rawRun, "\n")
+	if strings.Contains(trimmedRun, "\n") {
+		t.Errorf("agent run --json must emit compact single-line JSON, got:\n%s", rawRun)
+	}
+	var res RunResult
+	if err := json.Unmarshal([]byte(rawRun), &res); err != nil {
+		t.Fatalf("unmarshal compact RunResult: %v\n%s", err, rawRun)
+	}
+	if res.Output != longBody {
+		t.Errorf("compact JSON Output mismatch: len=%d want=%d", len(res.Output), len(longBody))
+	}
+
+	specPath := filepath.Join(t.TempDir(), "specs.json")
+	specsJSON, _ := json.Marshal([]TaskSpec{
+		{ID: "r1", Role: "review-risk", Cwd: dir, Prompt: "audit"},
+		{ID: "r2", Role: "review-readability", Cwd: dir, Prompt: "read"},
+	})
+	if err := os.WriteFile(specPath, specsJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rawPar, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run-parallel", "--spec", specPath, "--json"})
+	})
+	if err != nil {
+		t.Fatalf("agent run-parallel --json failed: %v", err)
+	}
+	if strings.Contains(strings.TrimRight(rawPar, "\n"), "\n") {
+		t.Errorf("agent run-parallel --json must emit compact single-line JSON, got:\n%s", rawPar)
+	}
+	var parPayload struct {
+		Results []RunResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(rawPar), &parPayload); err != nil || len(parPayload.Results) != 2 {
+		t.Fatalf("unmarshal compact parallel JSON failed: err=%v payload=%+v", err, parPayload)
+	}
+
+	// (e) --pretty prints full >300-char unwrapped handoff for both run and run-parallel.
+	prettyRun, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-explore", "--cwd", dir, "--prompt", "map", "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("agent run --pretty failed: %v", err)
+	}
+	if !strings.Contains(prettyRun, longBody) {
+		t.Errorf("agent run --pretty truncated >300 char handoff; missing full body:\n%s", prettyRun)
+	}
+
+	prettyPar, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run-parallel", "--spec", specPath, "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("agent run-parallel --pretty failed: %v", err)
+	}
+	if !strings.Contains(prettyPar, "--- r1/review-risk (") || !strings.Contains(prettyPar, "--- r2/review-readability (") {
+		t.Errorf("agent run-parallel --pretty missing labeled result blocks:\n%s", prettyPar)
+	}
+	if strings.Count(prettyPar, longBody) != 2 {
+		t.Errorf("agent run-parallel --pretty expected 2 full handoff blocks, got %d:\n%s", strings.Count(prettyPar, longBody), prettyPar)
+	}
+
+	// Extreme outputs above maxPrettyOutputChars emit a clear truncation marker.
+	huge := strings.Repeat("X", maxPrettyOutputChars+25)
+	bounded := boundPrettyOutput(huge, maxPrettyOutputChars)
+	if !strings.Contains(bounded, "... [truncated 25 chars; total 16409 chars]") {
+		t.Errorf("expected truncation marker for >maxPrettyOutputChars output, got tail %q", bounded[len(bounded)-80:])
+	}
+
+	// Parallel pretty output prints labeled block for error-only failed tasks too.
+	errOnlyPar, err := captureStdoutRunner(t, func() error {
+		printAgentParallel([]RunResult{
+			{ID: "err-1", Role: "review-risk", Model: "claude-opus-5-5-medium", ExitCode: 2, Error: "exit status 2"},
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errOnlyPar, "--- err-1/review-risk (claude-opus-5-5-medium) ---") || !strings.Contains(errOnlyPar, "Error: exit status 2") {
+		t.Errorf("expected error-only parallel block, got:\n%s", errOnlyPar)
+	}
+}
+
+
