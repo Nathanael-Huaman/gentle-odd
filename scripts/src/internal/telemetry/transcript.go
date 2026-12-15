@@ -258,13 +258,7 @@ func AttachNativeAgentConversation(repoRoot, role, conversationID string) error 
 	targetRole := strings.TrimSpace(role)
 
 	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
-		alreadyAttached := false
-		for i := range st.Agents {
-			if st.Agents[i].ConversationID == id {
-				alreadyAttached = true
-				break
-			}
-		}
+		alreadyAttached := hasAgentConversationID(st.Agents, id)
 		if !alreadyAttached {
 			idx := findNativeAgentIndex(st.Agents, targetRole)
 			if idx >= 0 {
@@ -455,12 +449,16 @@ func SyncSessionTranscripts(repoRoot string) error {
 
 	return updateRepoState(repoRoot, func(live *RepoLiveState, now time.Time) {
 		for _, sub := range discoveredSubagents {
-			if _, exists := live.TranscriptCursors[sub.convID]; !exists {
+			cur, exists := live.TranscriptCursors[sub.convID]
+			if !exists {
 				live.TranscriptCursors[sub.convID] = TranscriptCursor{
 					LastStepIndex: -1,
 					IsSubagent:    true,
 					UpdatedAt:     now,
 				}
+			} else if cur.ByteOffset > 0 && !hasAgentConversationID(live.Agents, sub.convID) {
+				// Already synced and pruned from Agents; do not resurrect a phantom running entry.
+				continue
 			}
 			upsertOrUpdateNativeAgent(live, sub.convID, sub.role, sub.model, sub.startedAt, time.Time{}, TokenUsage{}, false, now)
 		}
@@ -827,8 +825,20 @@ func transcriptPathMismatchesConversation(explicitPath, convID string) bool {
 	return false
 }
 
+func hasAgentConversationID(agents []AgentEntry, convID string) bool {
+	for i := range agents {
+		if agents[i].ConversationID == convID {
+			return true
+		}
+	}
+	return false
+}
+
 func isNativeSubagentResultLine(line transcriptLine) bool {
-	if line.Type == "PLANNER_RESPONSE" || line.Type == "USER_INPUT" || line.Type == "SYSTEM_MESSAGE" {
+	switch strings.ToUpper(strings.TrimSpace(line.Type)) {
+	case "", "GENERIC", "TOOL_RESULT":
+	default:
+		// Reject PLANNER_RESPONSE, USER_INPUT, SYSTEM_MESSAGE, CHECKPOINT, and any non-tool-result types.
 		return false
 	}
 	if line.Content == "" {
@@ -838,7 +848,35 @@ func isNativeSubagentResultLine(line transcriptLine) bool {
 	if strings.Contains(line.Content, "Command exited with code") || strings.Contains(line.Content, "Command output:") {
 		return false
 	}
-	return strings.Contains(strings.ToLower(line.Content), "created the following subagent")
+	body := stripLeadingToolHeaders(line.Content)
+	return strings.HasPrefix(strings.ToLower(body), "created the following subagent:")
+}
+
+func stripLeadingToolHeaders(content string) string {
+	rest := content
+	for rest != "" {
+		var line string
+		if idx := strings.IndexByte(rest, '\n'); idx >= 0 {
+			line = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			line = rest
+			rest = ""
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "created at:") || strings.HasPrefix(lower, "completed at:") {
+			continue
+		}
+		if rest == "" {
+			return trimmed
+		}
+		return trimmed + "\n" + rest
+	}
+	return ""
 }
 
 func applyCandidateSyncResult(st *RepoLiveState, res candidateSyncResult, now time.Time) {

@@ -944,3 +944,230 @@ func TestSyncSessionTranscriptsIgnoresReadFileSubagentMentions(t *testing.T) {
 		t.Errorf("expected parent model usage, got %+v", m)
 	}
 }
+
+func TestSyncSessionTranscriptsIgnoresCheckpointAndReadFileHeaders(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "aaaa1111-1111-2222-3333-444444444444"
+	checkpointNewID := "bbbb1111-1111-2222-3333-444444444444"
+	checkpointPrunedID := "cccc1111-1111-2222-3333-444444444444"
+	readFileHeaderID := "dddd1111-1111-2222-3333-444444444444"
+	runCmdID := "dddd2222-1111-2222-3333-444444444444"
+	sysMsgID := "dddd3333-1111-2222-3333-444444444444"
+
+	prunedPath := brainTranscriptPath(brain, checkpointPrunedID)
+	writeTranscriptLines(t, prunedPath,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":50,"output_tokens":10,"cache_read_tokens":100}`,
+	)
+	prunedInfo, err := os.Stat(prunedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedPrunedPath, err := filepath.EvalSymlinks(prunedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an already-synced pruned historical subagent cursor (present in TranscriptCursors, absent from Agents).
+	if err := updateRepoState(repo, func(st *RepoLiveState, now time.Time) {
+		st.TranscriptCursors[checkpointPrunedID] = TranscriptCursor{
+			Path:          resolvedPrunedPath,
+			ByteOffset:    prunedInfo.Size(),
+			LastStepIndex: 0,
+			IsSubagent:    true,
+			LastModel:     "gemini-4-flash",
+			CountedModels: []string{"gemini-4-flash"},
+			UpdatedAt:     now,
+		}
+		st.Models["gemini-4-flash"] = ModelUsageEntry{
+			Model: "gemini-4-flash",
+			Runs:  1,
+			Usage: TokenUsage{InputTokens: 50, OutputTokens: 10, CacheReadTokens: 100, TotalTokens: 60},
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, parentID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
+		fmt.Sprintf(`{"step_index":1,"type":"CHECKPOINT","status":"DONE","content":"Compaction summary:\nCreated the following subagent: {\"conversationId\":\"%s\"}\nPrevious subagent: conversationId: %s"}`, checkpointNewID, checkpointPrunedID),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T05:00:00Z\nCompleted At: 2026-12-15T05:00:01Z\n\nShowing lines 1-20 of transcript.jsonl\nCreated the following subagent: conversationId: %s"}`, readFileHeaderID),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T05:00:02Z\nCommand exited with code 0.\n\nCommand output:\nCreated the following subagent: conversationId: %s"}`, runCmdID),
+		fmt.Sprintf(`{"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"Created the following subagent: conversationId: %s"}`, sysMsgID),
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, checkpointNewID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"checkpoint-phantom-model","input_tokens":5000,"output_tokens":500}`,
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, readFileHeaderID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"readfile-phantom-model","input_tokens":6000,"output_tokens":600}`,
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, runCmdID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"runcmd-phantom-model","input_tokens":7000,"output_tokens":700}`,
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, sysMsgID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"sysmsg-phantom-model","input_tokens":8000,"output_tokens":800}`,
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 0 {
+		t.Fatalf("expected 0 agents from CHECKPOINT and read_file lines, got %d: %+v", len(st.Agents), st.Agents)
+	}
+	if _, ok := st.Models["checkpoint-phantom-model"]; ok {
+		t.Error("CHECKPOINT content MUST NOT discover subagent or credit checkpoint-phantom-model")
+	}
+	if _, ok := st.Models["readfile-phantom-model"]; ok {
+		t.Error("read_file output with Created At/Completed At/Showing lines MUST NOT discover subagent or credit readfile-phantom-model")
+	}
+	if _, ok := st.Models["runcmd-phantom-model"]; ok {
+		t.Error("run_command output containing Created the following subagent MUST NOT discover subagent or credit runcmd-phantom-model")
+	}
+	if _, ok := st.Models["sysmsg-phantom-model"]; ok {
+		t.Error("SYSTEM_MESSAGE containing Created the following subagent MUST NOT discover subagent or credit sysmsg-phantom-model")
+	}
+	if _, ok := st.TranscriptCursors[checkpointNewID]; ok {
+		t.Error("checkpointNewID MUST NOT have a transcript cursor")
+	}
+	if _, ok := st.TranscriptCursors[readFileHeaderID]; ok {
+		t.Error("readFileHeaderID MUST NOT have a transcript cursor")
+	}
+	if _, ok := st.TranscriptCursors[runCmdID]; ok {
+		t.Error("runCmdID MUST NOT have a transcript cursor")
+	}
+	if _, ok := st.TranscriptCursors[sysMsgID]; ok {
+		t.Error("sysMsgID MUST NOT have a transcript cursor")
+	}
+	cur := st.TranscriptCursors[checkpointPrunedID]
+	if cur.ByteOffset != prunedInfo.Size() || cur.LastStepIndex != 0 || cur.LastModel != "gemini-4-flash" {
+		t.Errorf("existing pruned cursor altered: %+v", cur)
+	}
+	if m := st.Models["gemini-4-flash"]; m.Runs != 1 || m.Usage.InputTokens != 50 {
+		t.Errorf("existing model usage altered: %+v", m)
+	}
+	if m := st.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.InputTokens != 100 {
+		t.Errorf("expected parent model usage, got %+v", m)
+	}
+}
+
+func TestSyncSessionTranscriptsDoesNotResurrectPrunedSubagentCursor(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "eeee1111-1111-2222-3333-444444444444"
+	prunedSubID := "ffff1111-1111-2222-3333-444444444444"
+
+	subPath := brainTranscriptPath(brain, prunedSubID)
+	writeTranscriptLines(t, subPath,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":200,"output_tokens":40,"cache_read_tokens":400}`,
+	)
+	subInfo, err := os.Stat(subPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedSubPath, err := filepath.EvalSymlinks(subPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a historical subagent whose transcript was already fully synced (ByteOffset > 0)
+	// and whose AgentEntry was pruned from st.Agents.
+	if err := updateRepoState(repo, func(st *RepoLiveState, now time.Time) {
+		st.TranscriptCursors[prunedSubID] = TranscriptCursor{
+			Path:          resolvedSubPath,
+			ByteOffset:    subInfo.Size(),
+			LastStepIndex: 0,
+			IsSubagent:    true,
+			LastModel:     "gemini-4-carbon-low",
+			CountedModels: []string{"gemini-4-carbon-low"},
+			UpdatedAt:     now,
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, parentID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","content":"Created the following subagent: conversationId: %s"}`, prunedSubID),
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 0 {
+		t.Fatalf("expected pruned historical subagent NOT to be resurrected, got %d agents: %+v", len(st.Agents), st.Agents)
+	}
+	cur := st.TranscriptCursors[prunedSubID]
+	if cur.ByteOffset != subInfo.Size() || cur.LastStepIndex != 0 || cur.LastModel != "gemini-4-carbon-low" {
+		t.Errorf("pruned cursor unexpectedly changed: %+v", cur)
+	}
+}
+
+func TestSyncSessionTranscriptsInvokeSubagentWithAndWithoutHeaders(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	parentID := "11112222-1111-2222-3333-444444444444"
+	subHeadersID := "22223333-1111-2222-3333-444444444444"
+	subPlainID := "33334444-1111-2222-3333-444444444444"
+	subToolResultID := "44445555-1111-2222-3333-444444444444"
+
+	nowTS := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second).Format(time.RFC3339)
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, parentID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"created_at":"%s","tool_calls":[{"id":"tc-h","name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore","Model":"inherit"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","tool_call_id":"tc-h","created_at":"%s","content":"Created At: 2026-12-15T04:00:00Z\nCompleted At: 2026-12-15T04:00:30Z\n\nCreated the following subagent:\n{\"conversationId\":\"%s\"}"}`, nowTS, subHeadersID),
+		fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"created_at":"%s","tool_calls":[{"id":"tc-p","name":"invoke_subagent","args":{"TypeName":"gentle-ai-worker","Model":"inherit"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","tool_call_id":"tc-p","created_at":"%s","content":"Created the following subagent: conversationId: %s"}`, nowTS, subPlainID),
+		fmt.Sprintf(`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200,"created_at":"%s","tool_calls":[{"id":"tc-tr","name":"invoke_subagent","args":{"TypeName":"research","Model":"inherit"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":5,"type":"TOOL_RESULT","status":"DONE","tool_call_id":"tc-tr","created_at":"%s","content":"Created At: 2026-12-15T04:01:00Z\nCreated the following subagent: conversationId: %s"}`, nowTS, subToolResultID),
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, subHeadersID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":120,"output_tokens":30,"cache_read_tokens":240,"created_at":"%s"}`, nowTS),
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, subPlainID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":180,"output_tokens":45,"cache_read_tokens":360,"created_at":"%s"}`, nowTS),
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, subToolResultID),
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-high","input_tokens":90,"output_tokens":15,"cache_read_tokens":180,"created_at":"%s"}`, nowTS),
+	)
+
+	if err := RecordSessionTranscript(repo, parentID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncSessionTranscripts failed: %v", err)
+	}
+
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 3 {
+		t.Fatalf("expected 3 discovered subagents, got %d: %+v", len(st.Agents), st.Agents)
+	}
+	byConv := map[string]AgentEntry{}
+	for _, ag := range st.Agents {
+		byConv[ag.ConversationID] = ag
+	}
+	if ag, ok := byConv[subHeadersID]; !ok || ag.Role != "gentle-ai-explore" || ag.Model != "gemini-4-flash" || ag.Status != "done" || ag.Usage.InputTokens != 120 {
+		t.Errorf("subagent with headers mismatch: %+v (ok=%v)", ag, ok)
+	}
+	if ag, ok := byConv[subPlainID]; !ok || ag.Role != "gentle-ai-worker" || ag.Model != "gemini-4-carbon-low" || ag.Status != "done" || ag.Usage.InputTokens != 180 {
+		t.Errorf("subagent without headers mismatch: %+v (ok=%v)", ag, ok)
+	}
+	if ag, ok := byConv[subToolResultID]; !ok || ag.Role != "research" || ag.Model != "gemini-4-hydrogen-high" || ag.Status != "done" || ag.Usage.InputTokens != 90 {
+		t.Errorf("TOOL_RESULT subagent mismatch: %+v (ok=%v)", ag, ok)
+	}
+}
