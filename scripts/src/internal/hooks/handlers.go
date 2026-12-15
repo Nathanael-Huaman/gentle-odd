@@ -639,11 +639,23 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 }
 
 func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role string, isNativeChild bool, nativeSurfaces []string, anyChild bool) PreToolUseOutput {
+	if tool == "invoke_subagent" && anyChild {
+		return PreToolUseOutput{
+			Decision: "deny",
+			Reason:   "Gentle ODD child safety: child agents cannot invoke nested subagents.",
+		}
+	}
 
 	// 1. Shell commands: destructive guard, sensitive path guard, and strict child command allowlist
 	if tool == "run_command" {
 		cmdLine := extractCommandArg(in.ToolCall.Args)
 		if cmdLine == "" {
+			if anyChild {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   "Gentle ODD child safety: run_command missing command argument.",
+				}
+			}
 			return PreToolUseOutput{Decision: "allow"}
 		}
 		advisory := ""

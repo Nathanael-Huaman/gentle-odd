@@ -2813,3 +2813,142 @@ func TestChildWriteToolMissingTargetPathFailClosed(t *testing.T) {
 		t.Fatalf("parent missing target path = %+v, want allow", parentOut)
 	}
 }
+
+func TestChildEmptyRunCommandFailClosed(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	wantReason := "Gentle ODD child safety: run_command missing command argument."
+
+	argCases := []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "empty_args", args: map[string]any{}},
+		{name: "empty_command_line", args: map[string]any{"CommandLine": ""}},
+		{name: "whitespace_command_line", args: map[string]any{"CommandLine": "   \t\n"}},
+		{name: "unknown_key", args: map[string]any{"Unknown": "echo hi"}},
+	}
+
+	// 1. GENTLE_ODD_CHILD=1 across writer, verifier, read-only, and unrecognized roles
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, role := range []string{"gentle-ai-worker", "gentle-ai-verify", "gentle-ai-explore", ""} {
+		for _, tc := range argCases {
+			t.Run("child_"+role+"_"+tc.name, func(t *testing.T) {
+				t.Setenv(runner.EnvRole, role)
+				out := HandlePreToolUse(PreToolUseInput{
+					CommonInput: CommonInput{Cwd: repo},
+					ToolCall:    ToolCallPayload{Name: "run_command", Args: tc.args},
+				})
+				if out.Decision != "deny" || out.Reason != wantReason {
+					t.Fatalf("HandlePreToolUse(run_command, role=%q, %s) = %+v, want deny with %q", role, tc.name, out, wantReason)
+				}
+				coreOut := handlePreToolUseCore(
+					PreToolUseInput{CommonInput: CommonInput{Cwd: repo}, ToolCall: ToolCallPayload{Name: "run_command", Args: tc.args}},
+					"run_command", repo, true, role, false, nil, true,
+				)
+				if coreOut.Decision != "deny" || coreOut.Reason != wantReason {
+					t.Fatalf("handlePreToolUseCore(run_command, role=%q, %s) = %+v, want deny with %q", role, tc.name, coreOut, wantReason)
+				}
+			})
+		}
+	}
+
+	// 2. Native invoke_subagent child (isNativeChild=true) missing command argument must also deny
+	clearChildEnv(t)
+	childTranscript := filepath.Join(t.TempDir(), "native-child.jsonl")
+	childLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=parent-1 content=Work\n\n## Allowed edit surfaces\n- src/auth/**\n"}` + "\n"
+	if err := os.WriteFile(childTranscript, []byte(childLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range argCases {
+		t.Run("native_child_"+tc.name, func(t *testing.T) {
+			nativeOut := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: repo, TranscriptPath: childTranscript},
+				ToolCall:    ToolCallPayload{Name: "run_command", Args: tc.args},
+			})
+			if nativeOut.Decision != "deny" || nativeOut.Reason != wantReason {
+				t.Fatalf("native child run_command (%s) = %+v, want deny with %q", tc.name, nativeOut, wantReason)
+			}
+		})
+	}
+
+	// 3. Regression: parent (!anyChild) with empty run_command stays allow
+	for _, tc := range argCases {
+		t.Run("parent_"+tc.name, func(t *testing.T) {
+			parentOut := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: repo},
+				ToolCall:    ToolCallPayload{Name: "run_command", Args: tc.args},
+			})
+			if parentOut.Decision != "allow" {
+				t.Fatalf("parent run_command (%s) = %+v, want allow", tc.name, parentOut)
+			}
+		})
+	}
+}
+
+func TestChildNestedInvokeSubagentFailClosed(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	wantReason := "Gentle ODD child safety: child agents cannot invoke nested subagents."
+	subagentArgs := map[string]any{"TypeName": "research", "Role": "Nested Researcher", "Prompt": "inspect files"}
+
+	// 1. GENTLE_ODD_CHILD=1 across writer, verifier, read-only, and unrecognized roles
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/auth/**"]`)
+
+	for _, role := range []string{"gentle-ai-worker", "gentle-ai-verify", "gentle-ai-explore", ""} {
+		t.Run("child_"+role, func(t *testing.T) {
+			t.Setenv(runner.EnvRole, role)
+			out := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: repo},
+				ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: subagentArgs},
+			})
+			if out.Decision != "deny" || out.Reason != wantReason {
+				t.Fatalf("HandlePreToolUse(invoke_subagent, role=%q) = %+v, want deny with %q", role, out, wantReason)
+			}
+			coreOut := handlePreToolUseCore(
+				PreToolUseInput{CommonInput: CommonInput{Cwd: repo}, ToolCall: ToolCallPayload{Name: "invoke_subagent", Args: subagentArgs}},
+				"invoke_subagent", repo, true, role, false, nil, true,
+			)
+			if coreOut.Decision != "deny" || coreOut.Reason != wantReason {
+				t.Fatalf("handlePreToolUseCore(invoke_subagent, role=%q) = %+v, want deny with %q", role, coreOut, wantReason)
+			}
+		})
+	}
+
+	// 2. Native invoke_subagent child (isNativeChild=true) attempting nested invoke_subagent must deny
+	clearChildEnv(t)
+	childTranscript := filepath.Join(t.TempDir(), "native-child.jsonl")
+	childLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=parent-1 content=Work\n\n## Allowed edit surfaces\n- src/auth/**\n"}` + "\n"
+	if err := os.WriteFile(childTranscript, []byte(childLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nativeOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: childTranscript},
+		ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: subagentArgs},
+	})
+	if nativeOut.Decision != "deny" || nativeOut.Reason != wantReason {
+		t.Fatalf("native child invoke_subagent = %+v, want deny with %q", nativeOut, wantReason)
+	}
+
+	// 3. Regression: parent coordinator (!anyChild) invoking subagent stays allow
+	parentOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: "parent-conv"},
+		ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: subagentArgs},
+	})
+	if parentOut.Decision != "allow" {
+		t.Fatalf("parent invoke_subagent = %+v, want allow", parentOut)
+	}
+}
