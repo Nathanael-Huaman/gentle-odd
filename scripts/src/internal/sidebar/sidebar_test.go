@@ -324,6 +324,85 @@ func TestJobsAndAgentsAutoHiddenWhenEmpty(t *testing.T) {
 	}
 }
 
+func TestRenderSectionDividersBetweenBlocks(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	const width = 50
+	wantDivider := "├" + strings.Repeat("─", width-2) + "┤"
+
+	assertDividers := func(t *testing.T, snap *Snapshot, wantCount int, blockHeaders []string) {
+		t.Helper()
+		plain := Render(snap, ViewState{Width: width}, false)
+		colored := Render(snap, ViewState{Width: width}, true)
+
+		if stripped := cliout.StripANSI(colored); stripped != plain {
+			t.Fatalf("color and no-color plain outputs differ:\nplain:\n%s\nstripped:\n%s", plain, stripped)
+		}
+		if got := strings.Count(plain, wantDivider); got != wantCount {
+			t.Fatalf("divider count = %d, want %d\n%s", got, wantCount, plain)
+		}
+
+		plainLines := strings.Split(strings.TrimSuffix(plain, "\n"), "\n")
+		coloredLines := strings.Split(strings.TrimSuffix(colored, "\n"), "\n")
+		if len(plainLines) != len(coloredLines) {
+			t.Fatalf("line count mismatch: plain=%d colored=%d", len(plainLines), len(coloredLines))
+		}
+		for i, ln := range plainLines {
+			if cliout.VisibleLen(ln) != width {
+				t.Fatalf("line %d width = %d, want %d: %q", i, cliout.VisibleLen(ln), width, ln)
+			}
+			if ln == wantDivider && !strings.Contains(coloredLines[i], cliout.Dim) {
+				t.Fatalf("colored divider line %d missing Dim ANSI: %q", i, coloredLines[i])
+			}
+		}
+
+		for _, header := range blockHeaders {
+			found := false
+			for i, ln := range plainLines {
+				if strings.Contains(ln, header) {
+					found = true
+					if i == 0 || plainLines[i-1] != wantDivider {
+						prev := "<none>"
+						if i > 0 {
+							prev = plainLines[i-1]
+						}
+						t.Fatalf("block %q not immediately preceded by divider %q (got %q)\n%s", header, wantDivider, prev, plain)
+					}
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("missing expected block %q in:\n%s", header, plain)
+			}
+		}
+	}
+
+	t.Run("all_sections_visible", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		assertDividers(t, snap, 7, []string{
+			"TASKS · right-sidebar (1/3)",
+			"JOBS · 1 running",
+			"AGENTS · recent",
+			"CHANGES & REVIEW",
+			"MODEL USAGE · 5 runs",
+			"QUOTA · agy usage (",
+			"1-6 fold · ↑↓ scroll · r refresh · q quit",
+		})
+	})
+
+	t.Run("jobs_and_agents_auto_hidden", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Live.Jobs = nil
+		snap.Live.Agents = nil
+		assertDividers(t, snap, 5, []string{
+			"TASKS · right-sidebar (1/3)",
+			"CHANGES & REVIEW",
+			"MODEL USAGE · 5 runs",
+			"QUOTA · agy usage (",
+			"1-6 fold · ↑↓ scroll · r refresh · q quit",
+		})
+	})
+}
+
 func TestFoldAndScrollViewport(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	snap := sampleSnapshot(now)

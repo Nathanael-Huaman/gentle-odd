@@ -211,8 +211,8 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 	frameLine := func(content string) string {
 		return border("│ ") + fitANSI(content, innerW) + border(" │") + "\n"
 	}
-	blankLine := func() string {
-		return border("│") + strings.Repeat(" ", w-2) + border("│") + "\n"
+	dividerLine := func() string {
+		return border("├"+strings.Repeat("─", w-2)+"┤") + "\n"
 	}
 
 	mode := sanitizeSingleLine(snap.Mode)
@@ -250,7 +250,7 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 		if len(sec) == 0 {
 			return
 		}
-		body = append(body, blankLine())
+		body = append(body, dividerLine())
 		for _, ln := range sec {
 			body = append(body, frameLine(ln))
 		}
@@ -303,10 +303,10 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 			right := w - 2 - left - cliout.VisibleLen(tag)
 			b.WriteString(border("├"+strings.Repeat("─", left)) + cliout.Style(tag, cliout.Dim, color) + border(strings.Repeat("─", right)+"┤") + "\n")
 		} else {
-			b.WriteString(border("├"+strings.Repeat("─", w-2)+"┤") + "\n")
+			b.WriteString(dividerLine())
 		}
 	} else {
-		b.WriteString(border("├"+strings.Repeat("─", w-2)+"┤") + "\n")
+		b.WriteString(dividerLine())
 	}
 
 	footerText := "1-6 fold · ↑↓ scroll · r refresh · q quit"
