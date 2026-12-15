@@ -265,6 +265,9 @@ func sampleSnapshot(now time.Time) *Snapshot {
 }
 
 func TestRenderSectionOrderAndUsageLayout(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_PRICING_FILE", filepath.Join(t.TempDir(), "missing-pricing.json"))
+
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	snap := sampleSnapshot(now)
 	out := Render(snap, ViewState{Width: 50}, false)
@@ -274,7 +277,7 @@ func TestRenderSectionOrderAndUsageLayout(t *testing.T) {
 		"JOBS · 1 running",
 		"AGENTS · recent",
 		"CHANGES & REVIEW",
-		"MODEL USAGE · 5 runs · cache hit 77%",
+		"MODEL USAGE · 5 runs · ~$2.22 · hit 77%",
 		"QUOTA · agy usage (",
 		"1-6 fold · ↑↓ scroll · r refresh · q quit",
 	}
@@ -291,9 +294,12 @@ func TestRenderSectionOrderAndUsageLayout(t *testing.T) {
 		lastIdx = idx
 	}
 
-	// Verify 2-line model usage block with in / out / cache %
-	if !strings.Contains(out, "neon-high (4×)") {
-		t.Fatalf("missing model run line in:\n%s", out)
+	// Verify 2-line model usage block with cost and in / out / cache %
+	if !strings.Contains(out, "neon-high (4×) · ~$1.69") {
+		t.Fatalf("missing model run line with cost in:\n%s", out)
+	}
+	if !strings.Contains(out, "opus-5-5-high (1×) · ~$0.53") {
+		t.Fatalf("missing second model run line with cost in:\n%s", out)
 	}
 	if !strings.Contains(out, "in 420k · out 12k · cache 80%") {
 		t.Fatalf("missing model token breakdown line in:\n%s", out)
@@ -935,6 +941,7 @@ func TestRenderChangesSectionDiffVariants(t *testing.T) {
 
 func TestCollectSnapshotSyncsLiveParentAndNativeSubagentTranscripts(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_PRICING_FILE", filepath.Join(t.TempDir(), "missing-pricing.json"))
 	brain := t.TempDir()
 	t.Setenv("GENTLE_ODD_BRAIN_DIR", brain)
 	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
@@ -982,15 +989,169 @@ func TestCollectSnapshotSyncsLiveParentAndNativeSubagentTranscripts(t *testing.T
 	}
 	for _, want := range []string{
 		"explore · carbon-low",
-		"MODEL USAGE · 2 runs · cache hit 75%",
-		"neon-high (1×)",
+		"MODEL USAGE · 2 runs · ~$0.01 · hit 75%",
+		"neon-high (1×) · ~$0.006",
 		"in 1k · out 200 · cache 75%",
-		"carbon-low (1×)",
+		"carbon-low (1×) · ~$0.004",
 		"in 500 · out 100 · cache 75%",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("rendered sidebar missing %q:\n%s", want, rendered)
 		}
+	}
+}
+
+func TestFormatCostUSD(t *testing.T) {
+	if got := FormatCostUSD(0); got != "~$0.00" {
+		t.Fatalf("FormatCostUSD(0) = %q, want ~$0.00", got)
+	}
+	if got := FormatCostUSD(-1.25); got != "~$0.00" {
+		t.Fatalf("FormatCostUSD(-1.25) = %q, want ~$0.00", got)
+	}
+	if got := FormatCostUSD(0.0042); got != "~$0.004" {
+		t.Fatalf("FormatCostUSD(0.0042) = %q, want ~$0.004", got)
+	}
+	if got := FormatCostUSD(14.284); got != "~$14.28" {
+		t.Fatalf("FormatCostUSD(14.284) = %q, want ~$14.28", got)
+	}
+}
+
+func TestModelUsageCostRenderingAndFoldedHeader(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_PRICING_FILE", filepath.Join(t.TempDir(), "missing-pricing.json"))
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	t.Run("folded_header_with_cost_and_hit", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		var folded [6]bool
+		folded[4] = true
+		out := Render(snap, ViewState{Width: 50, Folded: folded}, false)
+		if !strings.Contains(out, "▸ MODEL USAGE · 5 runs · ~$2.22 · hit 77%") {
+			t.Fatalf("missing folded MODEL USAGE cost header:\n%s", out)
+		}
+		if strings.Contains(out, "neon-high (4×)") {
+			t.Fatalf("expected folded MODEL USAGE body to be hidden:\n%s", out)
+		}
+	})
+
+	t.Run("priced_without_cache_hit", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Live.Models = map[string]telemetry.ModelUsageEntry{
+			"gemini-4-neon-high": {
+				Model: "gemini-4-neon-high",
+				Runs:  2,
+				Usage: telemetry.TokenUsage{},
+			},
+		}
+		out := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(out, "MODEL USAGE · 2 runs · ~$0.00") {
+			t.Fatalf("missing cost header without cache hit:\n%s", out)
+		}
+		if strings.Contains(out, "hit ") {
+			t.Fatalf("unexpected hit percentage when denom is zero:\n%s", out)
+		}
+	})
+
+	t.Run("unpriced_model_graceful_omission", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Live.Models = map[string]telemetry.ModelUsageEntry{
+			"custom-unknown-v1": {
+				Model: "custom-unknown-v1",
+				Runs:  3,
+				Usage: telemetry.TokenUsage{
+					InputTokens:     1000,
+					OutputTokens:    200,
+					CacheReadTokens: 3000,
+				},
+			},
+		}
+		out := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(out, "MODEL USAGE · 3 runs · cache hit 75%") {
+			t.Fatalf("expected fallback header when no priced models:\n%s", out)
+		}
+		if strings.Contains(out, "~$") {
+			t.Fatalf("unpriced models must not show ~$:\n%s", out)
+		}
+		if !strings.Contains(out, "custom-unknown-v1 (3×)") {
+			t.Fatalf("missing unpriced model line:\n%s", out)
+		}
+	})
+
+	t.Run("mixed_priced_and_unpriced_models", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Live.Models = map[string]telemetry.ModelUsageEntry{
+			"gemini-4-neon-high": {
+				Model: "gemini-4-neon-high",
+				Runs:  2,
+				Usage: telemetry.TokenUsage{
+					InputTokens:  1_000_000,
+					OutputTokens: 100_000,
+				},
+			},
+			"custom-unknown-v1": {
+				Model: "custom-unknown-v1",
+				Runs:  1,
+				Usage: telemetry.TokenUsage{
+					InputTokens:  50_000,
+					OutputTokens: 5_000,
+				},
+			},
+		}
+		out := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(out, "neon-high (2×) · ~$4.50") {
+			t.Fatalf("missing priced model cost:\n%s", out)
+		}
+		if !strings.Contains(out, "custom-unknown-v1 (1×)") || strings.Contains(out, "custom-unknown-v1 (1×) · ~$") {
+			t.Fatalf("unpriced model must omit cost suffix:\n%s", out)
+		}
+	})
+}
+
+func TestSnapshotJSONCostFields(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_PRICING_FILE", filepath.Join(t.TempDir(), "missing-pricing.json"))
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+
+	repo := t.TempDir()
+	if err := telemetry.StartAgent(repo, telemetry.AgentEntry{
+		ID:    "ag-cost-1",
+		Role:  "worker",
+		Model: "gemini-4-neon-high",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := telemetry.FinishAgent(repo, "ag-cost-1", "done", 0, telemetry.TokenUsage{
+		InputTokens:     420_000,
+		OutputTokens:    12_000,
+		CacheReadTokens: 1_680_000,
+		TotalTokens:     2_112_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := &Snapshot{}
+	MergeFastState(context.Background(), snap, repo, CollectOptions{CacheOnlyQuota: true}, time.Now().UTC())
+	if snap.TotalCostUSD == nil || *snap.TotalCostUSD < 1.69 || *snap.TotalCostUSD > 1.70 {
+		t.Fatalf("TotalCostUSD = %v, want ~1.692", snap.TotalCostUSD)
+	}
+	if got := snap.ModelCostUSD["gemini-4-neon-high"]; got < 1.69 || got > 1.70 {
+		t.Fatalf("ModelCostUSD[gemini-4-neon-high] = %v, want ~1.692", got)
+	}
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded["total_cost_usd"]; !ok {
+		t.Fatalf("JSON missing total_cost_usd: %s", string(data))
+	}
+	if _, ok := decoded["model_cost_usd"]; !ok {
+		t.Fatalf("JSON missing model_cost_usd: %s", string(data))
 	}
 }
 

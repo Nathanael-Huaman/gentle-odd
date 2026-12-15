@@ -122,6 +122,17 @@ func FormatTokens(n int64) string {
 	return fmt.Sprintf("%.0fM", float64(n)/1_000_000.0)
 }
 
+// FormatCostUSD formats an estimated USD cost compactly (e.g., ~$0.00, ~$0.004, ~$14.28).
+func FormatCostUSD(usd float64) string {
+	if math.IsNaN(usd) || math.IsInf(usd, 0) || usd <= 0 {
+		return "~$0.00"
+	}
+	if usd < 0.01 {
+		return fmt.Sprintf("~$%.3f", usd)
+	}
+	return fmt.Sprintf("~$%.2f", usd)
+}
+
 // FormatElapsed formats a duration as MM:SS (or XhYYm when >= 1 hour).
 func FormatElapsed(d time.Duration) string {
 	if d < 0 {
@@ -700,9 +711,18 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 		InputTokens:     totalIn,
 		CacheReadTokens: totalCache,
 	})
-	header := fmt.Sprintf("MODEL USAGE · %d runs", totalRuns)
-	if hasGlobalHit {
+	totalCost, pricedCount, _ := telemetry.TotalEstimatedCostUSD(snap.Live.Models)
+
+	var header string
+	switch {
+	case pricedCount > 0 && hasGlobalHit:
+		header = fmt.Sprintf("MODEL USAGE · %d runs · %s · hit %.0f%%", totalRuns, FormatCostUSD(totalCost), globalHit)
+	case pricedCount > 0:
+		header = fmt.Sprintf("MODEL USAGE · %d runs · %s", totalRuns, FormatCostUSD(totalCost))
+	case hasGlobalHit:
 		header = fmt.Sprintf("MODEL USAGE · %d runs · cache hit %.0f%%", totalRuns, globalHit)
+	default:
+		header = fmt.Sprintf("MODEL USAGE · %d runs", totalRuns)
 	}
 	if folded {
 		return []string{sectionTitle("▸ "+header, color)}
@@ -717,7 +737,11 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 		if name == "" {
 			name = "unknown"
 		}
-		lines = append(lines, cliout.Style(name, cliout.Cyan, color)+cliout.Style(fmt.Sprintf(" (%d×)", m.Runs), cliout.Dim, color))
+		line1 := cliout.Style(name, cliout.Cyan, color) + cliout.Style(fmt.Sprintf(" (%d×)", m.Runs), cliout.Dim, color)
+		if cost, ok := telemetry.EstimateCostUSD(m.Model, m.Usage); ok {
+			line1 += cliout.Style(" · "+FormatCostUSD(cost), cliout.Amber, color)
+		}
+		lines = append(lines, line1)
 
 		inTok := FormatTokens(m.Usage.InputTokens)
 		outTok := FormatTokens(m.Usage.OutputTokens)

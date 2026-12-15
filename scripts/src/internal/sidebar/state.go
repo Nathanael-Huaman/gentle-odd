@@ -80,6 +80,8 @@ type Snapshot struct {
 	ProfileSource     string                   `json:"profile_source"`
 	Git               GitSummary               `json:"git"`
 	Live              *telemetry.RepoLiveState `json:"live"`
+	ModelCostUSD      map[string]float64       `json:"model_cost_usd,omitempty"`
+	TotalCostUSD      *float64                 `json:"total_cost_usd,omitempty"`
 	Quota             *telemetry.QuotaSnapshot `json:"quota,omitempty"`
 	Tasks             *FeatureTasks            `json:"tasks,omitempty"`
 	RDDMode           string                   `json:"rdd_mode"`
@@ -209,6 +211,31 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 		live.Prune(now)
 	}
 	snap.Live = live
+	snap.ModelCostUSD = nil
+	snap.TotalCostUSD = nil
+	if snap.Live != nil && len(snap.Live.Models) > 0 {
+		totalCost, priced, _ := telemetry.TotalEstimatedCostUSD(snap.Live.Models)
+		if priced > 0 {
+			perModel := make(map[string]float64, priced)
+			for key, entry := range snap.Live.Models {
+				name := strings.TrimSpace(entry.Model)
+				if name == "" {
+					name = strings.TrimSpace(key)
+				}
+				if c, ok := telemetry.EstimateCostUSD(name, entry.Usage); ok {
+					mapKey := strings.TrimSpace(key)
+					if mapKey == "" {
+						mapKey = name
+					}
+					perModel[mapKey] = c
+				}
+			}
+			if len(perModel) > 0 {
+				snap.ModelCostUSD = perModel
+				snap.TotalCostUSD = &totalCost
+			}
+		}
+	}
 	snap.Tasks = ParseFeatureTasks(repoRoot)
 
 	cached, err := telemetry.LoadQuotaCache()
