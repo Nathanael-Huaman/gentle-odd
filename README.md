@@ -54,6 +54,11 @@ The installer:
 # Open interactive TUI control panel (Overview & Modes, Role Models, RDD & Status)
 gentle-odd
 gentle-odd ui [--cwd <repo>] [--snapshot]
+
+# Live right-hand terminal sidebar, split pane launcher, and agy statusLine bridge
+gentle-odd sidebar [--cwd <repo>] [--width 50] [--snapshot] [--json] [--no-color]
+gentle-odd split [--cwd <repo>] [--width 50] [--print-only] [--no-color]
+gentle-odd statusline [--cwd <repo>] [--json] [--no-color]
 # TUI gestures:
 # - Modes tab: Enter/←→ adjust the focused setting; c/d duplicate the active profile,
 #   r rename it (on this tab `r` renames instead of refreshing), x/Backspace delete it
@@ -121,6 +126,27 @@ gentle-odd design status [--cwd <repo>]
 
 # Version
 gentle-odd version
+```
+
+### Right Sidebar, Split Launcher & `agy statusLine`
+
+`gentle-odd sidebar` renders a live right-hand terminal panel (narrow `38–64` column rail, default `50`) showing repo/branch/state/ctx, active `odd/tasks/*.md` tasks, running/recent shell jobs (`JOBS`), subagents (`AGENTS`), working-tree diff & RDD status (`CHANGES & REVIEW`), per-model token & cache-hit stats (`MODEL USAGE`), and cached `agy usage` windows (`QUOTA`) with sleek horizontal `━`/`─` bars (`1–6` fold sections, `↑`/`↓`/`j`/`k` scroll, `r` refresh, `q` quit).
+
+Launch a right-hand split pane automatically inside `tmux` (keeping focus on your left `agy` pane), or print exact copyable commands for `tmux`, Ghostty, iTerm2, Warp, and Zellij:
+
+```bash
+gentle-odd split [--cwd <repo>] [--width 50]
+gentle-odd split --print-only
+```
+
+Bridge Antigravity's native bottom status bar (`statusLine`) into `gentle-odd statusline` to display a single-line pastel-dark bar **and** mirror the live active model and context usage into the right sidebar (`~/.gemini/antigravity-cli/settings.json`):
+
+```json
+{
+  "statusLine": {
+    "command": "~/.local/bin/gentle-odd statusline"
+  }
+}
 ```
 
 ### CLI Output Formatting (`--pretty` / `--json`)

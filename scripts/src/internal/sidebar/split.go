@@ -1,0 +1,143 @@
+package sidebar
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"gentle-odd/internal/cliout"
+)
+
+var (
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		cmd := exec.Command(name, args...)
+		return cmd.CombinedOutput()
+	}
+	splitExecutableFn = os.Executable
+)
+
+// RunSplit executes `gentle-odd split` writing output to os.Stdout.
+func RunSplit(args []string) error {
+	return RunSplitCLI(args, os.Stdout)
+}
+
+// RunSplitCLI opens a right-hand tmux split pane running `gentle-odd sidebar` when inside $TMUX
+// (unless --print-only is set), or prints copyable terminal split instructions otherwise.
+func RunSplitCLI(args []string, stdout io.Writer) error {
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	fs := flag.NewFlagSet("split", flag.ContinueOnError)
+	cwdFlag := fs.String("cwd", "", "workspace directory")
+	widthFlag := fs.Int("width", DefaultWidth, "right sidebar width in columns (38-64)")
+	printOnly := fs.Bool("print-only", false, "print copyable split commands instead of executing tmux")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dir := strings.TrimSpace(*cwdFlag)
+	if dir == "" {
+		if wd, err := os.Getwd(); err == nil && wd != "" {
+			dir = wd
+		} else {
+			dir = "."
+		}
+	}
+	absCwd, err := filepath.Abs(dir)
+	if err != nil {
+		absCwd = filepath.Clean(dir)
+	} else {
+		absCwd = filepath.Clean(absCwd)
+	}
+
+	width := ClampWidth(*widthFlag)
+	widthStr := strconv.Itoa(width)
+
+	selfBin := "gentle-odd"
+	if exe, exeErr := splitExecutableFn(); exeErr == nil && strings.TrimSpace(exe) != "" {
+		selfBin = filepath.Clean(strings.TrimSpace(exe))
+	}
+
+	color := splitColorEnabled(*noColor, stdout)
+
+	sidebarCmdDisplay := fmt.Sprintf("%s sidebar --cwd %s --width %s", shellQuote(selfBin), shellQuote(absCwd), widthStr)
+	tmuxCmdDisplay := fmt.Sprintf("tmux split-window -h -d -l %s -c %s %s", widthStr, shellQuote(absCwd), sidebarCmdDisplay)
+
+	if !*printOnly && strings.TrimSpace(os.Getenv("TMUX")) != "" {
+		tmuxArgs := []string{
+			"split-window", "-h", "-d", "-l", widthStr, "-c", absCwd,
+			selfBin, "sidebar", "--cwd", absCwd, "--width", widthStr,
+		}
+		out, execErr := splitExecFn("tmux", tmuxArgs...)
+		if execErr != nil {
+			detail := sanitizeSingleLine(strings.TrimSpace(string(out)))
+			if detail != "" {
+				return fmt.Errorf("tmux split-window failed: %w (%s)", execErr, detail)
+			}
+			return fmt.Errorf("tmux split-window failed: %w", execErr)
+		}
+
+		box := cliout.RenderBox("Gentle ODD · Sidebar Split", [][]cliout.Row{
+			{
+				{Label: "Status", Value: cliout.StatusBadge("ok", color) + " (right pane opened, focus kept on left)"},
+				{Label: "Width", Value: fmt.Sprintf("%d cols", width)},
+				{Label: "Directory", Value: cliout.Style(absCwd, cliout.Cyan, color)},
+				{Label: "Command", Value: cliout.Style(sidebarCmdDisplay, cliout.Dim, color)},
+			},
+		}, color)
+		_, writeErr := fmt.Fprint(stdout, box)
+		return writeErr
+	}
+
+	zellijCmdDisplay := fmt.Sprintf("zellij action new-pane --direction right --cwd %s -- %s", shellQuote(absCwd), sidebarCmdDisplay)
+	statuslineSnippet := fmt.Sprintf("~/.gemini/antigravity-cli/settings.json:\n{\"statusLine\": {\"command\": \"%s statusline\"}}", escapeJSONString(selfBin))
+
+	box := cliout.RenderBox("Gentle ODD · Right Sidebar Split", [][]cliout.Row{
+		{
+			{Label: "Directory", Value: cliout.Style(absCwd, cliout.Cyan, color)},
+			{Label: "Width", Value: fmt.Sprintf("%d cols", width)},
+		},
+		{
+			{Label: "tmux", Value: cliout.Style(tmuxCmdDisplay, cliout.Cyan, color)},
+			{Label: "Ghostty / iTerm2 / Warp", Value: "Split right (Cmd+D) and run:\n" + cliout.Style(sidebarCmdDisplay, cliout.Cyan, color)},
+			{Label: "Zellij", Value: cliout.Style(zellijCmdDisplay, cliout.Cyan, color)},
+		},
+		{
+			{Label: "agy statusLine", Value: statuslineSnippet},
+		},
+	}, color)
+	_, writeErr := fmt.Fprint(stdout, box)
+	return writeErr
+}
+
+func splitColorEnabled(noColorFlag bool, stdout io.Writer) bool {
+	if noColorFlag || os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	if f, ok := stdout.(*os.File); ok {
+		return cliout.ColorEnabled(f)
+	}
+	override := strings.ToLower(strings.TrimSpace(os.Getenv("GENTLE_ODD_COLOR")))
+	return override == "always"
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	if !strings.ContainsAny(s, " \t\n\r'\"\\$`!&|;<>(){}[]*?~#") {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func escapeJSONString(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return r.Replace(sanitizeSingleLine(s))
+}

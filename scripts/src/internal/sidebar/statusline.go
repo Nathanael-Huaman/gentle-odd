@@ -1,0 +1,390 @@
+package sidebar
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"strings"
+	"time"
+
+	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/profiles"
+	"gentle-odd/internal/rdd"
+	"gentle-odd/internal/telemetry"
+)
+
+const (
+	statuslineMaxStdinBytes = 256 * 1024
+	statuslineGitTimeout    = 500 * time.Millisecond
+)
+
+// StatuslineData represents the structured statusline output emitted by `gentle-odd statusline --json`.
+type StatuslineData struct {
+	RepoRoot   string `json:"repo_root"`
+	Mode       string `json:"mode"`
+	Model      string `json:"model,omitempty"`
+	ShortModel string `json:"short_model,omitempty"`
+	ContextPct int    `json:"context_pct"`
+	ContextBar string `json:"context_bar,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	RDDStatus  string `json:"rdd_status,omitempty"`
+	Rendered   string `json:"rendered"`
+}
+
+type statuslineInput struct {
+	Model        string
+	ContextPct   int
+	WorkspaceDir string
+}
+
+type rawStatuslinePayload struct {
+	Model          json.RawMessage   `json:"model"`
+	ModelID        string            `json:"model_id"`
+	ModelName      string            `json:"model_name"`
+	ContextWindow  *rawContextWindow `json:"context_window"`
+	Context        *rawContextWindow `json:"context"`
+	ContextPct     *float64          `json:"context_pct"`
+	ContextPercent *float64          `json:"context_percent"`
+	ContextUsedPct *float64          `json:"context_used_percentage"`
+	Workspace      *rawWorkspace     `json:"workspace"`
+	Cwd            string            `json:"cwd"`
+}
+
+type rawWorkspace struct {
+	CurrentDir string `json:"current_dir"`
+	ProjectDir string `json:"project_dir"`
+}
+
+type rawContextWindow struct {
+	UsedPercentage    *float64        `json:"used_percentage"`
+	UsedFraction      *float64        `json:"used_fraction"`
+	CurrentUsage      json.RawMessage `json:"current_usage"`
+	ContextWindowSize *float64        `json:"context_window_size"`
+	Size              *float64        `json:"size"`
+	MaxTokens         *float64        `json:"max_tokens"`
+}
+
+// RunStatusline executes `gentle-odd statusline` using os.Stdin and os.Stdout.
+func RunStatusline(args []string) error {
+	return RunStatuslineCLI(args, os.Stdin, os.Stdout)
+}
+
+// RunStatuslineCLI reads optional `agy` statusLine JSON from stdin, mirrors active model and
+// context percentage into live telemetry for the right sidebar, and renders a single-line status bar.
+func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	fs := flag.NewFlagSet("statusline", flag.ContinueOnError)
+	cwdFlag := fs.String("cwd", "", "workspace directory fallback")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
+	jsonFlag := fs.Bool("json", false, "print structured statusline data as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	rawStdin := readStatuslineStdin(stdin)
+	parsed := parseStatuslineJSON(rawStdin)
+
+	workDir := strings.TrimSpace(parsed.WorkspaceDir)
+	if workDir == "" {
+		workDir = strings.TrimSpace(*cwdFlag)
+	}
+	if workDir == "" {
+		if wd, err := os.Getwd(); err == nil && wd != "" {
+			workDir = wd
+		} else {
+			workDir = "."
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), statuslineGitTimeout)
+	defer cancel()
+
+	repoRoot, branch := resolveStatuslineRepo(ctx, workDir)
+
+	// Best-effort live telemetry mirror for the right sidebar; never fail rendering on disk error.
+	if parsed.Model != "" || parsed.ContextPct >= 0 {
+		_ = telemetry.RecordStatusline(repoRoot, parsed.Model, parsed.ContextPct)
+	}
+
+	eff := profiles.ResolveEffectiveMode(repoRoot)
+	mode := sanitizeSingleLine(strings.TrimSpace(eff.Mode))
+	if mode == "" {
+		mode = "organic"
+	}
+
+	rddStatus := resolveFastRDDStatus(repoRoot)
+
+	data := StatuslineData{
+		RepoRoot:   repoRoot,
+		Mode:       mode,
+		Model:      parsed.Model,
+		ShortModel: ShortModelName(parsed.Model),
+		ContextPct: parsed.ContextPct,
+		Branch:     branch,
+		RDDStatus:  rddStatus,
+	}
+	if data.ContextPct >= 0 {
+		data.ContextBar = RenderHBar(float64(data.ContextPct), 10, false, "ctx")
+	}
+	data.Rendered = renderStatusline(data, false)
+
+	if *jsonFlag {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(data)
+	}
+
+	color := statuslineColorEnabled(*noColor)
+	_, err := fmt.Fprintln(stdout, renderStatusline(data, color))
+	return err
+}
+
+func readStatuslineStdin(stdin io.Reader) []byte {
+	if stdin == nil {
+		return nil
+	}
+	if f, ok := stdin.(*os.File); ok && cliout.IsTerminal(f) {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(stdin, statuslineMaxStdinBytes))
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func parseStatuslineJSON(raw []byte) statuslineInput {
+	out := statuslineInput{ContextPct: -1}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return out
+	}
+
+	var payload rawStatuslinePayload
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return out
+	}
+
+	out.Model = extractStatuslineModel(payload.Model, payload.ModelID, payload.ModelName)
+	out.ContextPct = extractStatuslineContextPct(&payload)
+	out.WorkspaceDir = extractStatuslineWorkspace(&payload)
+	return out
+}
+
+func extractStatuslineModel(rawModel json.RawMessage, modelID, modelName string) string {
+	if len(rawModel) > 0 {
+		var s string
+		if err := json.Unmarshal(rawModel, &s); err == nil {
+			if clean := sanitizeSingleLine(strings.TrimSpace(s)); clean != "" {
+				return clean
+			}
+		}
+		var obj struct {
+			ID          string `json:"id"`
+			DisplayName string `json:"display_name"`
+			Name        string `json:"name"`
+		}
+		if err := json.Unmarshal(rawModel, &obj); err == nil {
+			for _, cand := range []string{obj.ID, obj.DisplayName, obj.Name} {
+				if clean := sanitizeSingleLine(strings.TrimSpace(cand)); clean != "" {
+					return clean
+				}
+			}
+		}
+	}
+	for _, cand := range []string{modelID, modelName} {
+		if clean := sanitizeSingleLine(strings.TrimSpace(cand)); clean != "" {
+			return clean
+		}
+	}
+	return ""
+}
+
+func extractStatuslineContextPct(p *rawStatuslinePayload) int {
+	if p == nil {
+		return -1
+	}
+	if pct, ok := extractWindowPct(p.ContextWindow); ok {
+		return pct
+	}
+	if pct, ok := extractWindowPct(p.Context); ok {
+		return pct
+	}
+	for _, ptr := range []*float64{p.ContextPct, p.ContextPercent, p.ContextUsedPct} {
+		if pct, ok := validStatuslinePct(ptr); ok {
+			return pct
+		}
+	}
+	return -1
+}
+
+func validStatuslinePct(v *float64) (int, bool) {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 {
+		return -1, false
+	}
+	return int(math.Round(clampPct(*v))), true
+}
+
+func extractWindowPct(w *rawContextWindow) (int, bool) {
+	if w == nil {
+		return -1, false
+	}
+	if pct, ok := validStatuslinePct(w.UsedPercentage); ok {
+		return pct, true
+	}
+	if w.UsedFraction != nil && !math.IsNaN(*w.UsedFraction) && !math.IsInf(*w.UsedFraction, 0) && *w.UsedFraction >= 0 {
+		return int(math.Round(clampPct(*w.UsedFraction * 100.0))), true
+	}
+
+	var size float64
+	for _, ptr := range []*float64{w.ContextWindowSize, w.Size, w.MaxTokens} {
+		if ptr != nil && !math.IsNaN(*ptr) && !math.IsInf(*ptr, 0) && *ptr > 0 {
+			size = *ptr
+			break
+		}
+	}
+	if size <= 0 || len(w.CurrentUsage) == 0 {
+		return -1, false
+	}
+
+	var num float64
+	if err := json.Unmarshal(w.CurrentUsage, &num); err == nil && !math.IsNaN(num) && !math.IsInf(num, 0) && num >= 0 {
+		return int(math.Round(clampPct((num / size) * 100.0))), true
+	}
+
+	var uObj struct {
+		TotalTokens              *float64 `json:"total_tokens"`
+		InputTokens              *float64 `json:"input_tokens"`
+		CacheCreationInputTokens *float64 `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     *float64 `json:"cache_read_input_tokens"`
+		OutputTokens             *float64 `json:"output_tokens"`
+	}
+	if err := json.Unmarshal(w.CurrentUsage, &uObj); err == nil {
+		if uObj.TotalTokens != nil && !math.IsNaN(*uObj.TotalTokens) && !math.IsInf(*uObj.TotalTokens, 0) && *uObj.TotalTokens >= 0 {
+			return int(math.Round(clampPct((*uObj.TotalTokens / size) * 100.0))), true
+		}
+		var sum float64
+		hasAny := false
+		for _, ptr := range []*float64{uObj.InputTokens, uObj.CacheCreationInputTokens, uObj.CacheReadInputTokens} {
+			if ptr != nil && !math.IsNaN(*ptr) && !math.IsInf(*ptr, 0) && *ptr >= 0 {
+				sum += *ptr
+				hasAny = true
+			}
+		}
+		if !hasAny && uObj.OutputTokens != nil && !math.IsNaN(*uObj.OutputTokens) && !math.IsInf(*uObj.OutputTokens, 0) && *uObj.OutputTokens >= 0 {
+			sum = *uObj.OutputTokens
+			hasAny = true
+		}
+		if hasAny {
+			return int(math.Round(clampPct((sum / size) * 100.0))), true
+		}
+	}
+
+	return -1, false
+}
+
+func extractStatuslineWorkspace(p *rawStatuslinePayload) string {
+	if p == nil {
+		return ""
+	}
+	if p.Workspace != nil {
+		if d := strings.TrimSpace(p.Workspace.CurrentDir); d != "" {
+			return d
+		}
+		if d := strings.TrimSpace(p.Workspace.ProjectDir); d != "" {
+			return d
+		}
+	}
+	return strings.TrimSpace(p.Cwd)
+}
+
+func resolveStatuslineRepo(ctx context.Context, workDir string) (repoRoot, branch string) {
+	canon := telemetry.CanonicalRepoRoot(workDir)
+	top, err := runGitTimeout(ctx, canon, "rev-parse", "--show-toplevel")
+	if err != nil || top == "" {
+		return canon, ""
+	}
+	repoRoot = telemetry.CanonicalRepoRoot(top)
+	br, bErr := runGitTimeout(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
+	if bErr == nil && br == "HEAD" {
+		if short, sErr := runGitTimeout(ctx, repoRoot, "rev-parse", "--short", "HEAD"); sErr == nil && short != "" {
+			br = short
+		}
+	}
+	return repoRoot, sanitizeSingleLine(strings.TrimSpace(br))
+}
+
+func resolveFastRDDStatus(repoRoot string) string {
+	if rep, err := rdd.Status(repoRoot, ""); err == nil && rep != nil {
+		if rep.Mode.Mode == "off" {
+			return "off"
+		}
+		if rep.LatestReceipt != nil {
+			if st := sanitizeSingleLine(strings.TrimSpace(rep.LatestReceipt.Status)); st != "" {
+				return st
+			}
+		}
+		if m := sanitizeSingleLine(strings.TrimSpace(rep.Mode.Mode)); m != "" {
+			return m
+		}
+		return "on"
+	}
+	m := sanitizeSingleLine(strings.TrimSpace(rdd.ResolveMode(repoRoot).Mode))
+	if m != "" {
+		return m
+	}
+	return ""
+}
+
+func statuslineColorEnabled(noColorFlag bool) bool {
+	if noColorFlag || os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	override := strings.ToLower(strings.TrimSpace(os.Getenv("GENTLE_ODD_COLOR")))
+	if override == "never" {
+		return false
+	}
+	if override == "always" {
+		return true
+	}
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb")
+}
+
+func renderStatusline(data StatuslineData, color bool) string {
+	sep := cliout.Style(" · ", cliout.Dim, color)
+	parts := make([]string, 0, 6)
+	parts = append(parts, cliout.Style("✿ Gentle ODD", cliout.Pink+cliout.Bold, color))
+
+	if mode := sanitizeSingleLine(strings.TrimSpace(data.Mode)); mode != "" {
+		parts = append(parts, cliout.Style(mode, cliout.Rose, color))
+	}
+	if shortModel := sanitizeSingleLine(strings.TrimSpace(data.ShortModel)); shortModel != "" {
+		parts = append(parts, cliout.Style(shortModel, cliout.Cyan, color))
+	}
+	if data.ContextPct >= 0 {
+		pct := clampPct(float64(data.ContextPct))
+		bar := RenderHBar(pct, 10, color, "ctx")
+		pctCol := cliout.Cyan
+		if pct >= 85 {
+			pctCol = cliout.Red
+		} else if pct >= 60 {
+			pctCol = cliout.Amber
+		}
+		ctxPart := cliout.Style("ctx ", cliout.Rose, color) + bar + " " + cliout.Style(fmt.Sprintf("%.0f%%", pct), pctCol, color)
+		parts = append(parts, ctxPart)
+	}
+	if branch := sanitizeSingleLine(strings.TrimSpace(data.Branch)); branch != "" {
+		parts = append(parts, cliout.Style(branch, cliout.Cyan, color))
+	}
+	if rddStatus := sanitizeSingleLine(strings.TrimSpace(data.RDDStatus)); rddStatus != "" {
+		parts = append(parts, cliout.Style("RDD ", cliout.Rose, color)+cliout.StatusBadge(rddStatus, color))
+	}
+
+	return strings.Join(parts, sep)
+}

@@ -1,0 +1,463 @@
+package sidebar
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/telemetry"
+)
+
+func initTestGitRepoForStatusline(t *testing.T, branch string) string {
+	t.Helper()
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	run("init", "-b", branch)
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "README.md")
+	run("commit", "-m", "init")
+	return dir
+}
+
+func isolateStatuslineEnv(t *testing.T) {
+	t.Helper()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("GENTLE_ODD_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+}
+
+func TestRunStatuslineCLI_NestedJSONAndTelemetryMirror(t *testing.T) {
+	isolateStatuslineEnv(t)
+	repoDir := initTestGitRepoForStatusline(t, "feat/right-sidebar")
+
+	payload := `{
+		"model": {"id": "claude-opus-5-5-high", "display_name": "Claude Opus 5.5"},
+		"context_window": {"used_percentage": 34.2},
+		"workspace": {"current_dir": "` + filepath.ToSlash(repoDir) + `"}
+	}`
+
+	var out bytes.Buffer
+	if err := RunStatuslineCLI([]string{"--no-color"}, strings.NewReader(payload), &out); err != nil {
+		t.Fatalf("RunStatuslineCLI failed: %v", err)
+	}
+
+	line := out.String()
+	if strings.Contains(line, "\x1b[") {
+		t.Fatalf("expected no ANSI codes with --no-color, got %q", line)
+	}
+	if strings.Count(line, "\n") != 1 {
+		t.Fatalf("expected single newline-terminated line, got %q", line)
+	}
+	trimmed := strings.TrimRight(line, "\n")
+	for _, want := range []string{
+		"✿ Gentle ODD",
+		"organic",
+		"opus-5-5-high",
+		"ctx ━━━─────── 34%",
+		"feat/right-sidebar",
+		"RDD ",
+	} {
+		if !strings.Contains(trimmed, want) {
+			t.Errorf("statusline %q missing %q", trimmed, want)
+		}
+	}
+
+	// Verify telemetry mirror persisted active model & context pct for the right sidebar.
+	live, err := telemetry.LoadRepoState(repoDir)
+	if err != nil {
+		t.Fatalf("LoadRepoState failed: %v", err)
+	}
+	if live.Session.ActiveModel != "claude-opus-5-5-high" {
+		t.Errorf("mirrored ActiveModel = %q, want %q", live.Session.ActiveModel, "claude-opus-5-5-high")
+	}
+	if live.Session.ContextPct != 34 {
+		t.Errorf("mirrored ContextPct = %d, want 34", live.Session.ContextPct)
+	}
+}
+
+func TestRunStatuslineCLI_AllInputShapes(t *testing.T) {
+	cases := []struct {
+		name         string
+		payload      string
+		wantModel    string
+		wantShort    string
+		wantCtxPct   int
+		wantCtxChunk string
+	}{
+		{
+			name:         "used_fraction_and_display_name",
+			payload:      `{"model":{"display_name":"Gemini Pro"},"context_window":{"used_fraction":0.66}}`,
+			wantModel:    "Gemini Pro",
+			wantShort:    "Gemini Pro",
+			wantCtxPct:   66,
+			wantCtxChunk: "ctx ━━━━━━━─── 66%",
+		},
+		{
+			name:         "numeric_current_usage_ratio",
+			payload:      `{"model":"gemini-4-hydrogen-high","context_window":{"current_usage":68000,"context_window_size":200000}}`,
+			wantModel:    "gemini-4-hydrogen-high",
+			wantShort:    "hydrogen-high",
+			wantCtxPct:   34,
+			wantCtxChunk: "ctx ━━━─────── 34%",
+		},
+		{
+			name:         "object_current_usage_ratio",
+			payload:      `{"model":{"name":"claude-sonnet-5-5"},"context_window":{"current_usage":{"input_tokens":50000,"cache_creation_input_tokens":10000,"cache_read_input_tokens":8000},"context_window_size":200000}}`,
+			wantModel:    "claude-sonnet-5-5",
+			wantShort:    "sonnet-5-5",
+			wantCtxPct:   34,
+			wantCtxChunk: "ctx ━━━─────── 34%",
+		},
+		{
+			name:         "flat_context_pct_and_model_id",
+			payload:      `{"model_id":"openai-gpt-5","context_pct":85}`,
+			wantModel:    "openai-gpt-5",
+			wantShort:    "gpt-5",
+			wantCtxPct:   85,
+			wantCtxChunk: "ctx ━━━━━━━━━─ 85%",
+		},
+		{
+			name:         "flat_context_percent_zero_explicit",
+			payload:      `{"model_name":"custom-v1","context_percent":0}`,
+			wantModel:    "custom-v1",
+			wantShort:    "custom-v1",
+			wantCtxPct:   0,
+			wantCtxChunk: "ctx ────────── 0%",
+		},
+		{
+			name:         "context_object_used_percentage",
+			payload:      `{"model":"gemini-3-flash","context":{"used_percentage":50}}`,
+			wantModel:    "gemini-3-flash",
+			wantShort:    "flash",
+			wantCtxPct:   50,
+			wantCtxChunk: "ctx ━━━━━───── 50%",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateStatuslineEnv(t)
+			dir := t.TempDir()
+
+			var out bytes.Buffer
+			if err := RunStatuslineCLI([]string{"--cwd", dir, "--no-color"}, strings.NewReader(tc.payload), &out); err != nil {
+				t.Fatalf("RunStatuslineCLI failed: %v", err)
+			}
+			got := strings.TrimSpace(out.String())
+			if !strings.Contains(got, tc.wantShort) {
+				t.Errorf("output %q missing short model %q", got, tc.wantShort)
+			}
+			if !strings.Contains(got, tc.wantCtxChunk) {
+				t.Errorf("output %q missing ctx chunk %q", got, tc.wantCtxChunk)
+			}
+
+			live, err := telemetry.LoadRepoState(dir)
+			if err != nil {
+				t.Fatalf("LoadRepoState failed: %v", err)
+			}
+			if live.Session.ActiveModel != tc.wantModel {
+				t.Errorf("telemetry ActiveModel = %q, want %q", live.Session.ActiveModel, tc.wantModel)
+			}
+			if live.Session.ContextPct != tc.wantCtxPct {
+				t.Errorf("telemetry ContextPct = %d, want %d", live.Session.ContextPct, tc.wantCtxPct)
+			}
+		})
+	}
+}
+
+func TestRunStatuslineCLI_ColorAndNoColorEnv(t *testing.T) {
+	isolateStatuslineEnv(t)
+	dir := t.TempDir()
+	payload := `{"model":"gemini-4-hydrogen-high","context_pct":88}`
+
+	var colored bytes.Buffer
+	if err := RunStatuslineCLI([]string{"--cwd", dir}, strings.NewReader(payload), &colored); err != nil {
+		t.Fatalf("colored RunStatuslineCLI failed: %v", err)
+	}
+	if !strings.Contains(colored.String(), cliout.Pink) {
+		t.Errorf("expected Pink ANSI in colored statusline, got %q", colored.String())
+	}
+	if !strings.Contains(colored.String(), cliout.Red) {
+		t.Errorf("expected Red ANSI for 88%% ctx bar, got %q", colored.String())
+	}
+	if !strings.Contains(cliout.StripANSI(colored.String()), "ctx ━━━━━━━━━─ 88%") {
+		t.Errorf("stripped colored statusline = %q, missing ctx bar", cliout.StripANSI(colored.String()))
+	}
+
+	t.Setenv("NO_COLOR", "1")
+	var envPlain bytes.Buffer
+	if err := RunStatuslineCLI([]string{"--cwd", dir}, strings.NewReader(payload), &envPlain); err != nil {
+		t.Fatalf("NO_COLOR RunStatuslineCLI failed: %v", err)
+	}
+	if strings.Contains(envPlain.String(), "\x1b[") {
+		t.Errorf("expected zero ANSI escapes with NO_COLOR=1, got %q", envPlain.String())
+	}
+}
+
+func TestRunStatuslineCLI_JSONOutput(t *testing.T) {
+	isolateStatuslineEnv(t)
+	repoDir := initTestGitRepoForStatusline(t, "main")
+	payload := `{"model":{"id":"claude-opus-5-5-high"},"context_window":{"used_percentage":42},"workspace":{"project_dir":"` + filepath.ToSlash(repoDir) + `"}}`
+
+	var out bytes.Buffer
+	if err := RunStatuslineCLI([]string{"--json"}, strings.NewReader(payload), &out); err != nil {
+		t.Fatalf("RunStatuslineCLI --json failed: %v", err)
+	}
+
+	var data StatuslineData
+	if err := json.Unmarshal(out.Bytes(), &data); err != nil {
+		t.Fatalf("invalid JSON output %q: %v", out.String(), err)
+	}
+	if data.Model != "claude-opus-5-5-high" {
+		t.Errorf("Model = %q, want claude-opus-5-5-high", data.Model)
+	}
+	if data.ShortModel != "opus-5-5-high" {
+		t.Errorf("ShortModel = %q, want opus-5-5-high", data.ShortModel)
+	}
+	if data.ContextPct != 42 {
+		t.Errorf("ContextPct = %d, want 42", data.ContextPct)
+	}
+	if data.ContextBar != "━━━━──────" {
+		t.Errorf("ContextBar = %q, want ━━━━──────", data.ContextBar)
+	}
+	if data.Branch != "main" {
+		t.Errorf("Branch = %q, want main", data.Branch)
+	}
+	if data.Mode == "" || data.RDDStatus == "" {
+		t.Errorf("expected non-empty Mode (%q) and RDDStatus (%q)", data.Mode, data.RDDStatus)
+	}
+	if strings.Contains(data.Rendered, "\x1b[") {
+		t.Errorf("expected plain Rendered in JSON, got %q", data.Rendered)
+	}
+}
+
+func TestRunStatuslineCLI_EmptyMalformedAndSanitization(t *testing.T) {
+	isolateStatuslineEnv(t)
+	dir := t.TempDir()
+
+	// Seed prior live telemetry to verify empty/malformed stdin does NOT clobber it.
+	if err := telemetry.RecordStatusline(dir, "gemini-4-hydrogen-high", 55); err != nil {
+		t.Fatalf("seed RecordStatusline failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"empty", ""},
+		{"whitespace", "   \n\t "},
+		{"malformed_json", "{broken json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := RunStatuslineCLI([]string{"--cwd", dir, "--no-color"}, strings.NewReader(tc.input), &out); err != nil {
+				t.Fatalf("RunStatuslineCLI(%s) returned error: %v", tc.name, err)
+			}
+			got := strings.TrimSpace(out.String())
+			if !strings.HasPrefix(got, "✿ Gentle ODD") {
+				t.Errorf("expected prefix ✿ Gentle ODD, got %q", got)
+			}
+			if strings.Contains(got, "ctx ") {
+				t.Errorf("expected ctx omitted when absent from stdin, got %q", got)
+			}
+			live, err := telemetry.LoadRepoState(dir)
+			if err != nil {
+				t.Fatalf("LoadRepoState failed: %v", err)
+			}
+			if live.Session.ActiveModel != "gemini-4-hydrogen-high" || live.Session.ContextPct != 55 {
+				t.Errorf("empty/malformed stdin clobbered live telemetry: got model=%q pct=%d", live.Session.ActiveModel, live.Session.ContextPct)
+			}
+		})
+	}
+
+	// Sanitization: ANSI CSI, OSC, and newlines in untrusted model name must be stripped.
+	t.Run("sanitizes_control_sequences", func(t *testing.T) {
+		var out bytes.Buffer
+		payload := `{"model":"\u001b[31mclaude-evil\u001b]0;pwn\u0007\nline2","context_pct":20}`
+		if err := RunStatuslineCLI([]string{"--cwd", dir, "--no-color"}, strings.NewReader(payload), &out); err != nil {
+			t.Fatalf("RunStatuslineCLI failed: %v", err)
+		}
+		raw := out.String()
+		if strings.Count(raw, "\n") != 1 {
+			t.Errorf("expected single line output, got %q", raw)
+		}
+		if strings.Contains(raw, "\x1b") || strings.Contains(raw, "\x07") {
+			t.Errorf("control sequences leaked into output: %q", raw)
+		}
+	})
+}
+
+func boxColumnText(box, joinSep string) string {
+	var vals []string
+	for _, line := range strings.Split(cliout.StripANSI(box), "\n") {
+		if !strings.HasPrefix(line, "│ ") {
+			continue
+		}
+		cols := strings.Split(line, "│")
+		if len(cols) < 4 {
+			continue
+		}
+		vals = append(vals, strings.TrimSpace(cols[2]))
+	}
+	return strings.Join(vals, joinSep)
+}
+
+func TestRunSplitCLI_PrintOnlyAndOutsideTmux(t *testing.T) {
+	dir := t.TempDir()
+	origExec := splitExecFn
+	origSelf := splitExecutableFn
+	t.Cleanup(func() {
+		splitExecFn = origExec
+		splitExecutableFn = origSelf
+	})
+
+	execCalled := false
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		execCalled = true
+		return nil, nil
+	}
+	splitExecutableFn = func() (string, error) {
+		return "/usr/local/bin/gentle-odd", nil
+	}
+
+	// Case 1: --print-only even when TMUX is set.
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,99,0")
+	var out bytes.Buffer
+	if err := RunSplitCLI([]string{"--cwd", dir, "--width", "99", "--print-only", "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI --print-only failed: %v", err)
+	}
+	if execCalled {
+		t.Fatal("splitExecFn must NOT be called when --print-only is true")
+	}
+	text := out.String()
+	joinedSpaced := boxColumnText(text, " ")
+	for _, want := range []string{
+		"Gentle ODD · Right Sidebar Split",
+		"tmux",
+		"Ghostty / iTerm2 / Warp",
+		"Zellij",
+		"agy statusLine",
+		"64 cols",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("print-only box missing %q:\n%s", want, text)
+		}
+	}
+	for _, want := range []string{
+		"settings.json",
+		"--width 64",
+		"sidebar",
+	} {
+		if !strings.Contains(joinedSpaced, want) {
+			t.Errorf("print-only box values missing %q:\n%s", want, text)
+		}
+	}
+
+	// Case 2: outside TMUX without --print-only falls back to instructions box.
+	t.Setenv("TMUX", "")
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", dir, "--width", "20", "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI outside tmux failed: %v", err)
+	}
+	if execCalled {
+		t.Fatal("splitExecFn must NOT be called when TMUX is empty")
+	}
+	if !strings.Contains(boxColumnText(out.String(), " "), "--width 38") {
+		t.Errorf("expected width clamped to 38, got:\n%s", out.String())
+	}
+}
+
+func TestRunSplitCLI_TmuxExecArgsAndError(t *testing.T) {
+	dir := t.TempDir()
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origExec := splitExecFn
+	origSelf := splitExecutableFn
+	t.Cleanup(func() {
+		splitExecFn = origExec
+		splitExecutableFn = origSelf
+	})
+
+	var gotName string
+	var gotArgs []string
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		return nil, nil
+	}
+	splitExecutableFn = func() (string, error) {
+		return "/opt/bin/gentle-odd", nil
+	}
+
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,42,0")
+	var out bytes.Buffer
+	if err := RunSplitCLI([]string{"--cwd", dir, "--width", "52", "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI in tmux failed: %v", err)
+	}
+
+	if gotName != "tmux" {
+		t.Fatalf("exec binary = %q, want tmux", gotName)
+	}
+	wantArgs := []string{
+		"split-window", "-h", "-d", "-l", "52", "-c", absDir,
+		"/opt/bin/gentle-odd", "sidebar", "--cwd", absDir, "--width", "52",
+	}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Fatalf("tmux args =\n  %#v\nwant:\n  %#v", gotArgs, wantArgs)
+	}
+
+	box := out.String()
+	for _, want := range []string{
+		"Gentle ODD · Sidebar Split",
+		"52 cols",
+	} {
+		if !strings.Contains(box, want) {
+			t.Errorf("tmux confirmation box missing %q:\n%s", want, box)
+		}
+	}
+	if !strings.Contains(boxColumnText(box, ""), absDir) {
+		t.Errorf("tmux confirmation box missing directory %q:\n%s", absDir, box)
+	}
+	if !strings.Contains(boxColumnText(box, " "), "/opt/bin/gentle-odd") {
+		t.Errorf("tmux confirmation box missing command binary:\n%s", box)
+	}
+
+	// Verify tmux failure propagates cleanly.
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		return []byte("no space for new pane"), errors.New("exit status 1")
+	}
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", dir, "--no-color"}, &out); err == nil {
+		t.Fatal("expected error when tmux split-window fails")
+	} else if !strings.Contains(err.Error(), "no space for new pane") {
+		t.Errorf("expected tmux stderr detail in error, got: %v", err)
+	}
+}

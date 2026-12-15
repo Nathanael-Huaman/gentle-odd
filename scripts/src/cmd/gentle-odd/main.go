@@ -9,6 +9,7 @@ import (
 	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/rdd"
 	"gentle-odd/internal/runner"
+	"gentle-odd/internal/sidebar"
 	"gentle-odd/internal/tui"
 )
 
@@ -34,6 +35,12 @@ func main() {
 		return
 	case "ui", "tui":
 		err = tui.RunCLI(os.Args[2:])
+	case "sidebar", "hud":
+		err = sidebar.RunCLI(os.Args[2:])
+	case "statusline":
+		err = sidebar.RunStatusline(os.Args[2:])
+	case "split":
+		err = sidebar.RunSplit(os.Args[2:])
 	case "hook":
 		err = hooks.RunCLI(os.Args[2:], os.Stdin, os.Stdout)
 	case "profile":
@@ -59,6 +66,9 @@ func printUsage() {
 
 Usage:
   gentle-odd [ui|tui] [--cwd <dir>] [--snapshot]
+  gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--snapshot] [--json] [--no-color] [--refresh <ms>]
+  gentle-odd split [--cwd <dir>] [--width <38-64>] [--print-only] [--no-color]
+  gentle-odd statusline [--cwd <dir>] [--json] [--no-color]
   gentle-odd hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>
   gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role|duplicate|rename|delete|export|import> [--pretty|--json] [flags]
   gentle-odd agent <run|run-parallel|roles> [--pretty|--json] [flags]
