@@ -656,9 +656,11 @@ func TestRunSplitCLI_TmuxPreferredInsideGhostty(t *testing.T) {
 	dir := t.TempDir()
 	origExec := splitExecFn
 	origGOOS := splitGOOSFn
+	origCols := splitTermColsFn
 	t.Cleanup(func() {
 		splitExecFn = origExec
 		splitGOOSFn = origGOOS
+		splitTermColsFn = origCols
 	})
 
 	var gotName string
@@ -667,6 +669,7 @@ func TestRunSplitCLI_TmuxPreferredInsideGhostty(t *testing.T) {
 		return nil, nil
 	}
 	splitGOOSFn = func() string { return "darwin" }
+	splitTermColsFn = func() int { return 214 }
 
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,7,0")
 	t.Setenv("TERM_PROGRAM", "ghostty")
@@ -677,6 +680,110 @@ func TestRunSplitCLI_TmuxPreferredInsideGhostty(t *testing.T) {
 	}
 	if gotName != "tmux" {
 		t.Fatalf("expected tmux to take precedence over Ghostty when $TMUX is set, got %q", gotName)
+	}
+}
+
+func TestRunSplitCLI_HelpInvalidFlagsAndQuoting(t *testing.T) {
+	origExec := splitExecFn
+	origSelf := splitExecutableFn
+	origGOOS := splitGOOSFn
+	origCols := splitTermColsFn
+	t.Cleanup(func() {
+		splitExecFn = origExec
+		splitExecutableFn = origSelf
+		splitGOOSFn = origGOOS
+		splitTermColsFn = origCols
+	})
+
+	execCalled := false
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		execCalled = true
+		return []byte("term-1\n"), nil
+	}
+
+	// 1. --help and -h write usage to caller-provided stdout without executing anything.
+	for _, helpFlag := range []string{"--help", "-h"} {
+		var out bytes.Buffer
+		if err := RunSplitCLI([]string{helpFlag}, &out); err != nil {
+			t.Fatalf("RunSplitCLI(%s) returned error: %v", helpFlag, err)
+		}
+		if execCalled {
+			t.Fatalf("RunSplitCLI(%s) must not call splitExecFn", helpFlag)
+		}
+		if !strings.Contains(out.String(), "Ghostty right sidebar width ratio percentage") {
+			t.Errorf("RunSplitCLI(%s) stdout missing ratio help text:\n%s", helpFlag, out.String())
+		}
+	}
+
+	// 2. Invalid flags write to caller-provided stdout and never call splitExecFn.
+	for _, badArgs := range [][]string{
+		{"--unknown"},
+		{"--width", "abc"},
+		{"--ratio", "xyz"},
+	} {
+		var out bytes.Buffer
+		err := RunSplitCLI(badArgs, &out)
+		if err == nil {
+			t.Fatalf("expected error for invalid split flags %v", badArgs)
+		}
+		if out.Len() == 0 {
+			t.Errorf("expected flag parse message on stdout for %v", badArgs)
+		}
+		if execCalled {
+			t.Fatalf("invalid split flags %v must not invoke splitExecFn", badArgs)
+		}
+	}
+
+	// 3. Spaces and single quotes in --cwd and selfBin.
+	base := t.TempDir()
+	quotedDir := filepath.Join(base, "my 'weird' dir")
+	if err := os.MkdirAll(quotedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	absQuotedDir, err := filepath.Abs(quotedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfBin := "/opt/my 'bin'/gentle-odd"
+	splitExecutableFn = func() (string, error) { return selfBin, nil }
+	splitGOOSFn = func() string { return "darwin" }
+	splitTermColsFn = func() int { return 214 }
+
+	t.Setenv("TMUX", "")
+	t.Setenv("TERM_PROGRAM", "ghostty")
+
+	var gotArgs []string
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		gotArgs = append([]string(nil), args...)
+		return []byte("term-q\n"), nil
+	}
+	var out bytes.Buffer
+	if err := RunSplitCLI([]string{"--cwd", quotedDir, "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI quoted Ghostty failed: %v", err)
+	}
+	if len(gotArgs) < 5 || gotArgs[3] != absQuotedDir {
+		t.Fatalf("expected argv[1] = %q, got %#v", absQuotedDir, gotArgs)
+	}
+	wantSidebar := shellQuote(selfBin) + " sidebar --cwd " + shellQuote(absQuotedDir)
+	if gotArgs[4] != wantSidebar {
+		t.Errorf("sidebarCmd = %q, want %q", gotArgs[4], wantSidebar)
+	}
+
+	// --print-only with quoted cwd/selfBin executes nothing and quotes safely.
+	execCalled = false
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		execCalled = true
+		return nil, nil
+	}
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", quotedDir, "--print-only", "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI quoted --print-only failed: %v", err)
+	}
+	if execCalled {
+		t.Fatal("--print-only must not call splitExecFn")
+	}
+	if !strings.Contains(boxColumnText(out.String(), ""), "my '\\''weird'\\'' dir") {
+		t.Errorf("expected shell-quoted directory in --print-only output:\n%s", out.String())
 	}
 }
 

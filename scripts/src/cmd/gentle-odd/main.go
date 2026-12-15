@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"gentle-odd/internal/design"
@@ -17,46 +18,53 @@ import (
 var version = "1.5.7"
 
 func main() {
+	os.Exit(run(os.Args[1:], os.Stderr))
+}
+
+func run(args []string, stderr io.Writer) int {
+	if stderr == nil {
+		stderr = os.Stderr
+	}
 	tui.Version = version
-	if len(os.Args) < 2 {
+	if len(args) < 1 {
 		// Default to interactive TUI when invoked with no arguments
 		if err := tui.RunCLI(nil); err != nil {
-			fmt.Fprintf(os.Stderr, "gentle-odd error: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "gentle-odd error: %v\n", err)
+			return 1
 		}
-		return
+		return 0
 	}
 
 	var err error
-	switch os.Args[1] {
+	switch args[0] {
 	case "--version", "-v", "version":
 		fmt.Printf("gentle-odd %s\n", version)
-		return
+		return 0
 	case "-h", "--help", "help":
 		printUsage()
-		return
+		return 0
 	case "ui", "tui":
-		err = tui.RunCLI(os.Args[2:])
+		err = tui.RunCLI(args[1:])
 	case "sidebar", "hud":
-		err = sidebar.RunCLI(os.Args[2:])
+		err = sidebar.RunCLI(args[1:])
 	case "statusline":
-		err = sidebar.RunStatusline(os.Args[2:])
+		err = sidebar.RunStatusline(args[1:])
 	case "split":
-		err = sidebar.RunSplit(os.Args[2:])
+		err = sidebar.RunSplit(args[1:])
 	case "start":
-		err = sidebar.RunStart(os.Args[2:])
+		err = sidebar.RunStart(args[1:])
 	case "hook":
-		err = hooks.RunCLI(os.Args[2:], os.Stdin, os.Stdout)
+		err = hooks.RunCLI(args[1:], os.Stdin, os.Stdout)
 	case "profile":
-		err = profiles.RunCLI(os.Args[2:])
+		err = profiles.RunCLI(args[1:])
 	case "agent":
-		err = runner.RunCLI(os.Args[2:])
+		err = runner.RunCLI(args[1:])
 	case "rdd":
-		err = rdd.RunCLI(os.Args[2:])
+		err = rdd.RunCLI(args[1:])
 	case "design":
-		err = design.RunCLI(os.Args[2:], version)
+		err = design.RunCLI(args[1:], version)
 	default:
-		err = fmt.Errorf("unknown command %q", os.Args[1])
+		err = fmt.Errorf("unknown command %q", args[0])
 	}
 
 	if err != nil {
@@ -66,11 +74,12 @@ func main() {
 			if code == 0 {
 				code = 1
 			}
-			os.Exit(code)
+			return code
 		}
-		fmt.Fprintf(os.Stderr, "gentle-odd error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "gentle-odd error: %v\n", err)
+		return 1
 	}
+	return 0
 }
 
 func printUsage() {

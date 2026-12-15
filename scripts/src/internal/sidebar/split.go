@@ -34,9 +34,10 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 		stdout = os.Stdout
 	}
 	fs := flag.NewFlagSet("split", flag.ContinueOnError)
+	fs.SetOutput(stdout)
 	cwdFlag := fs.String("cwd", "", "workspace directory")
 	widthFlag := fs.Int("width", DefaultWidth, "right sidebar width in columns (38-64)")
-	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "right sidebar width ratio percentage (20-50, used when --width is omitted)")
+	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "Ghostty right sidebar width ratio percentage (20-50, used when --width is omitted)")
 	printOnly := fs.Bool("print-only", false, "print copyable split commands instead of executing tmux or osascript")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	if err := fs.Parse(args); err != nil {

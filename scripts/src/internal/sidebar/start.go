@@ -68,7 +68,7 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	cwdFlag := fs.String("cwd", "", "workspace directory")
 	widthFlag := fs.Int("width", DefaultWidth, "right sidebar width in columns (38-64)")
-	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "right sidebar width ratio percentage (20-50, used when --width is omitted)")
+	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "Ghostty right sidebar width ratio percentage (20-50, used when --width is omitted)")
 	keepSidebar := fs.Bool("keep-sidebar", false, "keep the sidebar pane open after agy exits")
 	noSidebar := fs.Bool("no-sidebar", false, "launch agy without opening a sidebar pane")
 	printOnly := fs.Bool("print-only", false, "print the resolved launch plan without opening a pane or running agy")
@@ -96,17 +96,20 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 	agyArgs := append([]string(nil), fs.Args()...)
 	selfBin := resolveSelfBin()
 	width := ClampWidth(*widthFlag)
-	layout := resolveGhosttyLayout(widthSet, *widthFlag, *ratioFlag)
 
 	backend := resolveStartBackend(*noSidebar)
+	var layout ghosttyLayout
 	var sidebarCmd string
 	switch backend {
 	case "none":
 		sidebarCmd = "disabled (--no-sidebar)"
 	case "tmux":
 		sidebarCmd = buildSidebarCommand(selfBin, absCwd, true, width)
-	default:
+	case "ghostty":
+		layout = resolveGhosttyLayout(widthSet, *widthFlag, *ratioFlag)
 		sidebarCmd = buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols)
+	default:
+		sidebarCmd = buildSidebarCommand(selfBin, absCwd, widthSet, width)
 	}
 
 	if *printOnly {
@@ -222,11 +225,19 @@ func defaultStartRunAgy(absCwd string, agyArgs []string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	// Catch SIGINT in the parent wrapper (instead of signal.Ignore, which is
-	// inherited across execve) so Ctrl-C delivers SIGINT to agy while keeping
-	// the wrapper alive to run deferred sidebar cleanup.
-	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, syscall.SIGINT)
+	// Catch SIGINT, SIGTERM, and SIGHUP in the parent wrapper (instead of
+	// signal.Ignore, which is inherited across execve). On SIGINT, let the
+	// foreground process group deliver it to agy; on SIGTERM or SIGHUP, forward
+	// it to cmd.Process so agy terminates cleanly while keeping the wrapper alive
+	// to run deferred sidebar cleanup.
+	sigCh := make(chan os.Signal, 8)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	if err := cmd.Start(); err != nil {
+		signal.Stop(sigCh)
+		return fmt.Errorf("failed to launch %s: %w", agyBin, err)
+	}
+
+	proc := cmd.Process
 	stopDrain := make(chan struct{})
 	var drainWG sync.WaitGroup
 	drainWG.Add(1)
@@ -234,7 +245,10 @@ func defaultStartRunAgy(absCwd string, agyArgs []string) error {
 		defer drainWG.Done()
 		for {
 			select {
-			case <-sigCh:
+			case sig := <-sigCh:
+				if (sig == syscall.SIGTERM || sig == syscall.SIGHUP) && proc != nil {
+					_ = proc.Signal(sig)
+				}
 			case <-stopDrain:
 				return
 			}
@@ -246,7 +260,7 @@ func defaultStartRunAgy(absCwd string, agyArgs []string) error {
 		drainWG.Wait()
 	}()
 
-	err := cmd.Run()
+	err := cmd.Wait()
 	if err == nil {
 		return nil
 	}

@@ -153,7 +153,8 @@ gentle-odd start --print-only
 Or open only the right-hand split pane automatically inside `tmux` or macOS Ghostty (keeping focus on your left `agy` pane), or print exact copyable commands for `tmux`, Ghostty, iTerm2, Warp, and Zellij:
 
 ```bash
-gentle-odd split [--cwd <repo>] [--ratio 33] [--width 50]
+gentle-odd split [--cwd <repo>] [--ratio 33]      # Ghostty percentage (20-50)
+gentle-odd split [--cwd <repo>] [--width 50]      # explicit column width (38-64)
 gentle-odd split --print-only
 ```
 

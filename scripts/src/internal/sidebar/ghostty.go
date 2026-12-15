@@ -52,7 +52,6 @@ const ghosttyCloseAppleScript = `on run argv
 end run`
 
 type ghosttyLayout struct {
-	TotalCols       int
 	TargetRightCols int
 	RatioPct        int
 	ResizePx        int
@@ -119,7 +118,6 @@ func resolveGhosttyLayout(widthSet bool, explicitWidth, ratio int) ghosttyLayout
 	}
 
 	return ghosttyLayout{
-		TotalCols:       totalCols,
 		TargetRightCols: targetRight,
 		RatioPct:        clampedRatio,
 		ResizePx:        resizePx,
