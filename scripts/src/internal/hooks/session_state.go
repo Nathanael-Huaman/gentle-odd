@@ -13,13 +13,15 @@ import (
 
 // SessionState tracks per-conversation ephemeral ODD metrics in os.TempDir().
 type SessionState struct {
-	LastUserInput      string   `json:"lastUserInput,omitempty"`
-	DiscoveryCalls     int      `json:"discoveryCalls"`
-	BudgetWarned       bool     `json:"budgetWarned"`
-	MutatedFiles       bool     `json:"mutatedFiles"`
-	RanVerification    bool     `json:"ranVerification"`
-	StopChecked        bool     `json:"stopChecked"`
-	PendingNotices     []string `json:"pendingNotices,omitempty"`
+	LastUserInput    string   `json:"lastUserInput,omitempty"`
+	DiscoveryCalls   int      `json:"discoveryCalls"`
+	BudgetWarned     bool     `json:"budgetWarned"`
+	MutatedFiles     bool     `json:"mutatedFiles"`
+	RanVerification  bool     `json:"ranVerification"`
+	RanVerifier      bool     `json:"ran_verifier,omitempty"`
+	VerifierReminded bool     `json:"verifier_reminded,omitempty"`
+	StopChecked      bool     `json:"stopChecked"`
+	PendingNotices   []string `json:"pendingNotices,omitempty"`
 }
 
 func sessionStateDir() string {

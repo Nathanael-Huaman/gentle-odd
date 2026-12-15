@@ -3027,3 +3027,275 @@ func TestChildSessionStartCodegraphAwareness(t *testing.T) {
 		t.Errorf("hasCodegraphIndex(\"\") = true, want false")
 	}
 }
+
+func TestHighRiskVerifierReminderInPostToolUse_S4(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	runPostToolUseCLI := func(t *testing.T, conv, transcriptPath, toolName string, args map[string]any, toolResp string, errStr string) {
+		t.Helper()
+		payload := map[string]any{
+			"conversationId": conv,
+			"cwd":            repo,
+			"toolCall": map[string]any{
+				"name": toolName,
+				"args": args,
+			},
+		}
+		if transcriptPath != "" {
+			payload["transcriptPath"] = transcriptPath
+		}
+		if toolResp != "" {
+			payload["toolResponse"] = toolResp
+		}
+		if errStr != "" {
+			payload["error"] = errStr
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(raw), &out); err != nil {
+			t.Fatalf("RunCLI post-tool-use failed: %v", err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("PostToolUse must return {}, got %q", out.String())
+		}
+	}
+
+	assertPreInvocationHasVerifyCheck := func(t *testing.T, conv string, want bool) {
+		t.Helper()
+		pre := HandlePreInvocation(PreInvocationInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		})
+		joined := ""
+		for _, step := range pre.InjectSteps {
+			if step.SystemMessage != nil {
+				joined += step.SystemMessage.SystemMessage + "\n"
+			}
+		}
+		got := strings.Contains(joined, "ODD Verify check:")
+		if got != want {
+			t.Fatalf("PreInvocation ODD Verify check present=%v, want %v; output=%+v", got, want, pre)
+		}
+		if want && !strings.Contains(joined, "--telemetry-cwd") {
+			t.Errorf("expected --telemetry-cwd guidance in ODD Verify check message, got %q", joined)
+		}
+	}
+
+	// 1. rdd assess returning high_risk + review_due: true without prior verifier -> injects once; second identical call does NOT duplicate.
+	conv1 := "conv-s4-once"
+	highRiskDueJSON := `{"tier": "high_risk", "review_due": true, "review_due_reason": "high_risk"}`
+	runPostToolUseCLI(t, conv1, "", "run_command", map[string]any{
+		"CommandLine": "gentle-odd rdd assess --cwd " + repo + " --committed-only --json",
+	}, highRiskDueJSON, "")
+
+	st1 := loadSessionState(conv1)
+	if !st1.VerifierReminded || st1.RanVerifier {
+		t.Fatalf("unexpected state after first high_risk rdd assess: %+v", st1)
+	}
+	assertPreInvocationHasVerifyCheck(t, conv1, true)
+
+	// Second identical rdd assess must NOT duplicate reminder.
+	runPostToolUseCLI(t, conv1, "", "run_command", map[string]any{
+		"CommandLine": "rdd assess --json",
+	}, `{"tier":"high_risk","review_due":true}`, "")
+	assertPreInvocationHasVerifyCheck(t, conv1, false)
+
+	// Stop must NEVER block just because VerifierReminded is true.
+	stopOut := HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv1}, TerminationReason: "NO_TOOL_CALL"})
+	if stopOut.Decision != "stop" {
+		t.Fatalf("expected HandleStop to return stop, got %+v", stopOut)
+	}
+
+	// 2. rdd assess returning high_risk + review_due: false (already_reviewed) -> does NOT inject reminder.
+	conv2 := "conv-s4-already-reviewed"
+	runPostToolUseCLI(t, conv2, "", "run_command", map[string]any{
+		"CommandLine": "gentle-odd rdd assess --committed-only --json",
+	}, `{"tier": "high_risk", "review_due": false, "review_due_reason": "already_reviewed"}`, "")
+	st2 := loadSessionState(conv2)
+	if st2.VerifierReminded {
+		t.Fatalf("expected VerifierReminded=false when review_due=false, got %+v", st2)
+	}
+	assertPreInvocationHasVerifyCheck(t, conv2, false)
+
+	// 3. Verifier run via gentle-odd agent run --role gentle-ai-verify (and --role=gentle-ai-verify, run-parallel, and invoke_subagent) marks RanVerifier=true -> suppresses reminder.
+	for _, tc := range []struct {
+		name     string
+		toolName string
+		args     map[string]any
+		resp     string
+	}{
+		{
+			name:     "agent_run_space",
+			toolName: "run_command",
+			args:     map[string]any{"CommandLine": "gentle-odd agent run --role gentle-ai-verify --telemetry-cwd " + repo},
+		},
+		{
+			name:     "agent_run_equals",
+			toolName: "run_command",
+			args:     map[string]any{"CommandLine": "/usr/local/bin/gentle-odd agent run --role=gentle-ai-verify --prompt check"},
+		},
+		{
+			name:     "agent_run_parallel",
+			toolName: "run_command",
+			args:     map[string]any{"CommandLine": "gentle-odd agent run-parallel --spec /tmp/gentle-ai-verify.json"},
+		},
+		{
+			name:     "invoke_subagent_trimmed_ci",
+			toolName: "invoke_subagent",
+			args:     map[string]any{"TypeName": " Gentle-AI-Verify ", "Role": "Independent Verifier"},
+			resp:     "Created the following subagent: conv-verify-1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conv := "conv-s4-verify-" + tc.name
+			runPostToolUseCLI(t, conv, "", tc.toolName, tc.args, tc.resp, "")
+			st := loadSessionState(conv)
+			if !st.RanVerifier || st.VerifierReminded {
+				t.Fatalf("expected RanVerifier=true, VerifierReminded=false, got %+v", st)
+			}
+			runPostToolUseCLI(t, conv, "", "run_command", map[string]any{
+				"CommandLine": "gentle-odd rdd assess --json",
+			}, highRiskDueJSON, "")
+			assertPreInvocationHasVerifyCheck(t, conv, false)
+		})
+	}
+
+	// Failed verifier run must NOT mark RanVerifier=true.
+	convFailedVerify := "conv-s4-verify-failed"
+	runPostToolUseCLI(t, convFailedVerify, "", "run_command", map[string]any{
+		"CommandLine": "gentle-odd agent run --role gentle-ai-verify --prompt check",
+	}, "", "exit status 1")
+	if st := loadSessionState(convFailedVerify); st.RanVerifier {
+		t.Fatalf("failed verifier run must not mark RanVerifier=true: %+v", st)
+	}
+
+	// Worker prompt mentioning gentle-ai-verify must NOT mark RanVerifier=true.
+	convWorkerPrompt := "conv-s4-worker-mention"
+	runPostToolUseCLI(t, convWorkerPrompt, "", "run_command", map[string]any{
+		"CommandLine": `gentle-odd agent run --role gentle-ai-worker --prompt "Do not run gentle-ai-verify"`,
+	}, "", "")
+	if st := loadSessionState(convWorkerPrompt); st.RanVerifier {
+		t.Fatalf("worker prompt mentioning gentle-ai-verify must not mark RanVerifier=true: %+v", st)
+	}
+
+	// 4 & 5. Editing odd/tasks/feature.md does NOT reset RanVerifier; editing non-odd/ repo file or running worker DOES reset RanVerifier so subsequent rdd assess reminds again.
+	convCycle := "conv-s4-cycle"
+	runPostToolUseCLI(t, convCycle, "", "invoke_subagent", map[string]any{
+		"TypeName": "gentle-ai-verify",
+		"Role":     "Verifier",
+	}, "Created the following subagent: conv-v", "")
+	if st := loadSessionState(convCycle); !st.RanVerifier {
+		t.Fatalf("expected RanVerifier=true, got %+v", st)
+	}
+
+	// Edit odd/tasks/feature.md (relative & absolute) and external scratch -> RanVerifier stays true.
+	for _, p := range []string{
+		"odd/tasks/feature.md",
+		filepath.Join(repo, "odd", "tasks", "other.md"),
+		filepath.Join(t.TempDir(), "scratch.go"),
+	} {
+		runPostToolUseCLI(t, convCycle, "", "edit_file", map[string]any{"Path": p}, "", "")
+		if st := loadSessionState(convCycle); !st.RanVerifier {
+			t.Fatalf("editing %q must NOT reset RanVerifier, got %+v", p, st)
+		}
+	}
+	runPostToolUseCLI(t, convCycle, "", "run_command", map[string]any{
+		"CommandLine": "gentle-odd rdd assess --json",
+	}, highRiskDueJSON, "")
+	assertPreInvocationHasVerifyCheck(t, convCycle, false)
+
+	// Reset via non-odd/ file edit -> RanVerifier=false -> rdd assess reminds again.
+	runPostToolUseCLI(t, convCycle, "", "write_file", map[string]any{
+		"Path": filepath.Join(repo, "scripts", "src", "app.go"),
+	}, "", "")
+	if st := loadSessionState(convCycle); st.RanVerifier || st.VerifierReminded {
+		t.Fatalf("non-odd write must reset RanVerifier and VerifierReminded, got %+v", st)
+	}
+	runPostToolUseCLI(t, convCycle, "", "run_command", map[string]any{
+		"CommandLine": "gentle-odd rdd assess --json",
+	}, highRiskDueJSON, "")
+	assertPreInvocationHasVerifyCheck(t, convCycle, true)
+
+	// Reset via each worker/fix-agent invocation form -> RanVerifier=false -> rdd assess reminds again.
+	for _, tc := range []struct {
+		name     string
+		toolName string
+		args     map[string]any
+	}{
+		{
+			name:     "invoke_subagent_worker",
+			toolName: "invoke_subagent",
+			args:     map[string]any{"TypeName": "gentle-ai-worker"},
+		},
+		{
+			name:     "invoke_subagent_jd_fix",
+			toolName: "invoke_subagent",
+			args:     map[string]any{"TypeName": "jd-fix-agent"},
+		},
+		{
+			name:     "agent_run_worker",
+			toolName: "run_command",
+			args:     map[string]any{"CommandLine": "gentle-odd agent run --role gentle-ai-worker --prompt T1"},
+		},
+		{
+			name:     "agent_run_jd_fix",
+			toolName: "run_command",
+			args:     map[string]any{"CommandLine": "gentle-odd agent run --role=jd-fix-agent --prompt fix"},
+		},
+		{
+			name:     "agent_run_parallel_worker",
+			toolName: "run_command",
+			args:     map[string]any{"CommandLine": "gentle-odd agent run-parallel --spec /tmp/gentle-ai-worker.json"},
+		},
+	} {
+		t.Run("reset_"+tc.name, func(t *testing.T) {
+			conv := "conv-s4-" + tc.name
+			runPostToolUseCLI(t, conv, "", "invoke_subagent", map[string]any{"TypeName": "gentle-ai-verify"}, "", "")
+			if st := loadSessionState(conv); !st.RanVerifier {
+				t.Fatalf("expected RanVerifier=true before reset, got %+v", st)
+			}
+			runPostToolUseCLI(t, conv, "", tc.toolName, tc.args, "", "")
+			if st := loadSessionState(conv); st.RanVerifier || st.VerifierReminded {
+				t.Fatalf("expected %s to reset RanVerifier and VerifierReminded, got %+v", tc.name, st)
+			}
+			runPostToolUseCLI(t, conv, "", "run_command", map[string]any{
+				"CommandLine": "gentle-odd rdd assess --json",
+			}, highRiskDueJSON, "")
+			assertPreInvocationHasVerifyCheck(t, conv, true)
+		})
+	}
+
+	// 6. Child processes (GENTLE_ODD_CHILD=1 and native subagent via TranscriptPath) never get ODD Verify check or mutate verifier state.
+	convEnvChild := "conv-s4-env-child"
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	runPostToolUseCLI(t, convEnvChild, "", "run_command", map[string]any{
+		"CommandLine": "gentle-odd rdd assess --json",
+	}, highRiskDueJSON, "")
+	clearChildEnv(t)
+	if st := loadSessionState(convEnvChild); st.VerifierReminded || len(st.PendingNotices) > 0 {
+		t.Fatalf("GENTLE_ODD_CHILD=1 must never trigger ODD Verify check, got %+v", st)
+	}
+	assertPreInvocationHasVerifyCheck(t, convEnvChild, false)
+
+	childTranscript := filepath.Join(t.TempDir(), "native-child.jsonl")
+	childLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=parent-1 content=Work\n\n## Allowed edit surfaces\n- src/auth/**\n"}` + "\n"
+	if err := os.WriteFile(childTranscript, []byte(childLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	convNativeChild := "conv-s4-native-child"
+	runPostToolUseCLI(t, convNativeChild, childTranscript, "invoke_subagent", map[string]any{"TypeName": "gentle-ai-verify"}, "", "")
+	runPostToolUseCLI(t, convNativeChild, childTranscript, "run_command", map[string]any{
+		"CommandLine": "gentle-odd rdd assess --json",
+	}, highRiskDueJSON, "")
+	if st := loadSessionState(convNativeChild); st.RanVerifier || st.VerifierReminded || len(st.PendingNotices) > 0 {
+		t.Fatalf("native child must never update verifier state or trigger ODD Verify check, got %+v", st)
+	}
+	assertPreInvocationHasVerifyCheck(t, convNativeChild, false)
+}

@@ -897,6 +897,7 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 	tool := strings.ToLower(strings.TrimSpace(in.ToolCall.Name))
 	cwd := resolveWorkingDir(in.CommonInput)
 	targetPath := extractFilePathArg(in.ToolCall.Args)
+	anyChild := isAnyChild(in.CommonInput)
 
 	switch {
 	case discoveryTools[tool]:
@@ -913,9 +914,16 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 		}
 		st.DiscoveryCalls = 0
 		st.BudgetWarned = false
+		if !anyChild && !hasToolError(in.Error, extra) && isNonODDRepoWrite(cwd, targetPath) {
+			st.RanVerifier = false
+			st.VerifierReminded = false
+		}
 	case tool == "invoke_subagent":
 		st.DiscoveryCalls = 0
 		st.BudgetWarned = false
+		if !anyChild {
+			updateVerifierStateForSubagent(st, in.ToolCall.Args, in.Error, extra)
+		}
 	case tool == "run_command":
 		cmdLine := extractCommandArg(in.ToolCall.Args)
 		if strings.Contains(cmdLine, "gentle-odd agent run") {
@@ -931,11 +939,14 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 				st.PendingNotices = append(st.PendingNotices, report)
 			}
 		}
+		if !anyChild {
+			updateVerifierStateForCommand(st, cmdLine, in.Error, extra)
+		}
 	}
 
 	_ = saveSessionState(in.ConversationID, st)
 
-	if !isAnyChild(in.CommonInput) {
+	if !anyChild {
 		repoRoot := resolveTelemetryRepoRoot(cwd)
 		_ = telemetry.UpdateSession(repoRoot, func(s *telemetry.SessionInfo) {
 			s.LastTool = in.ToolCall.Name
@@ -1224,4 +1235,113 @@ func recordPostToolNativeAgent(repoRoot string, args map[string]any, errStr stri
 		status = "failed"
 	}
 	_ = telemetry.FinishNativeAgent(repoRoot, roleName, status)
+}
+
+const verifierReminderMessage = "ODD Verify check: rdd assess reported high_risk without an observed gentle-ai-verify run since the last change. Per ODD Trigger 3, run gentle-ai-verify in an isolated mktemp -d scratch copy (with --telemetry-cwd <repo>) before closing or acknowledging."
+
+var (
+	agentRunCmdRe         = regexp.MustCompile(`(?i)(?:^|[\s/'";&|])gentle-odd\s+agent\s+run(?:\s|$)`)
+	agentRunParallelCmdRe = regexp.MustCompile(`(?i)(?:^|[\s/'";&|])gentle-odd\s+agent\s+run-parallel(?:\s|$)`)
+	agentRoleFlagRe       = regexp.MustCompile(`(?i)(?:^|\s)--role(?:=|\s+)['"]?([a-z0-9_-]+)['"]?(?:\s|$)`)
+	rddAssessCmdRe        = regexp.MustCompile(`(?i)(?:^|[\s/'";&|])(?:gentle-odd\s+)?rdd\s+assess(?:\s|$)`)
+	rddHighRiskTierRe     = regexp.MustCompile(`"tier"\s*:\s*"high_risk"`)
+	rddReviewDueTrueRe    = regexp.MustCompile(`"review_due"\s*:\s*true\b`)
+)
+
+func hasToolError(errStr string, extra postToolUseExtra) bool {
+	return strings.TrimSpace(errStr) != "" ||
+		(extra.ExitCode != nil && *extra.ExitCode != 0) ||
+		(extra.ExitCodeSnake != nil && *extra.ExitCodeSnake != 0)
+}
+
+func isNonODDRepoWrite(cwd, targetPath string) bool {
+	if strings.TrimSpace(targetPath) == "" {
+		return true
+	}
+	rel, err := guard.ResolveRepoRelative(cwd, targetPath)
+	if err != nil {
+		return false
+	}
+	return rel != "odd" && !strings.HasPrefix(rel, "odd/")
+}
+
+func removeNotice(notices []string, target string) []string {
+	if len(notices) == 0 {
+		return nil
+	}
+	var filtered []string
+	for _, n := range notices {
+		if n != target {
+			filtered = append(filtered, n)
+		}
+	}
+	return filtered
+}
+
+func markVerifierRan(st *SessionState) {
+	st.RanVerifier = true
+	st.VerifierReminded = false
+	st.PendingNotices = removeNotice(st.PendingNotices, verifierReminderMessage)
+}
+
+func resetVerifierFreshness(st *SessionState) {
+	st.RanVerifier = false
+	st.VerifierReminded = false
+}
+
+func updateVerifierStateForSubagent(st *SessionState, args map[string]any, errStr string, extra postToolUseExtra) {
+	typeName := strings.ToLower(extractStringArg(args, "TypeName", "typeName", "type_name"))
+	switch typeName {
+	case "gentle-ai-verify":
+		if !hasToolError(errStr, extra) {
+			markVerifierRan(st)
+		}
+	case "gentle-ai-worker", "jd-fix-agent":
+		resetVerifierFreshness(st)
+	}
+}
+
+func classifyAgentRunCommand(cmdLine string) string {
+	if agentRunCmdRe.MatchString(cmdLine) {
+		if m := agentRoleFlagRe.FindStringSubmatch(cmdLine); len(m) > 1 {
+			switch strings.ToLower(strings.TrimSpace(m[1])) {
+			case "gentle-ai-verify":
+				return "verifier"
+			case "gentle-ai-worker", "jd-fix-agent":
+				return "worker"
+			}
+		}
+		return ""
+	}
+	if agentRunParallelCmdRe.MatchString(cmdLine) {
+		lower := strings.ToLower(cmdLine)
+		if strings.Contains(lower, "gentle-ai-worker") || strings.Contains(lower, "jd-fix-agent") {
+			return "worker"
+		}
+		if strings.Contains(lower, "gentle-ai-verify") {
+			return "verifier"
+		}
+	}
+	return ""
+}
+
+func updateVerifierStateForCommand(st *SessionState, cmdLine, errStr string, extra postToolUseExtra) {
+	switch classifyAgentRunCommand(cmdLine) {
+	case "verifier":
+		if !hasToolError(errStr, extra) {
+			markVerifierRan(st)
+		}
+	case "worker":
+		resetVerifierFreshness(st)
+	}
+
+	if rddAssessCmdRe.MatchString(cmdLine) {
+		respText := extra.combinedText()
+		if rddHighRiskTierRe.MatchString(respText) && rddReviewDueTrueRe.MatchString(respText) {
+			if !st.RanVerifier && !st.VerifierReminded {
+				st.VerifierReminded = true
+				st.PendingNotices = append(st.PendingNotices, verifierReminderMessage)
+			}
+		}
+	}
 }
