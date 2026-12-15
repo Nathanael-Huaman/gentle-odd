@@ -6,14 +6,14 @@ import (
 )
 
 func TestTUIVersionRenderingAndHelpExitsNil(t *testing.T) {
-	if Version != "1.5.6" {
-		t.Fatalf("tui.Version = %q, want %q", Version, "1.5.6")
+	if Version != "1.5.7" {
+		t.Fatalf("tui.Version = %q, want %q", Version, "1.5.7")
 	}
 
 	app, _ := newTUIApp(t, []string{"model-a"})
 	rendered := app.Render()
-	if !strings.Contains(rendered, "gentle-odd v1.5.6") {
-		t.Fatalf("expected TUI header to render gentle-odd v1.5.6, got:\n%s", rendered)
+	if !strings.Contains(rendered, "gentle-odd v1.5.7") {
+		t.Fatalf("expected TUI header to render gentle-odd v1.5.7, got:\n%s", rendered)
 	}
 
 	orig := Version

@@ -9,7 +9,7 @@ import (
 )
 
 // Version is the plugin release version displayed in the TUI header, synced from main.
-var Version = "1.5.6"
+var Version = "1.5.7"
 
 const (
 	ansiReset = "\x1b[0m"
@@ -120,7 +120,7 @@ func (a *App) Render() string {
 	// Top Header Card
 	ver := strings.TrimSpace(Version)
 	if ver == "" {
-		ver = "1.5.6"
+		ver = "1.5.7"
 	}
 	b.WriteString(boxTop(ansiPink+ansiBold+"gentle-odd v"+ver+ansiReset+ansiDim+" · ODD Control Panel"+ansiReset, w))
 	b.WriteString(boxLine(ansiDim+"Workspace: "+ansiReset+truncatePlain(a.Cwd, w-16), w))

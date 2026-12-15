@@ -13,7 +13,7 @@ import (
 	"gentle-odd/internal/tui"
 )
 
-var version = "1.5.6"
+var version = "1.5.7"
 
 func main() {
 	tui.Version = version
