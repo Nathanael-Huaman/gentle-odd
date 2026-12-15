@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,22 +22,49 @@ func TestBuildAgyArgsAndValidation(t *testing.T) {
 			t.Errorf("expected %q in args: %s", want, joined)
 		}
 	}
-	if strings.Contains(joined, "--mode plan") {
-		t.Errorf("read-only args must omit --mode plan when --disable-slash-commands is set: %s", joined)
+	if slices.Contains(args, "--mode") || slices.Contains(args, "--settings") {
+		t.Errorf("read-only args must omit --mode and --settings: %v", args)
 	}
 
-	// Workers and verifiers use --mode accept-edits --sandbox (never --dangerously-skip-permissions or --mode auto)
+	// Writers and verifiers use --mode auto --settings <json> without --sandbox by default
 	for _, role := range []string{"gentle-ai-worker", "gentle-ai-verify", "jd-fix-agent"} {
 		wArgs := BuildAgyArgs(TaskSpec{Role: role, Prompt: "run tests"}, "claude-sonnet-5-5-high", "high")
 		wJoined := strings.Join(wArgs, " ")
-		for _, want := range []string{"--mode accept-edits", "--sandbox", "--model claude-sonnet-5-5-high", "--effort high"} {
+		wantSettings := ChildHeadlessSettingsJSON(role)
+		if wantSettings == "" {
+			t.Fatalf("expected non-empty ChildHeadlessSettingsJSON for %s", role)
+		}
+		for _, want := range []string{"--mode auto", "--settings " + wantSettings, "--model claude-sonnet-5-5-high", "--effort high"} {
 			if !strings.Contains(wJoined, want) {
 				t.Errorf("role %s expected %q in args: %s", role, want, wJoined)
 			}
 		}
-		if strings.Contains(wJoined, "--dangerously-skip-permissions") || strings.Contains(wJoined, "--mode auto") {
-			t.Errorf("role %s must not use --dangerously-skip-permissions or --mode auto: %s", role, wJoined)
+		for _, forbidden := range []string{"--dangerously-skip-permissions", "--mode accept-edits", "--sandbox"} {
+			if strings.Contains(wJoined, forbidden) {
+				t.Errorf("role %s must not use %q by default: %s", role, forbidden, wJoined)
+			}
 		}
+
+		// Opt-in via spec.Sandbox
+		sbArgs := BuildAgyArgs(TaskSpec{Role: role, Prompt: "run tests", Sandbox: true}, "claude-sonnet-5-5-high", "high")
+		sbJoined := strings.Join(sbArgs, " ")
+		if !strings.Contains(sbJoined, "--sandbox") || !strings.Contains(sbJoined, "--mode auto") {
+			t.Errorf("role %s with spec.Sandbox=true expected --mode auto and --sandbox: %s", role, sbJoined)
+		}
+	}
+
+	// Opt-in via GENTLE_ODD_CHILD_SANDBOX env
+	if EnvChildSandbox != "GENTLE_ODD_CHILD_SANDBOX" {
+		t.Fatalf("EnvChildSandbox = %q, want GENTLE_ODD_CHILD_SANDBOX", EnvChildSandbox)
+	}
+	for _, envVal := range []string{"1", "true", "TRUE"} {
+		t.Run("env_sandbox_"+envVal, func(t *testing.T) {
+			t.Setenv(EnvChildSandbox, envVal)
+			args := BuildAgyArgs(TaskSpec{Role: "gentle-ai-worker", Prompt: "work"}, "", "")
+			if !strings.Contains(strings.Join(args, " "), "--sandbox") {
+				t.Errorf("expected --sandbox when %s=%s, got %v", EnvChildSandbox, envVal, args)
+			}
+		})
 	}
 
 	// Parallel writers with overlapping surfaces must fail preflight
@@ -705,3 +733,292 @@ printf '{"session_id":"s-ok","usage":{"input_tokens":1000,"output_tokens":250,"t
 		t.Errorf("expected failed review-risk agent entry with exit code 2, got %+v", st.Agents)
 	}
 }
+
+func TestChildHeadlessSettingsJSON(t *testing.T) {
+	for _, ro := range []string{"gentle-ai-explore", "review-risk", "review-readability", "review-reliability", "review-resilience", "jd-judge-a", "jd-judge-b", "unknown-role", ""} {
+		if got := ChildHeadlessSettingsJSON(ro); got != "" {
+			t.Errorf("ChildHeadlessSettingsJSON(%q) = %q, want empty", ro, got)
+		}
+	}
+
+	expectedTools := []string{
+		"git", "go", "node", "npm", "npx", "pnpm", "yarn", "bun",
+		"python", "python3", "pytest", "uv", "pip", "cargo", "rustc",
+		"make", "cmake", "mvn", "gradle", "dotnet", "ruby", "bundle",
+		"php", "composer", "swift", "zig", "sh", "bash", "env",
+		"mktemp", "cp", "mv", "rm", "mkdir", "touch", "chmod", "ls",
+		"cat", "head", "tail", "wc", "grep", "rg", "find", "sed",
+		"awk", "sort", "uniq", "tr", "cut", "diff", "jq", "echo",
+		"printf", "pwd", "which", "true", "false", "test", "timeout",
+		"gentle-odd", "gentle-ai", "agy",
+	}
+
+	for _, role := range []string{"gentle-ai-worker", "jd-fix-agent", "gentle-ai-verify"} {
+		raw := ChildHeadlessSettingsJSON(role)
+		if raw == "" {
+			t.Fatalf("ChildHeadlessSettingsJSON(%q) returned empty", role)
+		}
+		if strings.ContainsAny(raw, "\n\r") {
+			t.Errorf("ChildHeadlessSettingsJSON(%q) must be compact single-line JSON, got %q", role, raw)
+		}
+		var parsed struct {
+			Permissions struct {
+				Allow []string `json:"allow"`
+			} `json:"permissions"`
+		}
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("ChildHeadlessSettingsJSON(%q) invalid JSON: %v\n%s", role, err, raw)
+		}
+		allowSet := make(map[string]bool, len(parsed.Permissions.Allow))
+		for _, entry := range parsed.Permissions.Allow {
+			allowSet[entry] = true
+		}
+		for _, tool := range expectedTools {
+			want := "command(" + tool + ")"
+			if !allowSet[want] {
+				t.Errorf("role %s missing %q in allow list", role, want)
+			}
+		}
+	}
+}
+
+func TestRunTaskDeniedActionsEmptyResponseFailsWithoutFallback(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	t.Setenv(EnvChild, "")
+	t.Setenv(EnvDepth, "")
+
+	stubDir := t.TempDir()
+	countFile := filepath.Join(stubDir, "calls.txt")
+	stub := filepath.Join(stubDir, "agy-denied.sh")
+	script := `#!/bin/sh
+echo x >> "` + countFile + `"
+printf '{"session_id":"s-deny","status":"OK","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}\n'
+exit 0
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "exp-deny",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Prompt: "inspect repo",
+	})
+	if err == nil {
+		t.Fatalf("expected failure when denied_actions non-empty and response empty, got res=%+v", res)
+	}
+	if res.ExitCode != 1 {
+		t.Errorf("ExitCode = %d, want 1", res.ExitCode)
+	}
+	if res.FallbackUsed {
+		t.Errorf("FallbackUsed = true, want false (permission auto-deny must not retry fallback)")
+	}
+	if len(res.DeniedActions) != 1 || res.DeniedActions[0] != (DeniedAction{Action: "command", DisplayName: "Bash"}) {
+		t.Errorf("DeniedActions = %+v, want [{command Bash}]", res.DeniedActions)
+	}
+	if !strings.Contains(res.Error, "command: Bash") {
+		t.Errorf("Error = %q, want mention of 'command: Bash'", res.Error)
+	}
+
+	callsData, rErr := os.ReadFile(countFile)
+	if rErr != nil {
+		t.Fatal(rErr)
+	}
+	if lines := strings.Count(string(callsData), "\n"); lines != 1 {
+		t.Errorf("agy invoked %d times, want 1 (no fallback retry)", lines)
+	}
+
+	st, err := telemetry.LoadRepoState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].Status != "failed" || st.Agents[0].ExitCode == nil || *st.Agents[0].ExitCode != 1 {
+		t.Errorf("expected failed telemetry with exit 1, got %+v", st.Agents)
+	}
+}
+
+func TestRunTaskDeniedActionsRecoveredWithNonEmptyResponse(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	t.Setenv(EnvChild, "")
+	t.Setenv(EnvDepth, "")
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-recovered.sh")
+	script := `#!/bin/sh
+echo "non-json diagnostic line"
+printf '{"session_id":"s-rec","status":"OK","response":"Recovered answer","denied_actions":[{"action":"write","display_name":"WriteFile"}]}\n'
+exit 0
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "exp-rec",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Prompt: "inspect repo",
+	})
+	if err != nil {
+		t.Fatalf("expected recovery success, got err=%v res=%+v", err, res)
+	}
+	if res.ExitCode != 0 {
+		t.Errorf("ExitCode = %d, want 0", res.ExitCode)
+	}
+	if len(res.DeniedActions) != 1 || res.DeniedActions[0] != (DeniedAction{Action: "write", DisplayName: "WriteFile"}) {
+		t.Errorf("DeniedActions = %+v, want [{write WriteFile}]", res.DeniedActions)
+	}
+
+	st, err := telemetry.LoadRepoState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].Status != "done" {
+		t.Errorf("expected done telemetry, got %+v", st.Agents)
+	}
+}
+
+func TestRunTaskErrorOrFailedStatusWithEmptyResponseFails(t *testing.T) {
+	for _, status := range []string{"ERROR", "FAILED", "error"} {
+		t.Run(status, func(t *testing.T) {
+			dir := organicWorkspace(t, "")
+			t.Setenv(EnvChild, "")
+			t.Setenv(EnvDepth, "")
+
+			stubDir := t.TempDir()
+			countFile := filepath.Join(stubDir, "calls.txt")
+			stub := filepath.Join(stubDir, "agy-err-status.sh")
+			script := "#!/bin/sh\necho x >> \"" + countFile + "\"\nprintf '{\"status\":\"" + status + "\",\"response\":\"   \"}\\n'\nexit 0\n"
+			if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(EnvAgyBin, stub)
+
+			res, err := RunTask(context.Background(), TaskSpec{
+				ID:     "exp-err",
+				Role:   "gentle-ai-explore",
+				Cwd:    dir,
+				Prompt: "inspect",
+			})
+			if err == nil {
+				t.Fatalf("expected error for status=%s with empty response, got res=%+v", status, res)
+			}
+			if res.ExitCode != 1 {
+				t.Errorf("ExitCode = %d, want 1", res.ExitCode)
+			}
+			if res.FallbackUsed {
+				t.Errorf("FallbackUsed = true, want false")
+			}
+			if !strings.Contains(strings.ToUpper(res.Error), strings.ToUpper(status)) {
+				t.Errorf("Error = %q, want mention of %s", res.Error, status)
+			}
+
+			callsData, rErr := os.ReadFile(countFile)
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			if lines := strings.Count(string(callsData), "\n"); lines != 1 {
+				t.Errorf("agy invoked %d times, want 1", lines)
+			}
+
+			st, err := telemetry.LoadRepoState(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(st.Agents) != 1 || st.Agents[0].Status != "failed" {
+				t.Errorf("expected failed telemetry, got %+v", st.Agents)
+			}
+		})
+	}
+}
+
+func TestRunnerPrettyDisplaysSanitizedDeniedActionsAndSandboxFlag(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	t.Setenv("GENTLE_ODD_OUTPUT", "")
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("GENTLE_ODD_COLOR", "never")
+	t.Setenv(EnvChild, "")
+	t.Setenv(EnvDepth, "")
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-pretty-deny.sh")
+	script := `#!/bin/sh
+ARGS="$*"
+printf '{"status":"OK","response":"ok %s","denied_actions":[{"action":"command","display_name":"\\u001b[31mBash\\u001b[0m"}]}\n' "$ARGS"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	// Single run pretty output shows sanitized Denied info
+	prettyRun, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-explore", "--cwd", dir, "--prompt", "map", "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("agent run --pretty failed: %v", err)
+	}
+	if !strings.Contains(prettyRun, "Denied") || !strings.Contains(prettyRun, "command: Bash") {
+		t.Errorf("expected sanitized Denied info in printAgentRun:\n%s", prettyRun)
+	}
+	if strings.Contains(prettyRun, "\x1b[31m") {
+		t.Errorf("pretty output leaked ANSI escape sequence:\n%q", prettyRun)
+	}
+
+	// Parallel run pretty output shows sanitized Denied info
+	specPath := filepath.Join(t.TempDir(), "specs.json")
+	specsJSON, _ := json.Marshal([]TaskSpec{
+		{ID: "e1", Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan A"},
+	})
+	if err := os.WriteFile(specPath, specsJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prettyPar, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run-parallel", "--spec", specPath, "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("agent run-parallel --pretty failed: %v", err)
+	}
+	if !strings.Contains(prettyPar, "Denied: command: Bash") {
+		t.Errorf("expected sanitized Denied info in printAgentParallel:\n%s", prettyPar)
+	}
+	if strings.Contains(prettyPar, "\x1b[31m") {
+		t.Errorf("parallel pretty output leaked ANSI escape sequence:\n%q", prettyPar)
+	}
+
+	// --sandbox flag on `gentle-odd agent run` for writer role
+	rawNoSandbox, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-worker", "--cwd", dir, "--surface", "src/**", "--prompt", "Spec: odd/tasks/feature.md, T1\nwork", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("agent run worker without --sandbox failed: %v", err)
+	}
+	var resNoSB RunResult
+	if err := json.Unmarshal([]byte(rawNoSandbox), &resNoSB); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(resNoSB.Output, "--sandbox") {
+		t.Errorf("worker without --sandbox must not pass --sandbox, got output=%s", resNoSB.Output)
+	}
+	if !strings.Contains(resNoSB.Output, "--mode auto") {
+		t.Errorf("worker must pass --mode auto, got output=%s", resNoSB.Output)
+	}
+
+	rawWithSandbox, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-worker", "--cwd", dir, "--surface", "src/**", "--prompt", "Spec: odd/tasks/feature.md, T1\nwork", "--sandbox", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("agent run worker with --sandbox failed: %v", err)
+	}
+	var resWithSB RunResult
+	if err := json.Unmarshal([]byte(rawWithSandbox), &resWithSB); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resWithSB.Output, "--sandbox") {
+		t.Errorf("worker with --sandbox must pass --sandbox, got output=%s", resWithSB.Output)
+	}
+}
+

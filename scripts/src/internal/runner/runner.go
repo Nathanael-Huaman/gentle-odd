@@ -35,6 +35,7 @@ const (
 	EnvAllowedSurfaces = "GENTLE_ODD_ALLOWED_SURFACES"
 	EnvDepth           = "GENTLE_ODD_DEPTH"
 	EnvAgyBin          = "GENTLE_ODD_AGY_BIN"
+	EnvChildSandbox    = "GENTLE_ODD_CHILD_SANDBOX"
 )
 
 var (
@@ -67,6 +68,7 @@ type TaskSpec struct {
 	Effort     string        `json:"effort,omitempty"`
 	Surfaces   []string      `json:"surfaces,omitempty"`
 	JSONSchema string        `json:"jsonSchema,omitempty"`
+	Sandbox    bool          `json:"sandbox,omitempty"`
 	Timeout    time.Duration `json:"-"`
 	TimeoutSec int           `json:"timeoutSeconds,omitempty"`
 }
@@ -110,20 +112,27 @@ func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// DeniedAction describes a tool or command auto-denied by headless `agy`.
+type DeniedAction struct {
+	Action      string `json:"action,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+}
+
 // RunResult is the structured output of one child execution.
 type RunResult struct {
-	ID             string   `json:"id,omitempty"`
-	Role           string   `json:"role"`
-	Model          string   `json:"model,omitempty"`
-	Effort         string   `json:"effort,omitempty"`
-	Attempted      []string `json:"attemptedModels,omitempty"`
-	FallbackUsed   bool     `json:"fallbackUsed"`
-	ExitCode       int      `json:"exitCode"`
-	DurationMs     int64    `json:"durationMs"`
-	Output         string   `json:"output"`
-	Stderr         string   `json:"stderr,omitempty"`
-	Error          string   `json:"error,omitempty"`
-	AllowedSurface []string `json:"allowedSurfaces,omitempty"`
+	ID             string         `json:"id,omitempty"`
+	Role           string         `json:"role"`
+	Model          string         `json:"model,omitempty"`
+	Effort         string         `json:"effort,omitempty"`
+	Attempted      []string       `json:"attemptedModels,omitempty"`
+	FallbackUsed   bool           `json:"fallbackUsed"`
+	ExitCode       int            `json:"exitCode"`
+	DurationMs     int64          `json:"durationMs"`
+	Output         string         `json:"output"`
+	Stderr         string         `json:"stderr,omitempty"`
+	Error          string         `json:"error,omitempty"`
+	DeniedActions  []DeniedAction `json:"deniedActions,omitempty"`
+	AllowedSurface []string       `json:"allowedSurfaces,omitempty"`
 }
 
 type stringList []string
@@ -154,6 +163,60 @@ func currentDepth() int {
 	return 0
 }
 
+var childHeadlessSettingsJSON = func() string {
+	tools := []string{
+		"git", "go", "node", "npm", "npx", "pnpm", "yarn", "bun",
+		"python", "python3", "pytest", "uv", "pip", "cargo", "rustc",
+		"make", "cmake", "mvn", "gradle", "dotnet", "ruby", "bundle",
+		"php", "composer", "swift", "zig", "sh", "bash", "env",
+		"mktemp", "cp", "mv", "rm", "mkdir", "touch", "chmod", "ls",
+		"cat", "head", "tail", "wc", "grep", "rg", "find", "sed",
+		"awk", "sort", "uniq", "tr", "cut", "diff", "jq", "echo",
+		"printf", "pwd", "which", "true", "false", "test", "timeout",
+		"gentle-odd", "gentle-ai", "agy",
+	}
+	allow := make([]string, len(tools))
+	for i, tool := range tools {
+		allow[i] = "command(" + tool + ")"
+	}
+	payload := struct {
+		Permissions struct {
+			Allow []string `json:"allow"`
+		} `json:"permissions"`
+	}{}
+	payload.Permissions.Allow = allow
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}()
+
+// ChildHeadlessSettingsJSON returns an ephemeral `--settings` JSON payload for
+// headless writer and verifier roles, pre-allowing standard non-destructive
+// dev/build/test/inspection commands so `--mode auto` does not silently auto-deny
+// tool calls. Read-only and unknown roles return "".
+//
+// Security boundary: `gentle-odd`'s `PreToolUse` hook (`GENTLE_ODD_CHILD=1`)
+// remains the authoritative guard for every child command and file edit
+// (enforcing `Allowed edit surfaces`, read-only repo protection on
+// `gentle-ai-verify`, destructive command blocking, and forbidding `git commit`
+// / `git push`).
+func ChildHeadlessSettingsJSON(role string) string {
+	if WriterRoles[role] || role == "gentle-ai-verify" {
+		return childHeadlessSettingsJSON
+	}
+	return ""
+}
+
+func childSandboxEnabled(spec TaskSpec) bool {
+	if spec.Sandbox {
+		return true
+	}
+	v := strings.TrimSpace(os.Getenv(EnvChildSandbox))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
 // BuildAgyArgs constructs the exact `agy -p` command-line arguments for a role.
 func BuildAgyArgs(spec TaskSpec, model, effort string) []string {
 	args := []string{
@@ -173,7 +236,10 @@ func BuildAgyArgs(spec TaskSpec, model, effort string) []string {
 	if ReadOnlyRoles[spec.Role] {
 		args = append(args, "--sandbox")
 	} else if WriterRoles[spec.Role] || spec.Role == "gentle-ai-verify" {
-		args = append(args, "--mode", "accept-edits", "--sandbox")
+		args = append(args, "--mode", "auto", "--settings", ChildHeadlessSettingsJSON(spec.Role))
+		if childSandboxEnabled(spec) {
+			args = append(args, "--sandbox")
+		}
 	}
 	return args
 }
@@ -452,9 +518,21 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			Error:          errMsg,
 			AllowedSurface: validatedSurfaces,
 		}
+		parsed := parseAgyOutput(res.Output)
+		if len(parsed.DeniedActions) > 0 {
+			res.DeniedActions = parsed.DeniedActions
+		}
 		lastResult = res
 
 		if runErr == nil {
+			if failMsg := classifyHeadlessFailure(parsed); failMsg != "" {
+				res.ExitCode = 1
+				res.Error = failMsg
+				lastResult = res
+				failErr := fmt.Errorf("%s", failMsg)
+				finishTelemetry(res, failErr)
+				return res, failErr
+			}
 			finishTelemetry(res, nil)
 			return res, nil
 		}
@@ -468,6 +546,71 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	allFailedErr := fmt.Errorf("all model candidates failed for role %s", spec.Role)
 	finishTelemetry(lastResult, allFailedErr)
 	return lastResult, allFailedErr
+}
+
+type agyOutputEnvelope struct {
+	Status        string         `json:"status"`
+	Response      string         `json:"response"`
+	DeniedActions []DeniedAction `json:"denied_actions"`
+}
+
+func parseAgyOutput(raw string) agyOutputEnvelope {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return agyOutputEnvelope{}
+	}
+	var env agyOutputEnvelope
+	if err := json.Unmarshal([]byte(trimmed), &env); err == nil {
+		return env
+	}
+	lines := strings.Split(trimmed, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || line[0] != '{' {
+			continue
+		}
+		var lineEnv agyOutputEnvelope
+		if err := json.Unmarshal([]byte(line), &lineEnv); err == nil {
+			return lineEnv
+		}
+	}
+	return agyOutputEnvelope{}
+}
+
+func formatDeniedActions(actions []DeniedAction) string {
+	if len(actions) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(actions))
+	for _, d := range actions {
+		act := strings.TrimSpace(cliout.SanitizeText(d.Action))
+		disp := strings.TrimSpace(cliout.SanitizeText(d.DisplayName))
+		switch {
+		case act != "" && disp != "":
+			parts = append(parts, act+": "+disp)
+		case act != "":
+			parts = append(parts, act)
+		case disp != "":
+			parts = append(parts, disp)
+		default:
+			parts = append(parts, "unknown")
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func classifyHeadlessFailure(parsed agyOutputEnvelope) string {
+	if strings.TrimSpace(parsed.Response) != "" {
+		return ""
+	}
+	if len(parsed.DeniedActions) > 0 {
+		return fmt.Sprintf("headless agy permission auto-denied (%s) with empty response", formatDeniedActions(parsed.DeniedActions))
+	}
+	status := strings.TrimSpace(cliout.SanitizeText(parsed.Status))
+	if strings.EqualFold(status, "ERROR") || strings.EqualFold(status, "FAILED") {
+		return fmt.Sprintf("headless agy returned status %s with empty response", status)
+	}
+	return ""
 }
 
 func isRetryableModelFailure(text string) bool {
@@ -649,6 +792,7 @@ func RunCLI(args []string) error {
 		model := fs.String("model", "", "override model id")
 		effort := fs.String("effort", "", "override effort level")
 		schema := fs.String("json-schema", "", "optional json schema string or file path")
+		sandbox := fs.Bool("sandbox", false, "enable sandbox mode for writer/verify roles")
 		timeoutSec := fs.Int("timeout", 600, "timeout in seconds")
 		var surfaces stringList
 		fs.Var(&surfaces, "surface", "allowed edit surface (repeatable; required for writers)")
@@ -669,6 +813,7 @@ func RunCLI(args []string) error {
 			Effort:     *effort,
 			Surfaces:   surfaces,
 			JSONSchema: *schema,
+			Sandbox:    *sandbox,
 			TimeoutSec: *timeoutSec,
 		}
 		res, runErr := RunTask(context.Background(), spec)
@@ -805,6 +950,9 @@ func printAgentRun(res RunResult) {
 		{Label: "Duration", Value: fmt.Sprintf("%d ms", res.DurationMs)},
 		{Label: "Output", Value: previewOutput(res.Output, 300)},
 	}
+	if len(res.DeniedActions) > 0 {
+		rows = append(rows, cliout.Row{Label: "Denied", Value: cliout.Style(formatDeniedActions(res.DeniedActions), cliout.Amber, color)})
+	}
 	if cleanErr := cliout.SanitizeText(res.Error); cleanErr != "" {
 		rows = append(rows, cliout.Row{Label: "Error", Value: cliout.Style(cleanErr, cliout.Red, color)})
 	}
@@ -844,6 +992,9 @@ func printAgentParallel(results []RunResult) {
 			res.ExitCode,
 			res.DurationMs,
 		)
+		if len(res.DeniedActions) > 0 {
+			val += "\n" + cliout.Style("Denied: "+formatDeniedActions(res.DeniedActions), cliout.Amber, color)
+		}
 		if cleanErr := cliout.SanitizeText(res.Error); cleanErr != "" {
 			val += "\n" + cliout.Style(cleanErr, cliout.Red, color)
 		}
