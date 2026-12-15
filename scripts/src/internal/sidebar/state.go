@@ -422,7 +422,7 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) (mode, backend, backen
 	}
 
 	if status == "" {
-		if statusErr != nil && assessErr != nil {
+		if statusErr != nil || assessErr != nil {
 			status = "unavailable"
 		} else {
 			status = "up to date"

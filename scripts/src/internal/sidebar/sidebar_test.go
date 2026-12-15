@@ -705,6 +705,29 @@ func TestCollectRDDStatusUnavailableOnErrors(t *testing.T) {
 	}
 }
 
+func TestCollectRDDStatusUnavailableOnPartialAssessError(t *testing.T) {
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+
+	dir := t.TempDir()
+	rep, statusErr := rdd.Status(dir, "")
+	if statusErr != nil {
+		t.Fatalf("rdd.Status(%q) unexpected error: %v", dir, statusErr)
+	}
+	if rep != nil && rep.LatestReceipt != nil {
+		t.Fatalf("expected no prior receipt, got %+v", rep.LatestReceipt)
+	}
+
+	if _, assessErr := rdd.Assess(rdd.AssessOptions{Cwd: dir, CommittedOnly: true}); assessErr == nil {
+		t.Fatalf("expected rdd.Assess on non-git dir %q to return an error", dir)
+	}
+
+	_, _, _, status, _, _, _ := collectRDDStatus(dir, GitSummary{IsRepo: true})
+	if status != "unavailable" {
+		t.Fatalf("collectRDDStatus on partial assess error = %q, want %q", status, "unavailable")
+	}
+}
+
 func TestWatchFrameOmitsTrailingNewlineAtExactHeight(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	snap := sampleSnapshot(now)
