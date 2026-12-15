@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/rdd"
 	"gentle-odd/internal/runner"
+	"gentle-odd/internal/telemetry"
 )
 
 const EvidenceBudgetMaxCalls = 3
@@ -149,7 +151,9 @@ func RunCLI(args []string, r io.Reader, w io.Writer) error {
 	case "post-tool-use":
 		var in PostToolUseInput
 		_ = json.Unmarshal(raw, &in)
-		out = HandlePostToolUse(in)
+		var extra postToolUseExtra
+		_ = json.Unmarshal(raw, &extra)
+		out = handlePostToolUseWithExtra(in, extra)
 	case "stop":
 		var in StopInput
 		_ = json.Unmarshal(raw, &in)
@@ -240,6 +244,19 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 	}
 	if mode.Mode == profiles.ModeFullDelegation {
 		lines = append(lines, "FULL DELEGATION MODE ACTIVE: parent MUST NOT edit repository files directly (only odd/tasks/*.md). Delegate every authorized edit to a bounded gentle-ai-worker with explicit Allowed edit surfaces.")
+	}
+
+	if !isAnyChild(in) {
+		repoRoot := resolveTelemetryRepoRoot(cwd)
+		_ = telemetry.UpdateSession(repoRoot, func(s *telemetry.SessionInfo) {
+			s.State = "idle"
+			if strings.TrimSpace(in.ConversationID) != "" {
+				s.ConversationID = in.ConversationID
+			}
+			if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
+				s.ActiveModel = strings.TrimSpace(in.ModelName)
+			}
+		})
 	}
 
 	return InjectStepsOutput{
@@ -552,6 +569,33 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 	}
 	anyChild := child || isNativeChild
 
+	out := handlePreToolUseCore(in, tool, cwd, child, role, isNativeChild, nativeSurfaces, anyChild)
+	if !anyChild {
+		repoRoot := resolveTelemetryRepoRoot(cwd)
+		_ = telemetry.UpdateSession(repoRoot, func(s *telemetry.SessionInfo) {
+			s.State = "working"
+			s.LastTool = in.ToolCall.Name
+			if strings.TrimSpace(in.ConversationID) != "" {
+				s.ConversationID = in.ConversationID
+			}
+		})
+		if tool == "run_command" && out.Decision == "allow" {
+			cmdLine := extractCommandArg(in.ToolCall.Args)
+			if cmdLine != "" && !shouldSkipTelemetryJob(cmdLine) {
+				_ = telemetry.StartJob(repoRoot, telemetry.JobEntry{
+					Label:     extractJobLabel(in.ToolCall.Args, cmdLine),
+					Command:   cmdLine,
+					Status:    "running",
+					StartedAt: time.Now().UTC(),
+				})
+			}
+		}
+	}
+	return out
+}
+
+func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role string, isNativeChild bool, nativeSurfaces []string, anyChild bool) PreToolUseOutput {
+
 	// 1. Shell commands: destructive guard, sensitive path guard, and strict child command allowlist
 	if tool == "run_command" {
 		cmdLine := extractCommandArg(in.ToolCall.Args)
@@ -756,6 +800,10 @@ func isInternalMetadataPath(p string) bool {
 
 // HandlePostToolUse updates evidence-budget counters, mutation/verification flags, and queues Commit slice notices.
 func HandlePostToolUse(in PostToolUseInput) map[string]any {
+	return handlePostToolUseWithExtra(in, postToolUseExtra{})
+}
+
+func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map[string]any {
 	if isChildProcess() {
 		return map[string]any{}
 	}
@@ -802,6 +850,24 @@ func HandlePostToolUse(in PostToolUseInput) map[string]any {
 	}
 
 	_ = saveSessionState(in.ConversationID, st)
+
+	if !isAnyChild(in.CommonInput) {
+		repoRoot := resolveTelemetryRepoRoot(cwd)
+		_ = telemetry.UpdateSession(repoRoot, func(s *telemetry.SessionInfo) {
+			s.LastTool = in.ToolCall.Name
+			s.DiscoveryCalls = st.DiscoveryCalls
+			if strings.TrimSpace(in.ConversationID) != "" {
+				s.ConversationID = in.ConversationID
+			}
+		})
+		if tool == "run_command" {
+			cmdLine := extractCommandArg(in.ToolCall.Args)
+			if cmdLine != "" && !shouldSkipTelemetryJob(cmdLine) {
+				recordPostToolJob(repoRoot, cmdLine, in.Error, extra)
+			}
+		}
+	}
+
 	return map[string]any{}
 }
 
@@ -831,6 +897,22 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 	if changed {
 		_ = saveSessionState(in.ConversationID, st)
 	}
+
+	if !isAnyChild(in.CommonInput) {
+		cwd := resolveWorkingDir(in.CommonInput)
+		repoRoot := resolveTelemetryRepoRoot(cwd)
+		_ = telemetry.UpdateSession(repoRoot, func(s *telemetry.SessionInfo) {
+			s.State = "working"
+			s.DiscoveryCalls = st.DiscoveryCalls
+			if strings.TrimSpace(in.ConversationID) != "" {
+				s.ConversationID = in.ConversationID
+			}
+			if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
+				s.ActiveModel = strings.TrimSpace(in.ModelName)
+			}
+		})
+	}
+
 	if len(msgs) == 0 {
 		return InjectStepsOutput{}
 	}
@@ -846,11 +928,19 @@ func HandleStop(in StopInput) StopOutput {
 	if isChildProcess() {
 		return StopOutput{Decision: "stop"}
 	}
+	recordStopTelemetry := func() {
+		if !isAnyChild(in.CommonInput) {
+			repoRoot := resolveTelemetryRepoRoot(resolveWorkingDir(in.CommonInput))
+			_ = telemetry.CompleteSessionStop(repoRoot, in.ConversationID)
+		}
+	}
 	// Never interrupt a turn waiting on active background tasks or subagents.
 	if in.FullyIdle != nil && !*in.FullyIdle {
+		recordStopTelemetry()
 		return StopOutput{Decision: "stop"}
 	}
 	if in.ContinuationActive || (in.TerminationReason != "" && in.TerminationReason != "NO_TOOL_CALL") {
+		recordStopTelemetry()
 		return StopOutput{Decision: "stop"}
 	}
 	st := loadSessionState(in.ConversationID)
@@ -862,5 +952,137 @@ func HandleStop(in StopInput) StopOutput {
 			Reason:   "ODD Close check: files were modified in this turn without an observed verification command. Run focused checks (or state explicitly why runnable tests do not apply) and include the mandatory `Risk: item N (<reason>)` or `Risk: none` line before closing.",
 		}
 	}
+	recordStopTelemetry()
 	return StopOutput{Decision: "stop"}
+}
+
+var (
+	skipTelemetryJobRe = regexp.MustCompile(`(?:^|[\s/'";&|])gentle-odd\s+(?:agent\s+run(?:-parallel)?|sidebar|statusline)(?:\s|$)`)
+	bgTaskIDRe         = regexp.MustCompile(`(?i)task\s*id:\s*([^\s,;\n]+)`)
+	bgLogPathRe        = regexp.MustCompile(`(?i)log(?:\s*path)?:\s*([^\s,;\n]+)`)
+	exitedWithCodeRe   = regexp.MustCompile(`(?i)(?:command\s+)?exited\s+(?:with\s+)?(?:code|status)\s+(\d+)`)
+)
+
+type postToolUseExtra struct {
+	ToolResponse  any  `json:"toolResponse"`
+	Output        any  `json:"output"`
+	Result        any  `json:"result"`
+	Response      any  `json:"response"`
+	Stdout        any  `json:"stdout"`
+	Stderr        any  `json:"stderr"`
+	ExitCode      *int `json:"exitCode"`
+	ExitCodeSnake *int `json:"exit_code"`
+}
+
+func (e postToolUseExtra) combinedText() string {
+	var parts []string
+	for _, v := range []any{e.ToolResponse, e.Output, e.Result, e.Response, e.Stdout, e.Stderr} {
+		collectStrings(v, &parts)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func collectStrings(v any, out *[]string) {
+	switch val := v.(type) {
+	case nil:
+		return
+	case string:
+		if s := strings.TrimSpace(val); s != "" {
+			*out = append(*out, s)
+		}
+	case []any:
+		for _, item := range val {
+			collectStrings(item, out)
+		}
+	case map[string]any:
+		for _, item := range val {
+			collectStrings(item, out)
+		}
+	}
+}
+
+func isAnyChild(common CommonInput) bool {
+	if isChildProcess() {
+		return true
+	}
+	if strings.TrimSpace(common.TranscriptPath) != "" {
+		isNativeChild, _ := parseNativeSubagentSurfaces(common.TranscriptPath)
+		return isNativeChild
+	}
+	return false
+}
+
+func resolveTelemetryRepoRoot(cwd string) string {
+	if strings.TrimSpace(cwd) == "" {
+		cwd, _ = os.Getwd()
+	}
+	if root, err := gitutil.RunGit(cwd, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(root) != "" {
+		return root
+	}
+	return cwd
+}
+
+func shouldSkipTelemetryJob(cmdLine string) bool {
+	return skipTelemetryJobRe.MatchString(cmdLine)
+}
+
+func extractJobLabel(args map[string]any, cmdLine string) string {
+	for _, key := range []string{"toolSummary", "ToolSummary", "tool_summary"} {
+		if v, ok := args[key]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	compact := strings.Join(strings.Fields(cmdLine), " ")
+	runes := []rune(compact)
+	if len(runes) <= 60 {
+		return compact
+	}
+	return string(runes[:59]) + "…"
+}
+
+func recordPostToolJob(repoRoot, cmdLine, errStr string, extra postToolUseExtra) {
+	outText := extra.combinedText()
+	combined := strings.TrimSpace(outText + "\n" + errStr)
+	lower := strings.ToLower(combined)
+
+	if strings.Contains(lower, "running as a background task") || strings.Contains(lower, "task id:") {
+		taskID := ""
+		if m := bgTaskIDRe.FindStringSubmatch(combined); len(m) > 1 {
+			taskID = strings.TrimSpace(m[1])
+		}
+		logPath := ""
+		if m := bgLogPathRe.FindStringSubmatch(combined); len(m) > 1 {
+			logPath = strings.TrimSpace(m[1])
+		}
+		_ = telemetry.FinishJob(repoRoot, cmdLine, "bg", nil, taskID, logPath)
+		return
+	}
+
+	status := "done"
+	code := 0
+	hasCode := false
+	if extra.ExitCode != nil {
+		code = *extra.ExitCode
+		hasCode = true
+	} else if extra.ExitCodeSnake != nil {
+		code = *extra.ExitCodeSnake
+		hasCode = true
+	} else if m := exitedWithCodeRe.FindStringSubmatch(combined); len(m) > 1 {
+		if parsed, err := strconv.Atoi(m[1]); err == nil {
+			code = parsed
+			hasCode = true
+		}
+	}
+	if hasCode && code != 0 {
+		status = "failed"
+	}
+	if strings.TrimSpace(errStr) != "" {
+		status = "failed"
+		if !hasCode || code == 0 {
+			code = 1
+		}
+	}
+	_ = telemetry.FinishJob(repoRoot, cmdLine, status, &code, "", "")
 }

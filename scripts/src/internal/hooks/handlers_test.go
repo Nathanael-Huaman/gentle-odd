@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/rdd"
 	"gentle-odd/internal/runner"
+	"gentle-odd/internal/telemetry"
 )
 
 func TestTempScratchShellPolicy(t *testing.T) {
@@ -2066,5 +2068,139 @@ func TestResolveDeliveryTargetDirGitDirPrecedence_S7(t *testing.T) {
 	}
 	if got := resolveDeliveryTargetDir(cwd, nil); got != "" {
 		t.Errorf("resolveDeliveryTargetDir(nil) = %q, want empty", got)
+	}
+}
+
+func TestHookTelemetryLifecycle(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	t.Setenv(runner.EnvChild, "")
+
+	repo := initHookRepo(t)
+
+	// 1. SessionStart sets idle + conversationId, preserving any existing ActiveModel/ContextPct.
+	_ = telemetry.RecordStatusline(repo, "gemini-4-hydrogen-high", 35)
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: "conv-1"})
+	st, err := telemetry.LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.State != "idle" || st.Session.ConversationID != "conv-1" {
+		t.Fatalf("unexpected SessionStart telemetry: %+v", st.Session)
+	}
+	if st.Session.ActiveModel != "gemini-4-hydrogen-high" || st.Session.ContextPct != 35 {
+		t.Fatalf("SessionStart clobbered statusline fields: %+v", st.Session)
+	}
+
+	// 2. PreInvocation sets working.
+	_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-1"}})
+	st, _ = telemetry.LoadRepoState(repo)
+	if st.Session.State != "working" {
+		t.Fatalf("expected working state after PreInvocation, got %q", st.Session.State)
+	}
+
+	// 3. PreToolUse + PostToolUse on run_command tracks job lifecycle.
+	preOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-1"},
+		ToolCall: ToolCallPayload{
+			Name: "run_command",
+			Args: map[string]any{"CommandLine": "go test ./...", "toolSummary": "Run unit tests"},
+		},
+	})
+	if preOut.Decision != "allow" {
+		t.Fatalf("expected allow, got %+v", preOut)
+	}
+	st, _ = telemetry.LoadRepoState(repo)
+	if st.Session.LastTool != "run_command" {
+		t.Errorf("expected LastTool=run_command, got %q", st.Session.LastTool)
+	}
+	if len(st.Jobs) != 1 || st.Jobs[0].Status != "running" || st.Jobs[0].Label != "Run unit tests" {
+		t.Fatalf("expected 1 running job with toolSummary label, got %+v", st.Jobs)
+	}
+
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-1"},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "go test ./..."}},
+	})
+	st, _ = telemetry.LoadRepoState(repo)
+	if len(st.Jobs) != 1 || st.Jobs[0].Status != "done" || st.Jobs[0].ExitCode == nil || *st.Jobs[0].ExitCode != 0 {
+		t.Fatalf("expected job marked done with exit 0, got %+v", st.Jobs)
+	}
+
+	// 4. Skip gentle-odd agent run / sidebar / statusline in JOBS.
+	for _, skippedCmd := range []string{
+		"gentle-odd agent run --role gentle-ai-explore --prompt hi",
+		"/usr/local/bin/gentle-odd agent run-parallel --spec /tmp/s.json",
+		"gentle-odd sidebar --snapshot",
+		"gentle-odd statusline",
+	} {
+		_ = HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-1"},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": skippedCmd}},
+		})
+	}
+	st, _ = telemetry.LoadRepoState(repo)
+	if len(st.Jobs) != 1 {
+		t.Fatalf("expected agent/sidebar/statusline commands to be skipped from JOBS, got %+v", st.Jobs)
+	}
+
+	// 5. PostToolUse via RunCLI detects backgrounded task -> status "bg" + extracts task id & log path.
+	longCmd := "npm run dev -- --port 3000 --host 127.0.0.1 --watch-dir src --verbose-logging"
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-1"},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": longCmd}},
+	})
+	postPayload, _ := json.Marshal(map[string]any{
+		"conversationId": "conv-1",
+		"cwd":            repo,
+		"toolCall": map[string]any{
+			"name": "run_command",
+			"args": map[string]any{"CommandLine": longCmd},
+		},
+		"toolResponse": "Command is running as a background task.\nTask ID: bg-task-99\nLog: /tmp/dev.log\n",
+	})
+	var cliOut bytes.Buffer
+	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(postPayload), &cliOut); err != nil {
+		t.Fatalf("RunCLI post-tool-use failed: %v", err)
+	}
+	st, _ = telemetry.LoadRepoState(repo)
+	if len(st.Jobs) != 2 || st.Jobs[1].Status != "bg" || st.Jobs[1].TaskID != "bg-task-99" || st.Jobs[1].LogPath != "/tmp/dev.log" {
+		t.Fatalf("expected bg job with extracted task id & log path, got %+v", st.Jobs)
+	}
+	if len([]rune(st.Jobs[1].Label)) > 63 {
+		t.Errorf("expected compact fallback label <= 60 chars (+ellipsis), got %q", st.Jobs[1].Label)
+	}
+
+	// 6. Child invocations must NOT clobber parent telemetry.
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-explore")
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: "child-conv"},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git status"}},
+	})
+	_ = HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: "child-conv"}})
+	t.Setenv(runner.EnvChild, "")
+	st, _ = telemetry.LoadRepoState(repo)
+	if st.Session.State != "working" || len(st.Jobs) != 2 {
+		t.Fatalf("child hook mutated parent telemetry: session=%+v jobs=%+v", st.Session, st.Jobs)
+	}
+
+	// 7. Parent Stop sets idle and reconciles leftover running jobs to done (leaving bg intact).
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-1"},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "echo hi"}},
+	})
+	stopOut := HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-1"}})
+	if stopOut.Decision != "stop" {
+		t.Fatalf("expected stop, got %+v", stopOut)
+	}
+	st, _ = telemetry.LoadRepoState(repo)
+	if st.Session.State != "idle" {
+		t.Errorf("expected idle state after Stop, got %q", st.Session.State)
+	}
+	if len(st.Jobs) != 3 || st.Jobs[1].Status != "bg" || st.Jobs[2].Status != "done" {
+		t.Fatalf("expected Stop to preserve bg and reconcile running->done, got %+v", st.Jobs)
 	}
 }

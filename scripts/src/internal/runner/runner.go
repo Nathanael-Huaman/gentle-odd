@@ -13,12 +13,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/gitutil"
 	"gentle-odd/internal/guard"
 	"gentle-odd/internal/profiles"
+	"gentle-odd/internal/telemetry"
 )
+
+var agentTelemetrySeq uint64
 
 // Ported from Gentleman-Programming/gentle-shell lib/agents-runner.ts,
 // adapted to launch isolated `agy -p --model --effort --output-format json` children.
@@ -379,6 +384,28 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		EnvDepth+"="+strconv.Itoa(currentDepth()+1),
 	)
 
+	repoRoot := cwd
+	if top, gErr := gitutil.RunGit(cwd, "rev-parse", "--show-toplevel"); gErr == nil && strings.TrimSpace(top) != "" {
+		repoRoot = top
+	}
+	agentRunID := fmt.Sprintf("%s-%d-%d", spec.Role, time.Now().UnixNano(), atomic.AddUint64(&agentTelemetrySeq, 1))
+	_ = telemetry.StartAgent(repoRoot, telemetry.AgentEntry{
+		ID:        agentRunID,
+		Role:      spec.Role,
+		Model:     resolved.Model,
+		Effort:    resolved.Effort,
+		Status:    "running",
+		StartedAt: time.Now().UTC(),
+	})
+	finishTelemetry := func(res RunResult, runErr error) {
+		usage, _ := telemetry.ParseAgyUsageJSON([]byte(res.Output))
+		status := "done"
+		if runErr != nil || res.ExitCode != 0 {
+			status = "failed"
+		}
+		_ = telemetry.FinishAgentWithModel(repoRoot, agentRunID, res.Model, status, res.ExitCode, usage)
+	}
+
 	var attempted []string
 	var lastResult RunResult
 
@@ -428,15 +455,19 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		lastResult = res
 
 		if runErr == nil {
+			finishTelemetry(res, nil)
 			return res, nil
 		}
 		if idx+1 < len(candidates) && isRetryableModelFailure(res.Stderr+"\n"+res.Output+"\n"+errMsg) {
 			continue
 		}
+		finishTelemetry(res, runErr)
 		return res, runErr
 	}
 
-	return lastResult, fmt.Errorf("all model candidates failed for role %s", spec.Role)
+	allFailedErr := fmt.Errorf("all model candidates failed for role %s", spec.Role)
+	finishTelemetry(lastResult, allFailedErr)
+	return lastResult, allFailedErr
 }
 
 func isRetryableModelFailure(text string) bool {

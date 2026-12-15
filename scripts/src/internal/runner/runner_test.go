@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"gentle-odd/internal/profiles"
+	"gentle-odd/internal/telemetry"
 )
 
 func TestBuildAgyArgsAndValidation(t *testing.T) {
@@ -620,5 +621,87 @@ fi
 		if strings.Contains(failOut, forbidden) {
 			t.Fatalf("failing pretty output leaked untrusted sequence %q:\n%q", forbidden, failOut)
 		}
+	}
+}
+
+func TestRunnerRecordsAgentAndModelUsageTelemetry(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	t.Setenv(EnvChild, "")
+	t.Setenv(EnvDepth, "")
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-usage.sh")
+	script := `#!/bin/sh
+if [ "$GENTLE_ODD_ROLE" = "review-risk" ]; then
+  printf '{"session_id":"s-fail","usage":{"input_tokens":100,"output_tokens":20,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":120}}\n'
+  exit 2
+fi
+printf '{"session_id":"s-ok","usage":{"input_tokens":1000,"output_tokens":250,"thinking_tokens":100,"cache_read_tokens":3000,"total_tokens":4350}}\n'
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "exp-telemetry",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Prompt: "map files",
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("RunTask failed: err=%v res=%+v", err, res)
+	}
+
+	st, err := telemetry.LoadRepoState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].Role != "gentle-ai-explore" || st.Agents[0].Status != "done" {
+		t.Fatalf("unexpected agents telemetry: %+v", st.Agents)
+	}
+	if st.Agents[0].Usage.InputTokens != 1000 || st.Agents[0].Usage.CacheReadTokens != 3000 || st.Agents[0].Usage.TotalTokens != 4350 {
+		t.Fatalf("unexpected agent usage: %+v", st.Agents[0].Usage)
+	}
+	m, ok := st.Models[res.Model]
+	if !ok || m.Runs != 1 || m.Usage.TotalTokens != 4350 {
+		t.Fatalf("unexpected model usage for %q: %+v (ok=%v)", res.Model, m, ok)
+	}
+	if pct, has := telemetry.CacheHitPct(m.Usage); !has || pct != 75.0 {
+		t.Errorf("CacheHitPct = (%v, %v), want (75, true)", pct, has)
+	}
+
+	// Parallel runs accumulate accurately and record failed agent status.
+	results, runErr := RunParallel(context.Background(), []TaskSpec{
+		{ID: "p1", Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan 1"},
+		{ID: "p2", Role: "review-risk", Cwd: dir, Prompt: "audit"},
+	}, 2)
+	if runErr == nil || len(results) != 2 {
+		t.Fatalf("expected RunParallel error from review-risk exit 2, got err=%v results=%+v", runErr, results)
+	}
+
+	st, err = telemetry.LoadRepoState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 3 {
+		t.Fatalf("expected 3 agent entries total, got %d (%+v)", len(st.Agents), st.Agents)
+	}
+	mExplore := st.Models["gemini-4-carbon-low"]
+	if mExplore.Runs != 2 || mExplore.Usage.InputTokens != 2000 || mExplore.Usage.CacheReadTokens != 6000 || mExplore.Usage.TotalTokens != 8700 {
+		t.Errorf("unexpected accumulated explore model usage: %+v", mExplore)
+	}
+	mRisk := st.Models["claude-opus-5-5-medium"]
+	if mRisk.Runs != 1 || mRisk.Usage.TotalTokens != 120 {
+		t.Errorf("unexpected risk model usage: %+v", mRisk)
+	}
+	foundFailed := false
+	for _, a := range st.Agents {
+		if a.Role == "review-risk" && a.Status == "failed" && a.ExitCode != nil && *a.ExitCode == 2 {
+			foundFailed = true
+		}
+	}
+	if !foundFailed {
+		t.Errorf("expected failed review-risk agent entry with exit code 2, got %+v", st.Agents)
 	}
 }
