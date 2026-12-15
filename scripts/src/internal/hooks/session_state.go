@@ -75,8 +75,10 @@ func saveSessionState(conversationID string, st *SessionState) error {
 	return nil
 }
 
-// resetTurnIfNewUserInput resets per-turn counters when a new user turn begins.
-func (s *SessionState) resetTurnIfNewUserInput(lastInput string) {
+// resetTurnIfNewUserInput resets per-turn counters when a new user turn begins
+// and reports whether any session state field changed.
+func (s *SessionState) resetTurnIfNewUserInput(lastInput string) bool {
+	changed := false
 	trimmed := strings.TrimSpace(lastInput)
 	if trimmed != "" && s.LastUserInput != "" && s.LastUserInput != trimmed {
 		s.DiscoveryCalls = 0
@@ -84,9 +86,18 @@ func (s *SessionState) resetTurnIfNewUserInput(lastInput string) {
 		s.MutatedFiles = false
 		s.RanVerification = false
 		s.StopChecked = false
+		for _, notice := range s.PendingNotices {
+			if notice == verifierReminderMessage || strings.Contains(notice, "ODD Verify check:") {
+				s.VerifierReminded = false
+				break
+			}
+		}
 		s.PendingNotices = nil
+		changed = true
 	}
-	if trimmed != "" {
+	if trimmed != "" && s.LastUserInput != trimmed {
 		s.LastUserInput = trimmed
+		changed = true
 	}
+	return changed
 }

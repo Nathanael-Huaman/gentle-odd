@@ -156,6 +156,16 @@ func TestVerifierGoRunScratch(t *testing.T) {
 	if err := os.Symlink("/nonexistent-outside-temp", filepath.Join(scratch, "dangling-link")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink("/nonexistent-outside-temp/evil.go", filepath.Join(scratch, "dangling.go")); err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "evil.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "evil.go"), filepath.Join(scratch, "outside-escape.go")); err != nil {
+		t.Fatal(err)
+	}
 	scratchAlias := filepath.Join(t.TempDir(), "link-to-repo")
 	if err := os.Symlink(repoRoot, scratchAlias); err != nil {
 		t.Fatal(err)
@@ -230,6 +240,19 @@ func TestVerifierGoRunScratch(t *testing.T) {
 		{"cwd is /tmp", "go run ./main.go", "/tmp", repoRoot},
 		{"empty repoRoot", "go run ./cmd/gentle-odd --help", scratch, ""},
 		{"empty cwd", "go run ./cmd/gentle-odd --help", "", repoRoot},
+		{"relative repoRoot fail closed", "go run ./main.go", scratch, "relative/repo"},
+		{"post-target glob bracket", "go run ./main.go ../escape.g[o]", scratch, repoRoot},
+		{"post-target glob question", "go run ./main.go /tmp/evil.g?", scratch, repoRoot},
+		{"post-target tilde glob", "go run ./main.go ~/evil.g[o]", scratch, repoRoot},
+		{"post-target tilde go file", "go run ./main.go ~/evil.go", scratch, repoRoot},
+		{"post-target glob followed by external go", "go run ./main.go ../escape.g? ../outside.go", scratch, repoRoot},
+		{"post-target brace expansion", "go run ./main.go {foo,../outside.go}", scratch, repoRoot},
+		{"embedded package wildcard suffix", "go run ./cmd...", scratch, repoRoot},
+		{"embedded package wildcard prefix", "go run ./...a", scratch, repoRoot},
+		{"nonexistent go target", "go run ./nonexistent.go", scratch, repoRoot},
+		{"nonexistent package target", "go run ./nonexistent-pkg", scratch, repoRoot},
+		{"dangling go symlink", "go run ./dangling.go", scratch, repoRoot},
+		{"symlink escaping outside scratch", "go run ./outside-escape.go", scratch, repoRoot},
 	}
 	for _, tc := range blocked {
 		t.Run("blocked/"+tc.name, func(t *testing.T) {
@@ -237,6 +260,9 @@ func TestVerifierGoRunScratch(t *testing.T) {
 				t.Errorf("expected blocked for gentle-ai-verify: cmd=%q cwd=%q root=%q", tc.cmd, tc.cwd, tc.root)
 			}
 		})
+	}
+	if _, _, ok := resolveVerifierScratch(scratch, "relative/repo", false); ok {
+		t.Errorf("expected resolveVerifierScratch with relative repoRoot and requireRepoRoot=false to fail closed")
 	}
 
 	otherRoles := []string{"gentle-ai-worker", "gentle-ai-explore", "review-risk", ""}

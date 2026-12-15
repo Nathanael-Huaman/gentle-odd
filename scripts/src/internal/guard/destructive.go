@@ -35,6 +35,7 @@ type parsedWord struct {
 	hasDollarQuote bool
 	hasGlob        bool
 	hasTilde       bool
+	hasBrace       bool
 	argIdx         int
 }
 
@@ -500,6 +501,7 @@ func expandWordBraces(w *syntax.Word) []parsedWord {
 							hasDollarQuote: prefix.hasDollarQuote || ev.hasDollarQuote,
 							hasGlob:        prefix.hasGlob || ev.hasGlob,
 							hasTilde:       prefix.hasTilde || (isFirst && idx == 0 && prefix.value == "" && ev.hasTilde),
+							hasBrace:       true,
 						}
 					}
 					var next []parsedWord
@@ -3361,7 +3363,10 @@ func resolveVerifierScratch(cwd, repoRoot string, requireRepoRoot bool) (string,
 		return "", "", false
 	}
 	var resolvedRepoRoot string
-	if strings.TrimSpace(repoRoot) != "" && filepath.IsAbs(repoRoot) {
+	if strings.TrimSpace(repoRoot) != "" {
+		if !filepath.IsAbs(repoRoot) {
+			return "", "", false
+		}
 		resolvedRepoRoot = resolveAbsForOverlap(repoRoot)
 		if resolvedRepoRoot == "" || pathsOverlap(resolvedRepoRoot, resolvedCwd) {
 			return "", "", false
@@ -3389,10 +3394,8 @@ func isSafeVerifierGoRunTarget(w parsedWord, resolvedCwd, resolvedRepoRoot strin
 	if !isDot && !isDotSlash && !isBareGoFile {
 		return false
 	}
-	for _, seg := range strings.Split(target, "/") {
-		if seg == "..." {
-			return false
-		}
+	if strings.Contains(target, "...") {
+		return false
 	}
 	candidate := filepath.Join(resolvedCwd, target)
 	cleaned := filepath.Clean(candidate)
@@ -3409,14 +3412,27 @@ func isSafeVerifierGoRunTarget(w parsedWord, resolvedCwd, resolvedRepoRoot strin
 	if pathsOverlap(resolvedRepoRoot, resolvedTarget) {
 		return false
 	}
-	if evaled, err := filepath.EvalSymlinks(candidate); err == nil {
-		evaled = filepath.Clean(evaled)
-		if evaled != resolvedCwd && !strictDescendant(resolvedCwd, evaled) {
+	evaled, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return false
+	}
+	evaled = filepath.Clean(evaled)
+	if evaled != resolvedCwd && !strictDescendant(resolvedCwd, evaled) {
+		return false
+	}
+	if pathsOverlap(resolvedRepoRoot, evaled) {
+		return false
+	}
+	info, err := os.Stat(evaled)
+	if err != nil {
+		return false
+	}
+	if strings.HasSuffix(target, ".go") {
+		if !info.Mode().IsRegular() {
 			return false
 		}
-		if pathsOverlap(resolvedRepoRoot, evaled) {
-			return false
-		}
+	} else if !info.IsDir() {
+		return false
 	}
 	return true
 }
@@ -3440,7 +3456,7 @@ func verifierGoRunScratch(args []parsedWord, cwd, repoRoot string) bool {
 	targetIdx := -1
 	for i < len(args) {
 		a := args[i]
-		if a.hasDynamic || a.hasDollarQuote {
+		if a.hasGlob || a.hasBrace || a.hasDynamic || a.hasDollarQuote {
 			return false
 		}
 		if a.value == "--" || a.value == "-" {
@@ -3463,7 +3479,7 @@ func verifierGoRunScratch(args []parsedWord, cwd, repoRoot string) bool {
 				if i+1 >= len(args) {
 					return false
 				}
-				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+				if args[i+1].hasGlob || args[i+1].hasBrace || args[i+1].hasDynamic || args[i+1].hasDollarQuote {
 					return false
 				}
 				modVal = args[i+1].value
@@ -3481,7 +3497,7 @@ func verifierGoRunScratch(args []parsedWord, cwd, repoRoot string) bool {
 				if i+1 >= len(args) {
 					return false
 				}
-				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+				if args[i+1].hasGlob || args[i+1].hasBrace || args[i+1].hasDynamic || args[i+1].hasDollarQuote {
 					return false
 				}
 				tagVal = args[i+1].value
@@ -3509,7 +3525,7 @@ func verifierGoRunScratch(args []parsedWord, cwd, repoRoot string) bool {
 	inGoFileList := strings.HasSuffix(args[targetIdx].value, ".go")
 	for j := targetIdx + 1; j < len(args); j++ {
 		rest := args[j]
-		if rest.hasDynamic || rest.hasDollarQuote {
+		if rest.hasGlob || rest.hasDynamic || rest.hasDollarQuote {
 			return false
 		}
 		if rest.value == "--" {
@@ -3517,6 +3533,9 @@ func verifierGoRunScratch(args []parsedWord, cwd, repoRoot string) bool {
 			continue
 		}
 		if inGoFileList {
+			if rest.hasTilde || rest.hasBrace || strings.HasPrefix(rest.raw, "~") || strings.HasPrefix(rest.value, "~") {
+				return false
+			}
 			if strings.HasSuffix(rest.value, ".go") && !strings.HasPrefix(rest.value, "-") {
 				if !isSafeVerifierGoRunTarget(rest, resolvedCwd, resolvedRepoRoot) {
 					return false

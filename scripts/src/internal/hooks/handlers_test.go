@@ -3183,6 +3183,75 @@ func TestHighRiskVerifierReminderInPostToolUse_S4(t *testing.T) {
 		t.Fatalf("worker prompt mentioning gentle-ai-verify must not mark RanVerifier=true: %+v", st)
 	}
 
+	// REL-001: quoted --prompt containing `--role gentle-ai-verify` must NOT mask actual `--role gentle-ai-worker` or spoof verifier.
+	convRel001 := "conv-s4-rel001"
+	runPostToolUseCLI(t, convRel001, "", "invoke_subagent", map[string]any{"TypeName": "gentle-ai-verify"}, "", "")
+	if st := loadSessionState(convRel001); !st.RanVerifier {
+		t.Fatalf("expected RanVerifier=true before REL-001 worker check, got %+v", st)
+	}
+	runPostToolUseCLI(t, convRel001, "", "run_command", map[string]any{
+		"CommandLine": `gentle-odd agent run --prompt "verify with --role gentle-ai-verify later" --role gentle-ai-worker`,
+	}, "", "")
+	if st := loadSessionState(convRel001); st.RanVerifier || st.VerifierReminded {
+		t.Fatalf("expected worker with --role inside --prompt to classify as worker and reset RanVerifier=false, got %+v", st)
+	}
+	for _, spoofCmd := range []string{
+		`gentle-odd agent run --prompt "verify with --role gentle-ai-verify later"`,
+		`gentle-odd agent run --prompt="--role gentle-ai-verify"`,
+		`gentle-odd agent run --prompt --role gentle-ai-verify`,
+	} {
+		convSpoof := "conv-s4-spoof-" + strconv.Itoa(len(spoofCmd))
+		runPostToolUseCLI(t, convSpoof, "", "run_command", map[string]any{"CommandLine": spoofCmd}, "", "")
+		if st := loadSessionState(convSpoof); st.RanVerifier {
+			t.Fatalf("prompt flag value %q must not classify as verifier: %+v", spoofCmd, st)
+		}
+	}
+
+	// REL-002 / RES-002: undelivered reminder queued on last tool call of turn 1 must reset VerifierReminded when turn 2 clears PendingNotices before draining.
+	convUndelivered := "conv-s4-rel002-undelivered"
+	turn1Payload, _ := json.Marshal(map[string]any{
+		"conversationId": convUndelivered,
+		"cwd":            repo,
+		"lastUserInput":  "turn 1 request",
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "gentle-odd rdd assess --json"}},
+		"toolResponse":   highRiskDueJSON,
+	})
+	var relOut bytes.Buffer
+	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(turn1Payload), &relOut); err != nil {
+		t.Fatalf("turn 1 post-tool-use failed: %v", err)
+	}
+	if st := loadSessionState(convUndelivered); !st.VerifierReminded || len(st.PendingNotices) != 1 {
+		t.Fatalf("expected VerifierReminded=true and 1 pending notice at end of turn 1, got %+v", st)
+	}
+	// Turn 2 begins with new user input before turn 1 PreInvocation drained PendingNotices.
+	turn2Pre := HandlePreInvocation(PreInvocationInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: convUndelivered, LastUserInput: "turn 2 request"},
+	})
+	if len(turn2Pre.InjectSteps) != 0 {
+		t.Fatalf("expected stale turn 1 notice cleared on turn 2 start, got %+v", turn2Pre)
+	}
+	if st := loadSessionState(convUndelivered); st.VerifierReminded {
+		t.Fatalf("expected VerifierReminded reset to false when undelivered reminder was cleared on turn change, got %+v", st)
+	}
+	// Subsequent rdd assess in turn 2 must re-queue and deliver the reminder.
+	turn2AssessPayload, _ := json.Marshal(map[string]any{
+		"conversationId": convUndelivered,
+		"cwd":            repo,
+		"lastUserInput":  "turn 2 request",
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "gentle-odd rdd assess --json"}},
+		"toolResponse":   highRiskDueJSON,
+	})
+	relOut.Reset()
+	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(turn2AssessPayload), &relOut); err != nil {
+		t.Fatalf("turn 2 post-tool-use failed: %v", err)
+	}
+	turn2PreAfter := HandlePreInvocation(PreInvocationInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: convUndelivered, LastUserInput: "turn 2 request"},
+	})
+	if len(turn2PreAfter.InjectSteps) == 0 || !strings.Contains(turn2PreAfter.InjectSteps[0].SystemMessage.SystemMessage, "ODD Verify check:") {
+		t.Fatalf("expected subsequent rdd assess in turn 2 to deliver ODD Verify check, got %+v", turn2PreAfter)
+	}
+
 	// 4 & 5. Editing odd/tasks/feature.md does NOT reset RanVerifier; editing non-odd/ repo file or running worker DOES reset RanVerifier so subsequent rdd assess reminds again.
 	convCycle := "conv-s4-cycle"
 	runPostToolUseCLI(t, convCycle, "", "invoke_subagent", map[string]any{

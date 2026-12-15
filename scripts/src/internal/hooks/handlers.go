@@ -977,10 +977,9 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 		return InjectStepsOutput{}
 	}
 	st := loadSessionState(in.ConversationID)
-	st.resetTurnIfNewUserInput(in.LastUserInput)
+	changed := st.resetTurnIfNewUserInput(in.LastUserInput)
 
 	var msgs []string
-	changed := false
 
 	if len(st.PendingNotices) > 0 {
 		msgs = append(msgs, st.PendingNotices...)
@@ -1240,12 +1239,9 @@ func recordPostToolNativeAgent(repoRoot string, args map[string]any, errStr stri
 const verifierReminderMessage = "ODD Verify check: rdd assess reported high_risk without an observed gentle-ai-verify run since the last change. Per ODD Trigger 3, run gentle-ai-verify in an isolated mktemp -d scratch copy (with --telemetry-cwd <repo>) before closing or acknowledging."
 
 var (
-	agentRunCmdRe         = regexp.MustCompile(`(?i)(?:^|[\s/'";&|])gentle-odd\s+agent\s+run(?:\s|$)`)
-	agentRunParallelCmdRe = regexp.MustCompile(`(?i)(?:^|[\s/'";&|])gentle-odd\s+agent\s+run-parallel(?:\s|$)`)
-	agentRoleFlagRe       = regexp.MustCompile(`(?i)(?:^|\s)--role(?:=|\s+)['"]?([a-z0-9_-]+)['"]?(?:\s|$)`)
-	rddAssessCmdRe        = regexp.MustCompile(`(?i)(?:^|[\s/'";&|])(?:gentle-odd\s+)?rdd\s+assess(?:\s|$)`)
-	rddHighRiskTierRe     = regexp.MustCompile(`"tier"\s*:\s*"high_risk"`)
-	rddReviewDueTrueRe    = regexp.MustCompile(`"review_due"\s*:\s*true\b`)
+	rddAssessCmdRe     = regexp.MustCompile(`(?i)(?:^|[\s/'";&|])(?:gentle-odd\s+)?rdd\s+assess(?:\s|$)`)
+	rddHighRiskTierRe  = regexp.MustCompile(`"tier"\s*:\s*"high_risk"`)
+	rddReviewDueTrueRe = regexp.MustCompile(`"review_due"\s*:\s*true\b`)
 )
 
 func hasToolError(errStr string, extra postToolUseExtra) bool {
@@ -1301,28 +1297,200 @@ func updateVerifierStateForSubagent(st *SessionState, args map[string]any, errSt
 	}
 }
 
-func classifyAgentRunCommand(cmdLine string) string {
-	if agentRunCmdRe.MatchString(cmdLine) {
-		if m := agentRoleFlagRe.FindStringSubmatch(cmdLine); len(m) > 1 {
-			switch strings.ToLower(strings.TrimSpace(m[1])) {
-			case "gentle-ai-verify":
-				return "verifier"
-			case "gentle-ai-worker", "jd-fix-agent":
-				return "worker"
-			}
+// splitShellCommands splits cmdLine into simple command token lists with single- and
+// double-quote awareness so flag values like `--prompt "..."` are preserved as single tokens.
+func splitShellCommands(cmdLine string) [][]string {
+	var cmds [][]string
+	var cur []string
+	var buf strings.Builder
+	hasTok := false
+	inSgl := false
+	inDbl := false
+
+	flushTok := func() {
+		if hasTok {
+			cur = append(cur, buf.String())
+			buf.Reset()
+			hasTok = false
 		}
+	}
+	flushCmd := func() {
+		flushTok()
+		if len(cur) > 0 {
+			cmds = append(cmds, cur)
+			cur = nil
+		}
+	}
+
+	for i := 0; i < len(cmdLine); i++ {
+		c := cmdLine[i]
+		if inSgl {
+			if c == '\'' {
+				inSgl = false
+			} else {
+				buf.WriteByte(c)
+			}
+			continue
+		}
+		if inDbl {
+			if c == '"' {
+				inDbl = false
+				continue
+			}
+			if c == '\\' && i+1 < len(cmdLine) {
+				next := cmdLine[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					buf.WriteByte(next)
+					i++
+					continue
+				}
+				if next == '\n' {
+					i++
+					continue
+				}
+			}
+			buf.WriteByte(c)
+			continue
+		}
+
+		switch c {
+		case '\'':
+			inSgl = true
+			hasTok = true
+		case '"':
+			inDbl = true
+			hasTok = true
+		case '\\':
+			if i+1 < len(cmdLine) {
+				next := cmdLine[i+1]
+				if next == '\n' {
+					i++
+					continue
+				}
+				buf.WriteByte(next)
+				hasTok = true
+				i++
+			}
+		case ' ', '\t', '\r':
+			flushTok()
+		case '\n', ';':
+			flushCmd()
+		case '&', '|':
+			if i+1 < len(cmdLine) && cmdLine[i+1] == c {
+				i++
+			}
+			flushCmd()
+		default:
+			buf.WriteByte(c)
+			hasTok = true
+		}
+	}
+	flushCmd()
+	return cmds
+}
+
+func classifyRoleName(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "gentle-ai-verify":
+		return "verifier"
+	case "gentle-ai-worker", "jd-fix-agent":
+		return "worker"
+	default:
 		return ""
 	}
-	if agentRunParallelCmdRe.MatchString(cmdLine) {
-		lower := strings.ToLower(cmdLine)
-		if strings.Contains(lower, "gentle-ai-worker") || strings.Contains(lower, "jd-fix-agent") {
-			return "worker"
+}
+
+func classifyAgentRunCommand(cmdLine string) string {
+	valueFlags := map[string]bool{
+		"prompt":        true,
+		"prompt-file":   true,
+		"surface":       true,
+		"cwd":           true,
+		"telemetry-cwd": true,
+		"model":         true,
+		"effort":        true,
+		"json-schema":   true,
+		"spec":          true,
+		"timeout":       true,
+		"concurrency":   true,
+	}
+
+	result := ""
+	for _, words := range splitShellCommands(cmdLine) {
+		idx := 0
+		for idx < len(words) && strings.Contains(words[idx], "=") && !strings.HasPrefix(words[idx], "-") {
+			idx++
 		}
-		if strings.Contains(lower, "gentle-ai-verify") {
-			return "verifier"
+		if idx+2 >= len(words) {
+			continue
+		}
+		bin := filepath.Base(strings.ReplaceAll(words[idx], `\`, "/"))
+		if !strings.EqualFold(bin, "gentle-odd") || !strings.EqualFold(words[idx+1], "agent") {
+			continue
+		}
+		sub := strings.ToLower(words[idx+2])
+		args := words[idx+3:]
+		switch sub {
+		case "run":
+			role := ""
+			for i := 0; i < len(args); i++ {
+				tok := args[i]
+				if tok == "--" {
+					break
+				}
+				if !strings.HasPrefix(tok, "-") || tok == "-" {
+					continue
+				}
+				opt, eqVal, hasEq := strings.Cut(tok, "=")
+				name := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(opt, "-"), "-"))
+				if name == "role" {
+					if hasEq {
+						role = eqVal
+					} else if i+1 < len(args) {
+						role = args[i+1]
+						i++
+					}
+					continue
+				}
+				if valueFlags[name] && !hasEq && i+1 < len(args) {
+					i++
+				}
+			}
+			if c := classifyRoleName(role); c != "" {
+				result = c
+			}
+		case "run-parallel":
+			for i := 0; i < len(args); i++ {
+				tok := args[i]
+				if tok == "--" {
+					break
+				}
+				if !strings.HasPrefix(tok, "-") || tok == "-" {
+					continue
+				}
+				opt, eqVal, hasEq := strings.Cut(tok, "=")
+				name := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(opt, "-"), "-"))
+				if name == "spec" {
+					specVal := eqVal
+					if !hasEq && i+1 < len(args) {
+						specVal = args[i+1]
+						i++
+					}
+					lower := strings.ToLower(specVal)
+					if strings.Contains(lower, "gentle-ai-worker") || strings.Contains(lower, "jd-fix-agent") {
+						result = "worker"
+					} else if strings.Contains(lower, "gentle-ai-verify") {
+						result = "verifier"
+					}
+					continue
+				}
+				if valueFlags[name] && !hasEq && i+1 < len(args) {
+					i++
+				}
+			}
 		}
 	}
-	return ""
+	return result
 }
 
 func updateVerifierStateForCommand(st *SessionState, cmdLine, errStr string, extra postToolUseExtra) {

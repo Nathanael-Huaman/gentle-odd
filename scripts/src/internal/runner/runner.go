@@ -358,12 +358,19 @@ func checkOrganicAdmission(cwd string, spec TaskSpec, parallelBatch bool) error 
 
 func resolveDirOrGitTop(dir string) string {
 	trimmed := expandHomePath(strings.TrimSpace(dir))
+	if trimmed == "" {
+		return ""
+	}
 	cleaned := filepath.Clean(trimmed)
 	if abs, err := filepath.Abs(cleaned); err == nil {
 		cleaned = abs
 	}
 	if top, err := gitutil.RunGit(cleaned, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(top) != "" {
 		return strings.TrimSpace(top)
+	}
+	info, err := os.Stat(cleaned)
+	if err != nil || !info.IsDir() {
+		return ""
 	}
 	return cleaned
 }
@@ -384,10 +391,14 @@ func sameCleanPath(a, b string) bool {
 
 func resolveTelemetryRepoRoot(cwd, telemetryCwd, repoRootEnv string) string {
 	if strings.TrimSpace(telemetryCwd) != "" {
-		return resolveDirOrGitTop(telemetryCwd)
+		if resolved := resolveDirOrGitTop(telemetryCwd); resolved != "" {
+			return resolved
+		}
 	}
 	if envDir := strings.TrimSpace(os.Getenv(EnvTelemetryCwd)); envDir != "" {
-		return resolveDirOrGitTop(envDir)
+		if resolved := resolveDirOrGitTop(envDir); resolved != "" {
+			return resolved
+		}
 	}
 	if top, err := gitutil.RunGit(cwd, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(top) != "" {
 		return strings.TrimSpace(top)

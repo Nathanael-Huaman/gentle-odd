@@ -1146,12 +1146,30 @@ func TestResolveTelemetryRepoRootPrecedence(t *testing.T) {
 		t.Errorf("explicit non-git telemetryCwd resolved to %q, want %q", got, nonGitDir)
 	}
 
+	// 1c. Nonexistent explicit telemetryCwd falls back to EnvTelemetryCwd when set, and to cwd/repoRootEnv when unset.
+	nonexistentDir := filepath.Join(t.TempDir(), "missing-telemetry-dir")
+	if got := resolveTelemetryRepoRoot(scratchDir, nonexistentDir, subDir); eval(got) != eval(otherRepo) {
+		t.Errorf("nonexistent telemetryCwd with EnvTelemetryCwd resolved to %q, want %q", got, otherRepo)
+	}
+
 	// 2. EnvTelemetryCwd beats cwd git repo and repoRootEnv when telemetryCwd is empty.
 	t.Setenv(EnvTelemetryCwd, subDir)
 	if got := resolveTelemetryRepoRoot(otherRepo, "", otherRepo); eval(got) != eval(realRepo) {
 		t.Errorf("env telemetryCwd resolved to %q, want %q", got, realRepo)
 	}
 	t.Setenv(EnvTelemetryCwd, "")
+
+	// 2b. Nonexistent explicit telemetryCwd (or regular file) without EnvTelemetryCwd falls back cleanly to cwd / repoRootEnv.
+	if got := resolveTelemetryRepoRoot(scratchDir, nonexistentDir, subDir); eval(got) != eval(realRepo) {
+		t.Errorf("nonexistent telemetryCwd fallback resolved to %q, want %q", got, realRepo)
+	}
+	regularFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveTelemetryRepoRoot(otherRepo, regularFile, ""); eval(got) != eval(otherRepo) {
+		t.Errorf("file telemetryCwd fallback resolved to %q, want %q", got, otherRepo)
+	}
 
 	// 3. Normal in-repo cwd resolves to cwd's git toplevel and ignores repoRootEnv.
 	if got := resolveTelemetryRepoRoot(subDir, "", otherRepo); eval(got) != eval(realRepo) {
@@ -1298,6 +1316,53 @@ printf '{"session_id":"s-v","response":"pwd=%s","usage":{"input_tokens":100,"out
 		}
 		if _, err := os.Stat(telemetry.RepoStatePath(scratchDir)); !os.IsNotExist(err) {
 			t.Fatalf("telemetry must NOT be written to scratchDir, stat err=%v", err)
+		}
+	})
+
+	t.Run("nonexistent telemetry-cwd falls back to realRepo instead of writing orphan state", func(t *testing.T) {
+		realRepo := organicWorkspace(t, "")
+		writePwdUsageStub(t)
+		scratchDir := t.TempDir()
+		missingTelemetryDir := filepath.Join(t.TempDir(), "does-not-exist")
+
+		origWd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(realRepo); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWd) }()
+
+		raw, err := captureStdoutRunner(t, func() error {
+			return RunCLI([]string{
+				"run",
+				"--role", "gentle-ai-verify",
+				"--cwd", scratchDir,
+				"--telemetry-cwd", missingTelemetryDir,
+				"--prompt", "Risk: item 2 (verify)\nprobe",
+				"--json",
+			})
+		})
+		if err != nil {
+			t.Fatalf("agent run failed: %v", err)
+		}
+		var res RunResult
+		if err := json.Unmarshal([]byte(raw), &res); err != nil {
+			t.Fatalf("unmarshal RunResult: %v\n%s", err, raw)
+		}
+		st, err := telemetry.LoadRepoState(realRepo)
+		if err != nil {
+			t.Fatalf("LoadRepoState(realRepo): %v", err)
+		}
+		if len(st.Agents) != 1 || st.Agents[0].Role != "gentle-ai-verify" || st.Agents[0].Status != "done" {
+			t.Fatalf("expected fallback telemetry in realRepo, got %+v", st.Agents)
+		}
+		if _, err := os.Stat(missingTelemetryDir); !os.IsNotExist(err) {
+			t.Fatalf("missingTelemetryDir must not be created, stat err=%v", err)
+		}
+		if _, err := os.Stat(telemetry.RepoStatePath(missingTelemetryDir)); !os.IsNotExist(err) {
+			t.Fatalf("orphan telemetry state must NOT be written for missingTelemetryDir, stat err=%v", err)
 		}
 	})
 
