@@ -721,3 +721,192 @@ func TestWatchFrameOmitsTrailingNewlineAtExactHeight(t *testing.T) {
 	}
 }
 
+func TestParseNumstatStats(t *testing.T) {
+	raw := "10\t2\ta.go\n-\t-\tlogo.png\n\n3\t0\tb.go\n"
+	files, added, deleted := parseNumstatStats(raw)
+	if files != 3 || added != 13 || deleted != 2 {
+		t.Fatalf("parseNumstatStats = (%d, %d, %d), want (3, 13, 2)", files, added, deleted)
+	}
+	if a, d := parseNumstatTotals(raw); a != 13 || d != 2 {
+		t.Fatalf("parseNumstatTotals = (%d, %d), want (13, 2)", a, d)
+	}
+}
+
+func TestCollectGitSummaryIgnoresUntrackedOddAndRendersBranchDiff(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Tester")
+
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# demo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init main")
+
+	runGit("checkout", "-b", "feat/demo")
+	if err := os.WriteFile(filepath.Join(repo, "feature.go"), []byte("package demo\n\nfunc Hello() string {\n\treturn \"hi\"\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "feature.go")
+	runGit("commit", "-m", "feat: add hello")
+
+	// Advance main independently to confirm three-dot diff (<def>...HEAD) excludes main-only commits.
+	runGit("checkout", "main")
+	if err := os.WriteFile(filepath.Join(repo, "main_only.txt"), []byte("1\n2\n3\n4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "main_only.txt")
+	runGit("commit", "-m", "main: advance independently")
+	runGit("checkout", "feat/demo")
+
+	// Untracked odd/ directory must not count toward DirtyCount.
+	if err := os.MkdirAll(filepath.Join(repo, "odd", "tasks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "odd", "tasks", "demo.md"), []byte("## Tasks\n- [ ] T1 | Demo | pending\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sum := collectGitSummary(context.Background(), repo)
+	if sum.DirtyCount != 0 {
+		t.Fatalf("DirtyCount = %d, want 0 when only untracked odd/ exists", sum.DirtyCount)
+	}
+	if sum.CommitsAhead != 1 {
+		t.Fatalf("CommitsAhead = %d, want 1", sum.CommitsAhead)
+	}
+	if sum.BranchFiles != 1 || sum.BranchAdded != 5 || sum.BranchDeleted != 0 {
+		t.Fatalf("Branch diff = (%d files, +%d, -%d), want (1, +5, -0)", sum.BranchFiles, sum.BranchAdded, sum.BranchDeleted)
+	}
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+	snap.Git = sum
+	cleanBranchOut := Render(snap, ViewState{Width: 50}, false)
+	if strings.Contains(cleanBranchOut, "(±") {
+		t.Fatalf("expected no (±N) dirty badge in header when only odd/ is untracked:\n%s", cleanBranchOut)
+	}
+	if !strings.Contains(cleanBranchOut, "1 file · +5 -0 · 1 commit") {
+		t.Fatalf("expected feature branch diff summary in clean working tree:\n%s", cleanBranchOut)
+	}
+
+	// Other untracked files must still be counted while odd/ remains ignored.
+	if err := os.WriteFile(filepath.Join(repo, "scratch.txt"), []byte("wip\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sumDirty := collectGitSummary(context.Background(), repo)
+	if sumDirty.DirtyCount != 1 {
+		t.Fatalf("DirtyCount with untracked scratch.txt = %d, want 1", sumDirty.DirtyCount)
+	}
+	_ = os.Remove(filepath.Join(repo, "scratch.txt"))
+
+	// Tracked changes under odd/ must still be counted normally.
+	runGit("add", "odd/tasks/demo.md")
+	sumTrackedOdd := collectGitSummary(context.Background(), repo)
+	if sumTrackedOdd.DirtyCount != 1 {
+		t.Fatalf("DirtyCount with staged odd/tasks/demo.md = %d, want 1", sumTrackedOdd.DirtyCount)
+	}
+}
+
+func TestRenderChangesSectionDiffVariants(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	t.Run("working_tree_dirty_with_commits_ahead", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		out := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(out, "2 files · +120 -14 (wt) · 3 commits") {
+			t.Fatalf("missing working-tree diff line:\n%s", out)
+		}
+	})
+
+	t.Run("working_tree_dirty_singular_no_commits", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Git = GitSummary{
+			IsRepo:       true,
+			RepoName:     "gentle-odd",
+			Branch:       "main",
+			DirtyCount:   1,
+			AddedLines:   4,
+			DeletedLines: 1,
+			CommitsAhead: 0,
+		}
+		out := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(out, "1 file · +4 -1 (wt)") {
+			t.Fatalf("missing singular working-tree diff line:\n%s", out)
+		}
+		if strings.Contains(out, "0 commit") {
+			t.Fatalf("unexpected 0 commits suffix:\n%s", out)
+		}
+	})
+
+	t.Run("clean_feature_branch_diff_plural_and_colors", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Git = GitSummary{
+			IsRepo:        true,
+			RepoName:      "gentle-odd",
+			Branch:        "feat/right-sidebar",
+			DirtyCount:    0,
+			CommitsAhead:  3,
+			BranchFiles:   2,
+			BranchAdded:   45,
+			BranchDeleted: 7,
+		}
+		plain := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(plain, "2 files · +45 -7 · 3 commits") {
+			t.Fatalf("missing clean branch diff line:\n%s", plain)
+		}
+		if strings.Contains(plain, "(wt)") {
+			t.Fatalf("clean branch diff must not include (wt):\n%s", plain)
+		}
+
+		colored := Render(snap, ViewState{Width: 50}, true)
+		if !strings.Contains(colored, cliout.Style("+45", cliout.Green, true)) {
+			t.Fatalf("expected green +45 in colored output:\n%q", colored)
+		}
+		if !strings.Contains(colored, cliout.Style("-7", cliout.Red, true)) {
+			t.Fatalf("expected red -7 in colored output:\n%q", colored)
+		}
+		if !strings.Contains(colored, cliout.Style(" · 3 commits", cliout.Dim, true)) {
+			t.Fatalf("expected dim commits in colored output:\n%q", colored)
+		}
+
+		var folded [6]bool
+		folded[3] = true
+		foldedOut := Render(snap, ViewState{Width: 50, Folded: folded}, false)
+		if !strings.Contains(foldedOut, "▸ CHANGES & REVIEW · 2 files ·") {
+			t.Fatalf("expected folded summary with branch files:\n%s", foldedOut)
+		}
+	})
+
+	t.Run("clean_with_no_branch_diff", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Git = GitSummary{
+			IsRepo:   true,
+			RepoName: "gentle-odd",
+			Branch:   "main",
+		}
+		out := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(out, "diff    clean") {
+			t.Fatalf("missing clean diff line:\n%s", out)
+		}
+		if strings.Contains(out, "0 commit") {
+			t.Fatalf("clean repo at main should not show 0 commits:\n%s", out)
+		}
+
+		snap.Git.CommitsAhead = 1
+		outAhead := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(outAhead, "diff    clean · 1 commit") {
+			t.Fatalf("missing clean with 1 commit ahead:\n%s", outAhead)
+		}
+	})
+}
+

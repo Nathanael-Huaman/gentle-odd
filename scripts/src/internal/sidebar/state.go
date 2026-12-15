@@ -51,13 +51,16 @@ type FeatureTasks struct {
 
 // GitSummary summarizes repository branch, working tree dirtiness, line diff, and commits ahead.
 type GitSummary struct {
-	IsRepo       bool   `json:"is_repo"`
-	RepoName     string `json:"repo_name"`
-	Branch       string `json:"branch"`
-	DirtyCount   int    `json:"dirty_count"`
-	AddedLines   int    `json:"added_lines"`
-	DeletedLines int    `json:"deleted_lines"`
-	CommitsAhead int    `json:"commits_ahead"`
+	IsRepo        bool   `json:"is_repo"`
+	RepoName      string `json:"repo_name"`
+	Branch        string `json:"branch"`
+	DirtyCount    int    `json:"dirty_count"`
+	AddedLines    int    `json:"added_lines"`
+	DeletedLines  int    `json:"deleted_lines"`
+	CommitsAhead  int    `json:"commits_ahead"`
+	BranchFiles   int    `json:"branch_files,omitempty"`
+	BranchAdded   int    `json:"branch_added,omitempty"`
+	BranchDeleted int    `json:"branch_deleted,omitempty"`
 }
 
 // CollectOptions configures Snapshot collection.
@@ -298,9 +301,10 @@ func collectGitSummary(ctx context.Context, repoRoot string) GitSummary {
 
 	if porcelain, pErr := runGitRawTimeout(ctx, repoRoot, "status", "--porcelain"); pErr == nil {
 		for _, line := range strings.Split(strings.TrimRight(porcelain, "\r\n"), "\n") {
-			if line != "" {
-				sum.DirtyCount++
+			if line == "" || isUntrackedOddEntry(line) {
+				continue
 			}
+			sum.DirtyCount++
 		}
 	}
 
@@ -319,6 +323,11 @@ func collectGitSummary(ctx context.Context, repoRoot string) GitSummary {
 				sum.CommitsAhead = cnt
 			}
 		}
+		if sum.CommitsAhead > 0 {
+			if branchNumstat, bErr := runGitRawTimeout(ctx, repoRoot, "diff", "--numstat", def+"...HEAD"); bErr == nil {
+				sum.BranchFiles, sum.BranchAdded, sum.BranchDeleted = parseNumstatStats(branchNumstat)
+			}
+		}
 	} else if cntStr, cErr := runGitTimeout(ctx, repoRoot, "rev-list", "--count", "@{upstream}..HEAD"); cErr == nil {
 		if cnt, convErr := strconv.Atoi(cntStr); convErr == nil && cnt >= 0 {
 			sum.CommitsAhead = cnt
@@ -328,7 +337,21 @@ func collectGitSummary(ctx context.Context, repoRoot string) GitSummary {
 	return sum
 }
 
+func isUntrackedOddEntry(line string) bool {
+	if !strings.HasPrefix(line, "?? ") {
+		return false
+	}
+	path := strings.TrimSpace(strings.TrimPrefix(line, "?? "))
+	path = strings.Trim(path, "\"")
+	return path == "odd" || path == "odd/" || strings.HasPrefix(path, "odd/")
+}
+
 func parseNumstatTotals(raw string) (added, deleted int) {
+	_, added, deleted = parseNumstatStats(raw)
+	return added, deleted
+}
+
+func parseNumstatStats(raw string) (files, added, deleted int) {
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -338,6 +361,7 @@ func parseNumstatTotals(raw string) (added, deleted int) {
 		if len(parts) < 3 {
 			continue
 		}
+		files++
 		if parts[0] == "-" || parts[1] == "-" {
 			continue
 		}
@@ -348,7 +372,7 @@ func parseNumstatTotals(raw string) (added, deleted int) {
 			deleted += d
 		}
 	}
-	return added, deleted
+	return files, added, deleted
 }
 
 func collectRDDStatus(repoRoot string, gitSum GitSummary) (mode, backend, backendVer, status, lineage string, reviewDue bool, tier string) {

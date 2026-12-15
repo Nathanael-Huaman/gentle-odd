@@ -532,14 +532,20 @@ func renderChangesSection(snap *Snapshot, folded bool, innerW int, color bool) [
 		return cliout.Style(fmt.Sprintf("%-8s", s), cliout.Rose, color)
 	}
 	rddSummary := formatRDDStatusText(snap, color)
+	g := snap.Git
+	hasWTChanges := g.DirtyCount > 0 || g.AddedLines > 0 || g.DeletedLines > 0
+	hasBranchDiff := !hasWTChanges && g.CommitsAhead > 0 && (g.BranchFiles > 0 || g.BranchAdded > 0 || g.BranchDeleted > 0)
 
 	if folded {
 		diffSummary := "no git"
-		if snap.Git.IsRepo {
-			if snap.Git.DirtyCount == 0 {
+		if g.IsRepo {
+			switch {
+			case hasWTChanges:
+				diffSummary = formatCount(g.DirtyCount, "file", "files")
+			case hasBranchDiff:
+				diffSummary = formatCount(g.BranchFiles, "file", "files")
+			default:
 				diffSummary = "clean"
-			} else {
-				diffSummary = fmt.Sprintf("%d files", snap.Git.DirtyCount)
 			}
 		}
 		plainStatus := sanitizeSingleLine(snap.RDDStatus)
@@ -551,17 +557,18 @@ func renderChangesSection(snap *Snapshot, folded bool, innerW int, color bool) [
 
 	// diff line
 	var diffLine string
-	if !snap.Git.IsRepo {
+	switch {
+	case !g.IsRepo:
 		diffLine = lbl("diff") + cliout.Style("not a git repo", cliout.Dim, color)
-	} else if snap.Git.DirtyCount == 0 {
-		diffLine = lbl("diff") + cliout.Style("clean", cliout.Green, color) +
-			cliout.Style(fmt.Sprintf(" · %d commits", snap.Git.CommitsAhead), cliout.Dim, color)
-	} else {
-		diffLine = lbl("diff") +
-			fmt.Sprintf("%d files · ", snap.Git.DirtyCount) +
-			cliout.Style(fmt.Sprintf("+%d", snap.Git.AddedLines), cliout.Green, color) + " " +
-			cliout.Style(fmt.Sprintf("-%d", snap.Git.DeletedLines), cliout.Red, color) +
-			cliout.Style(fmt.Sprintf(" · %d commits", snap.Git.CommitsAhead), cliout.Dim, color)
+	case hasWTChanges:
+		diffLine = lbl("diff") + formatDiffStats(g.DirtyCount, g.AddedLines, g.DeletedLines, " (wt)", g.CommitsAhead, color)
+	case hasBranchDiff:
+		diffLine = lbl("diff") + formatDiffStats(g.BranchFiles, g.BranchAdded, g.BranchDeleted, "", g.CommitsAhead, color)
+	default:
+		diffLine = lbl("diff") + cliout.Style("clean", cliout.Green, color)
+		if g.CommitsAhead > 0 {
+			diffLine += cliout.Style(" · "+formatCount(g.CommitsAhead, "commit", "commits"), cliout.Dim, color)
+		}
 	}
 
 	// RDD line
@@ -590,6 +597,26 @@ func renderChangesSection(snap *Snapshot, folded bool, innerW int, color bool) [
 		rddLine,
 		infraLine,
 	}
+}
+
+func formatCount(n int, singular, plural string) string {
+	if n == 1 {
+		return "1 " + singular
+	}
+	return fmt.Sprintf("%d %s", n, plural)
+}
+
+func formatDiffStats(files, added, deleted int, suffix string, commitsAhead int, color bool) string {
+	out := formatCount(files, "file", "files") + " · " +
+		cliout.Style(fmt.Sprintf("+%d", added), cliout.Green, color) + " " +
+		cliout.Style(fmt.Sprintf("-%d", deleted), cliout.Red, color)
+	if suffix != "" {
+		out += cliout.Style(suffix, cliout.Dim, color)
+	}
+	if commitsAhead > 0 {
+		out += cliout.Style(" · "+formatCount(commitsAhead, "commit", "commits"), cliout.Dim, color)
+	}
+	return out
 }
 
 func formatRDDStatusText(snap *Snapshot, color bool) string {
