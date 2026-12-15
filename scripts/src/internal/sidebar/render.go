@@ -747,7 +747,8 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 		outTok := FormatTokens(m.Usage.OutputTokens)
 		breakdown := fmt.Sprintf("  in %s · out %s", inTok, outTok)
 		if hit, ok := telemetry.CacheHitPct(m.Usage); ok {
-			breakdown += fmt.Sprintf(" · cache %.0f%%", hit)
+			cacheTok := FormatTokens(m.Usage.CacheReadTokens)
+			breakdown += fmt.Sprintf(" · c %s (%.0f%%)", cacheTok, hit)
 		}
 		lines = append(lines, cliout.Style(breakdown, cliout.Dim, color))
 	}

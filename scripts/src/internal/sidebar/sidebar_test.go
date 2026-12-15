@@ -294,15 +294,18 @@ func TestRenderSectionOrderAndUsageLayout(t *testing.T) {
 		lastIdx = idx
 	}
 
-	// Verify 2-line model usage block with cost and in / out / cache %
+	// Verify 2-line model usage block with cost and in / out / c <vol> (<hit>%)
 	if !strings.Contains(out, "neon-high (4×) · ~$1.69") {
 		t.Fatalf("missing model run line with cost in:\n%s", out)
 	}
 	if !strings.Contains(out, "opus-5-5-high (1×) · ~$0.53") {
 		t.Fatalf("missing second model run line with cost in:\n%s", out)
 	}
-	if !strings.Contains(out, "in 420k · out 12k · cache 80%") {
+	if !strings.Contains(out, "in 420k · out 12k · c 1.7M (80%)") {
 		t.Fatalf("missing model token breakdown line in:\n%s", out)
+	}
+	if !strings.Contains(out, "in 100k · out 5.4k · c 100k (50%)") {
+		t.Fatalf("missing second model token breakdown line in:\n%s", out)
 	}
 	if !strings.Contains(out, "Gemini") || !strings.Contains(out, "Claude / GPT") {
 		t.Fatalf("missing shortened quota group headers in:\n%s", out)
@@ -991,9 +994,9 @@ func TestCollectSnapshotSyncsLiveParentAndNativeSubagentTranscripts(t *testing.T
 		"explore · carbon-low",
 		"MODEL USAGE · 2 runs · ~$0.01 · hit 75%",
 		"neon-high (1×) · ~$0.006",
-		"in 1k · out 200 · cache 75%",
+		"in 1k · out 200 · c 3k (75%)",
 		"carbon-low (1×) · ~$0.004",
-		"in 500 · out 100 · cache 75%",
+		"in 500 · out 100 · c 1.5k (75%)",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("rendered sidebar missing %q:\n%s", want, rendered)
@@ -1104,6 +1107,55 @@ func TestModelUsageCostRenderingAndFoldedHeader(t *testing.T) {
 		}
 		if !strings.Contains(out, "custom-unknown-v1 (1×)") || strings.Contains(out, "custom-unknown-v1 (1×) · ~$") {
 			t.Fatalf("unpriced model must omit cost suffix:\n%s", out)
+		}
+		if !strings.Contains(out, "in 1M · out 100k · c 0 (0%)") {
+			t.Fatalf("expected zero-cache breakdown for neon-high:\n%s", out)
+		}
+		if !strings.Contains(out, "in 50k · out 5k · c 0 (0%)") {
+			t.Fatalf("expected zero-cache breakdown for custom-unknown-v1:\n%s", out)
+		}
+	})
+
+	t.Run("cache_volume_and_zero_cache_breakdown", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Live.Models = map[string]telemetry.ModelUsageEntry{
+			"gemini-4-hydrogen-high": {
+				Model: "gemini-4-hydrogen-high",
+				Runs:  3,
+				Usage: telemetry.TokenUsage{
+					InputTokens:     5_400_000,
+					OutputTokens:    713_000,
+					CacheReadTokens: 155_000_000,
+				},
+			},
+			"gemini-4-neon-high": {
+				Model: "gemini-4-neon-high",
+				Runs:  2,
+				Usage: telemetry.TokenUsage{
+					InputTokens:     250_000,
+					OutputTokens:    10_000,
+					CacheReadTokens: 1_400_000,
+				},
+			},
+			"claude-sonnet-5-5-high": {
+				Model: "claude-sonnet-5-5-high",
+				Runs:  1,
+				Usage: telemetry.TokenUsage{
+					InputTokens:     10_000,
+					OutputTokens:    2_000,
+					CacheReadTokens: 0,
+				},
+			},
+		}
+		out := Render(snap, ViewState{Width: 50}, false)
+		for _, want := range []string{
+			"in 5.4M · out 713k · c 155M (97%)",
+			"in 250k · out 10k · c 1.4M (85%)",
+			"in 10k · out 2k · c 0 (0%)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing cache breakdown %q in:\n%s", want, out)
+			}
 		}
 	})
 }
