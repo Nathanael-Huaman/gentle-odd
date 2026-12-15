@@ -42,7 +42,11 @@ func herdrAppBin() string {
 }
 
 func buildSidebarArgv(selfBin, absCwd string, widthSet bool, width int) []string {
-	argv := []string{selfBin, "sidebar", "--cwd", absCwd}
+	var argv []string
+	if pathEnv := strings.TrimSpace(os.Getenv("PATH")); pathEnv != "" {
+		argv = append(argv, "/usr/bin/env", "PATH="+pathEnv)
+	}
+	argv = append(argv, selfBin, "sidebar", "--cwd", absCwd)
 	if widthSet {
 		argv = append(argv, "--width", strconv.Itoa(width))
 	}
@@ -114,16 +118,14 @@ func extractHerdrPaneID(splitOut []byte) string {
 	if err := json.Unmarshal(splitOut, &parsed); err != nil {
 		return ""
 	}
-	for _, candidate := range []string{parsed.Pane, parsed.ID} {
+	candidates := []string{parsed.Pane}
+	if parsed.Result != nil {
+		candidates = append(candidates, parsed.Result.Pane, parsed.Result.ID)
+	}
+	candidates = append(candidates, parsed.ID)
+	for _, candidate := range candidates {
 		if id := strings.TrimSpace(candidate); id != "" {
 			return id
-		}
-	}
-	if parsed.Result != nil {
-		for _, candidate := range []string{parsed.Result.Pane, parsed.Result.ID} {
-			if id := strings.TrimSpace(candidate); id != "" {
-				return id
-			}
 		}
 	}
 	return ""
@@ -135,24 +137,35 @@ func findNewHerdrPane(lsData []byte, tabID, leftPane string, beforePanes map[str
 		return ""
 	}
 
-	findNewInTab := func(tab herdrLSTab) string {
+	findUniqueNewInTab := func(tab herdrLSTab) (string, bool) {
+		var added []string
+		seen := make(map[string]struct{})
 		for _, term := range tab.Terminals {
 			pane := strings.TrimSpace(term.Pane)
 			if pane == "" {
 				continue
 			}
-			if _, existed := beforePanes[pane]; !existed {
-				return pane
+			if _, existed := beforePanes[pane]; existed {
+				continue
 			}
+			if _, dup := seen[pane]; dup {
+				continue
+			}
+			seen[pane] = struct{}{}
+			added = append(added, pane)
 		}
-		return ""
+		if len(added) == 1 {
+			return added[0], true
+		}
+		return "", len(added) > 1
 	}
 
 	if tabID != "" {
 		for _, sp := range ls.Spaces {
 			for _, tab := range sp.Tabs {
 				if strings.TrimSpace(tab.ID) == tabID {
-					if pane := findNewInTab(tab); pane != "" {
+					pane, ambiguous := findUniqueNewInTab(tab)
+					if pane != "" || ambiguous {
 						return pane
 					}
 				}
@@ -164,7 +177,8 @@ func findNewHerdrPane(lsData []byte, tabID, leftPane string, beforePanes map[str
 		for _, tab := range sp.Tabs {
 			for _, term := range tab.Terminals {
 				if strings.TrimSpace(term.Pane) == leftPane {
-					if pane := findNewInTab(tab); pane != "" {
+					pane, ambiguous := findUniqueNewInTab(tab)
+					if pane != "" || ambiguous {
 						return pane
 					}
 				}

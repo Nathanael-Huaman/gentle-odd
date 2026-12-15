@@ -682,3 +682,148 @@ func TestProbeGentleAIEROFSAndTransientNotCached(t *testing.T) {
 		t.Fatalf("expected 2 total binary invocations (transient failure not cached, success cached), got %d", lines)
 	}
 }
+
+func TestResolveGentleAIBinaryFallbackWithEmptyPATH(t *testing.T) {
+	t.Run("finds_executable_in_HOME_go_bin", func(t *testing.T) {
+		clearProbeCacheForTest()
+		home := t.TempDir()
+		goBinDir := filepath.Join(home, "go", "bin")
+		if err := os.MkdirAll(goBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		binPath := writeMockGentleAIScript(t, goBinDir, "gentle-ai", compatibleCapsJSON, 0, "")
+
+		t.Setenv("PATH", "")
+		t.Setenv("GOPATH", "")
+		t.Setenv("HOME", home)
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "")
+
+		got, err := resolveGentleAIBinary()
+		if err != nil {
+			t.Fatalf("resolveGentleAIBinary() error = %v", err)
+		}
+		if got != binPath {
+			t.Fatalf("resolveGentleAIBinary() = %q, want %q", got, binPath)
+		}
+
+		probe := ProbeGentleAI()
+		if !probe.Available || probe.Binary != binPath || probe.Version != "5.2.0" {
+			t.Fatalf("ProbeGentleAI() = %+v, want Available=true Binary=%q Version=5.2.0", probe, binPath)
+		}
+	})
+
+	t.Run("finds_executable_in_GOPATH_bin_first", func(t *testing.T) {
+		clearProbeCacheForTest()
+		home := t.TempDir()
+		gopath := t.TempDir()
+		gopathBinDir := filepath.Join(gopath, "bin")
+		homeGoBinDir := filepath.Join(home, "go", "bin")
+		if err := os.MkdirAll(gopathBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(homeGoBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gopathBin := writeMockGentleAIScript(t, gopathBinDir, "gentle-ai", compatibleCapsJSON, 0, "")
+		_ = writeMockGentleAIScript(t, homeGoBinDir, "gentle-ai", compatibleCapsJSON, 0, "")
+
+		t.Setenv("PATH", "")
+		t.Setenv("GOPATH", gopath)
+		t.Setenv("HOME", home)
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "")
+
+		got, err := resolveGentleAIBinary()
+		if err != nil {
+			t.Fatalf("resolveGentleAIBinary() error = %v", err)
+		}
+		if got != gopathBin {
+			t.Fatalf("resolveGentleAIBinary() = %q, want GOPATH binary %q", got, gopathBin)
+		}
+	})
+
+	t.Run("skips_directories_and_non_executable_files_and_finds_local_bin", func(t *testing.T) {
+		clearProbeCacheForTest()
+		home := t.TempDir()
+		gopath := t.TempDir()
+
+		// Directory named gentle-ai in GOPATH/bin must be ignored.
+		if err := os.MkdirAll(filepath.Join(gopath, "bin", "gentle-ai"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Non-executable 0o644 file in $HOME/go/bin/gentle-ai must be ignored.
+		homeGoBinDir := filepath.Join(home, "go", "bin")
+		if err := os.MkdirAll(homeGoBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeGoBinDir, "gentle-ai"), []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Executable in $HOME/.local/bin/gentle-ai should be selected.
+		localBinDir := filepath.Join(home, ".local", "bin")
+		if err := os.MkdirAll(localBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		localBin := writeMockGentleAIScript(t, localBinDir, "gentle-ai", compatibleCapsJSON, 0, "")
+
+		t.Setenv("PATH", "")
+		t.Setenv("GOPATH", gopath)
+		t.Setenv("HOME", home)
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "")
+
+		got, err := resolveGentleAIBinary()
+		if err != nil {
+			t.Fatalf("resolveGentleAIBinary() error = %v", err)
+		}
+		if got != localBin {
+			t.Fatalf("resolveGentleAIBinary() = %q, want %q", got, localBin)
+		}
+
+		probe := ProbeGentleAI()
+		if !probe.Available || probe.Binary != localBin {
+			t.Fatalf("ProbeGentleAI() = %+v, want Available=true Binary=%q", probe, localBin)
+		}
+	})
+
+	t.Run("finds_executable_in_HOME_gentle_ai_bin", func(t *testing.T) {
+		clearProbeCacheForTest()
+		home := t.TempDir()
+		gaBinDir := filepath.Join(home, ".gentle-ai", "bin")
+		if err := os.MkdirAll(gaBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gaBin := writeMockGentleAIScript(t, gaBinDir, "gentle-ai", compatibleCapsJSON, 0, "")
+
+		t.Setenv("PATH", "")
+		t.Setenv("GOPATH", "")
+		t.Setenv("HOME", home)
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "")
+
+		got, err := resolveGentleAIBinary()
+		if err != nil {
+			t.Fatalf("resolveGentleAIBinary() error = %v", err)
+		}
+		if got != gaBin {
+			t.Fatalf("resolveGentleAIBinary() = %q, want %q", got, gaBin)
+		}
+	})
+
+	t.Run("still_respects_GENTLE_ODD_GENTLE_AI_BIN_none", func(t *testing.T) {
+		clearProbeCacheForTest()
+		home := t.TempDir()
+		goBinDir := filepath.Join(home, "go", "bin")
+		if err := os.MkdirAll(goBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = writeMockGentleAIScript(t, goBinDir, "gentle-ai", compatibleCapsJSON, 0, "")
+
+		t.Setenv("PATH", "")
+		t.Setenv("GOPATH", "")
+		t.Setenv("HOME", home)
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+
+		probe := ProbeGentleAI()
+		if probe.Available || !strings.Contains(probe.Reason, "disabled") {
+			t.Fatalf("expected disabled ProbeResult when GENTLE_ODD_GENTLE_AI_BIN=none, got %+v", probe)
+		}
+	})
+}

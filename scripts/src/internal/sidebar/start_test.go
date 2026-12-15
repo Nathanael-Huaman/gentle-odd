@@ -2,6 +2,7 @@ package sidebar
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -864,9 +865,11 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 		}
 	}
 
-	// 2. Direct JSON pane return + custom GENTLE_ODD_HERDR_APP_BIN + auto-close on agy exit.
+	// 2. Direct JSON pane return + custom GENTLE_ODD_HERDR_APP_BIN + PATH env prefix + auto-close on agy exit.
 	t.Setenv("GENTLE_ODD_HERDR_APP_BIN", "/custom/bin/herdr-app")
+	t.Setenv("PATH", "/opt/herdr/bin:/usr/bin")
 	var events []string
+	var gotSplitArgv []string
 	splitExecFn = func(name string, args ...string) ([]byte, error) {
 		if name != "/custom/bin/herdr-app" {
 			t.Fatalf("herdr binary = %q, want /custom/bin/herdr-app", name)
@@ -874,7 +877,14 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 		if len(args) >= 2 && args[0] == "do" {
 			events = append(events, args[1]+":"+args[2])
 			if args[1] == "pane.split" {
-				return []byte(`{"pane":"p-right-json"}`), nil
+				var payload struct {
+					Argv []string `json:"argv"`
+				}
+				if uErr := json.Unmarshal([]byte(args[2]), &payload); uErr != nil {
+					t.Fatalf("invalid pane.split JSON %q: %v", args[2], uErr)
+				}
+				gotSplitArgv = payload.Argv
+				return []byte(`{"id":"req-1","result":{"pane":"p-right-json"}}`), nil
 			}
 			return nil, nil
 		}
@@ -893,6 +903,10 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 	errOut.Reset()
 	if err := RunStartCLI([]string{"--cwd", dir, "--", "--model", "opus"}, &out, &errOut); err != nil {
 		t.Fatalf("RunStartCLI Herdr direct pane failed: %v", err)
+	}
+	wantSplitArgv := []string{"/usr/bin/env", "PATH=/opt/herdr/bin:/usr/bin", "/opt/bin/gentle-odd", "sidebar", "--cwd", absDir}
+	if !reflect.DeepEqual(gotSplitArgv, wantSplitArgv) {
+		t.Fatalf("pane.split argv = %#v, want %#v", gotSplitArgv, wantSplitArgv)
 	}
 	if len(events) != 6 {
 		t.Fatalf("expected 6 events (ls, split, resize, focus, agy, close), got %d: %#v", len(events), events)
@@ -952,7 +966,7 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 		}
 	}
 
-	// 5. Soft herdr-app failure logs warning to stderr and still launches agy.
+	// 5. Soft herdr-app ls failure logs warning to stderr and still launches agy.
 	agyRuns := 0
 	splitExecFn = func(name string, args ...string) ([]byte, error) {
 		return []byte("socket unavailable"), errors.New("exit status 1")
@@ -970,5 +984,33 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "warning") || !strings.Contains(errOut.String(), "socket unavailable") {
 		t.Errorf("expected Herdr warning on stderr, got %q", errOut.String())
+	}
+
+	// 6. Soft herdr-app pane.split failure after ls succeeds logs warning, skips resize/focus/close, and launches agy.
+	events = nil
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		if len(args) == 1 && args[0] == "ls" {
+			events = append(events, "ls")
+			return []byte(herdrLSBefore), nil
+		}
+		events = append(events, args[1])
+		if len(args) >= 2 && args[1] == "pane.split" {
+			return []byte("pane split rejected"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	startRunAgyFn = func(cwd string, agyArgs []string) error {
+		events = append(events, "agy")
+		return nil
+	}
+	errOut.Reset()
+	if err := RunStartCLI([]string{"--cwd", dir}, &out, &errOut); err != nil {
+		t.Fatalf("RunStartCLI Herdr pane.split failure failed: %v", err)
+	}
+	if !reflect.DeepEqual(events, []string{"ls", "pane.split", "agy"}) {
+		t.Fatalf("unexpected events on pane.split failure: %#v", events)
+	}
+	if !strings.Contains(errOut.String(), "herdr-app pane.split failed") || !strings.Contains(errOut.String(), "pane split rejected") {
+		t.Errorf("expected pane.split failure warning on stderr, got %q", errOut.String())
 	}
 }

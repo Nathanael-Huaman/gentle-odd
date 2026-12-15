@@ -994,8 +994,9 @@ func TestRunSplitCLI_HerdrSplitResizeFocusAndQuoting(t *testing.T) {
 	t.Setenv("HC_TERMINAL_ID", "t3x")
 	t.Setenv("HC_TERMINAL_SOCKET", "/tmp/herdr.sock")
 	t.Setenv("GENTLE_ODD_HERDR_APP_BIN", "")
+	t.Setenv("PATH", "/opt/custom/bin:/usr/bin")
 
-	// 1. Default 33% ratio on 214 cols -> 70 cols right, resizePx = 296, raw argv without --width.
+	// 1. Default 33% ratio on 214 cols -> 70 cols right, resizePx = 296, PATH prefix in argv without --width.
 	var out bytes.Buffer
 	if err := RunSplitCLI([]string{"--cwd", quotedDir, "--no-color"}, &out); err != nil {
 		t.Fatalf("RunSplitCLI in Herdr failed: %v", err)
@@ -1025,7 +1026,7 @@ func TestRunSplitCLI_HerdrSplitResizeFocusAndQuoting(t *testing.T) {
 	if splitPayload.Direction != "right" || splitPayload.Pane != "p-left" {
 		t.Errorf("pane.split payload = %+v, want direction=right pane=p-left", splitPayload)
 	}
-	wantArgv := []string{selfBin, "sidebar", "--cwd", absDir}
+	wantArgv := []string{"/usr/bin/env", "PATH=/opt/custom/bin:/usr/bin", selfBin, "sidebar", "--cwd", absDir}
 	if !reflect.DeepEqual(splitPayload.Argv, wantArgv) {
 		t.Errorf("pane.split argv = %#v, want %#v", splitPayload.Argv, wantArgv)
 	}
@@ -1087,12 +1088,27 @@ func TestRunSplitCLI_HerdrSplitResizeFocusAndQuoting(t *testing.T) {
 	if err := json.Unmarshal([]byte(calls[1].args[2]), &splitPayload); err != nil {
 		t.Fatal(err)
 	}
-	wantWidthArgv := []string{selfBin, "sidebar", "--cwd", absDir, "--width", "50"}
+	wantWidthArgv := []string{"/usr/bin/env", "PATH=/opt/custom/bin:/usr/bin", selfBin, "sidebar", "--cwd", absDir, "--width", "50"}
 	if !reflect.DeepEqual(splitPayload.Argv, wantWidthArgv) {
 		t.Errorf("explicit --width argv = %#v, want %#v", splitPayload.Argv, wantWidthArgv)
 	}
 
-	// 3. herdr-app ls failure propagates cleanly.
+	// 3. Empty PATH falls back to bare selfBin argv without /usr/bin/env wrapper.
+	calls = nil
+	t.Setenv("PATH", "")
+	out.Reset()
+	if err := RunSplitCLI([]string{"--cwd", quotedDir, "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI Herdr empty PATH failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(calls[1].args[2]), &splitPayload); err != nil {
+		t.Fatal(err)
+	}
+	wantBareArgv := []string{selfBin, "sidebar", "--cwd", absDir}
+	if !reflect.DeepEqual(splitPayload.Argv, wantBareArgv) {
+		t.Errorf("empty PATH argv = %#v, want %#v", splitPayload.Argv, wantBareArgv)
+	}
+
+	// 4. herdr-app ls failure propagates cleanly.
 	splitExecFn = func(name string, args ...string) ([]byte, error) {
 		return []byte("connection refused"), errors.New("exit status 1")
 	}
@@ -1101,4 +1117,93 @@ func TestRunSplitCLI_HerdrSplitResizeFocusAndQuoting(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "connection refused") {
 		t.Errorf("expected herdr-app ls error detail, got: %v", err)
 	}
+
+	// 5. herdr-app pane.split failure after ls succeeds propagates error and skips resize/focus.
+	calls = nil
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		calls = append(calls, herdrCall{bin: name, args: append([]string(nil), args...)})
+		if len(args) == 1 && args[0] == "ls" {
+			return []byte(multiSpaceLS), nil
+		}
+		if len(args) >= 2 && args[1] == "pane.split" {
+			return []byte("pane split rejected"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	if err := RunSplitCLI([]string{"--cwd", quotedDir, "--no-color"}, &out); err == nil {
+		t.Fatal("expected error when herdr-app pane.split fails")
+	} else if !strings.Contains(err.Error(), "herdr-app pane.split failed") || !strings.Contains(err.Error(), "pane split rejected") {
+		t.Errorf("expected pane.split error detail, got: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 calls (ls + pane.split, no resize/focus), got %d: %#v", len(calls), calls)
+	}
+}
+
+func TestHerdrPaneIDAndDiffHardening(t *testing.T) {
+	t.Run("extractHerdrPaneID_RPC_precedence", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  string
+			want string
+		}{
+			{
+				name: "rpc_envelope_prefers_result_pane_over_request_id",
+				raw:  `{"id":"req-1","result":{"pane":"p-right"}}`,
+				want: "p-right",
+			},
+			{
+				name: "rpc_envelope_prefers_result_id_over_request_id",
+				raw:  `{"id":"req-1","result":{"id":"p-right-id"}}`,
+				want: "p-right-id",
+			},
+			{
+				name: "top_level_pane_wins_first",
+				raw:  `{"pane":"p-top","id":"req-1","result":{"pane":"p-nested"}}`,
+				want: "p-top",
+			},
+			{
+				name: "top_level_id_used_when_no_pane_or_result",
+				raw:  `{"id":"p-direct-id"}`,
+				want: "p-direct-id",
+			},
+			{
+				name: "invalid_json_returns_empty",
+				raw:  `not-json`,
+				want: "",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := extractHerdrPaneID([]byte(tc.raw)); got != tc.want {
+					t.Errorf("extractHerdrPaneID(%s) = %q, want %q", tc.raw, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("findNewHerdrPane_refuses_ambiguous_diff", func(t *testing.T) {
+		before := map[string]struct{}{"p-left": {}}
+
+		// 1 new pane -> returns it.
+		oneAdded := `{"spaces":[{"id":"sp1","active":true,"tabs":[{"id":"tab1","active":true,"terminals":[{"terminal":"t1","pane":"p-left"},{"terminal":"t2","pane":"p-right"}]}]}]}`
+		if got := findNewHerdrPane([]byte(oneAdded), "tab1", "p-left", before); got != "p-right" {
+			t.Errorf("single new pane = %q, want p-right", got)
+		}
+
+		// >1 new panes in target tab -> returns "" instead of guessing.
+		twoAdded := `{"spaces":[{"id":"sp1","active":true,"tabs":[{"id":"tab1","active":true,"terminals":[{"terminal":"t1","pane":"p-left"},{"terminal":"t2","pane":"p-right-1"},{"terminal":"t3","pane":"p-right-2"}]}]}]}`
+		if got := findNewHerdrPane([]byte(twoAdded), "tab1", "p-left", before); got != "" {
+			t.Errorf("ambiguous multi-pane diff (tabID) = %q, want empty", got)
+		}
+		if got := findNewHerdrPane([]byte(twoAdded), "", "p-left", before); got != "" {
+			t.Errorf("ambiguous multi-pane diff (leftPane fallback) = %q, want empty", got)
+		}
+
+		// 0 new panes -> returns "".
+		zeroAdded := `{"spaces":[{"id":"sp1","active":true,"tabs":[{"id":"tab1","active":true,"terminals":[{"terminal":"t1","pane":"p-left"}]}]}]}`
+		if got := findNewHerdrPane([]byte(zeroAdded), "tab1", "p-left", before); got != "" {
+			t.Errorf("zero new panes = %q, want empty", got)
+		}
+	})
 }

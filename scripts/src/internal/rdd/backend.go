@@ -142,6 +142,38 @@ func readRepoBackend(cwd string) (string, bool) {
 	return readBackendFile(fallbackBackendPath(cwd))
 }
 
+// resolveGentleAIBinary locates the gentle-ai CLI on PATH first, then probes
+// standard user executable directories from GOPATH and HOME.
+func resolveGentleAIBinary() (string, error) {
+	looked, lookErr := exec.LookPath("gentle-ai")
+	if lookErr == nil {
+		return looked, nil
+	}
+
+	var candidates []string
+	for _, rawEntry := range filepath.SplitList(os.Getenv("GOPATH")) {
+		if entry := strings.TrimSpace(rawEntry); entry != "" {
+			candidates = append(candidates, filepath.Join(entry, "bin", "gentle-ai"))
+		}
+	}
+	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "go", "bin", "gentle-ai"),
+			filepath.Join(home, ".local", "bin", "gentle-ai"),
+			filepath.Join(home, ".gentle-ai", "bin", "gentle-ai"),
+		)
+	}
+
+	for _, cand := range candidates {
+		info, statErr := os.Stat(cand)
+		if statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand, nil
+		}
+	}
+
+	return "", lookErr
+}
+
 // ProbeGentleAI detects the external gentle-ai binary and verifies v2 review capabilities.
 // Results are cached per resolved binary path within the process.
 func ProbeGentleAI() ProbeResult {
@@ -163,7 +195,7 @@ func ProbeGentleAI() ProbeResult {
 		}
 		bin = envBin
 	} else {
-		looked, err := exec.LookPath("gentle-ai")
+		looked, err := resolveGentleAIBinary()
 		if err != nil {
 			return ProbeResult{
 				Available: false,
