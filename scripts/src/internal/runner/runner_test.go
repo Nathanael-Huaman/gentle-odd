@@ -20,6 +20,7 @@ func clearRunnerChildAndOutputEnv(t *testing.T) {
 	t.Setenv(EnvChild, "")
 	t.Setenv(EnvRole, "")
 	t.Setenv(EnvRepoRoot, "")
+	t.Setenv(EnvTelemetryCwd, "")
 	t.Setenv(EnvAllowedSurfaces, "")
 	t.Setenv(EnvDepth, "")
 	t.Setenv("GENTLE_ODD_OUTPUT", "")
@@ -1091,5 +1092,282 @@ func TestRunnerHelpExitsNil(t *testing.T) {
 			t.Errorf("runner.RunCLI(%v) returned %v, want nil", args, err)
 		}
 	}
+}
+
+func TestTaskSpecTelemetryCwdJSONAliases(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"snake_case", `{"role":"gentle-ai-verify","telemetry_cwd":"~/repo-snake"}`, filepath.Join(home, "repo-snake")},
+		{"camelCase", `{"role":"gentle-ai-verify","telemetryCwd":"~/repo-camel"}`, filepath.Join(home, "repo-camel")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var spec TaskSpec
+			if err := json.Unmarshal([]byte(tc.raw), &spec); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			if spec.TelemetryCwd != tc.want {
+				t.Errorf("TelemetryCwd = %q, want %q", spec.TelemetryCwd, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveTelemetryRepoRootPrecedence(t *testing.T) {
+	clearRunnerChildAndOutputEnv(t)
+	realRepo := organicWorkspace(t, "")
+	subDir := filepath.Join(realRepo, "nested", "pkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherRepo := organicWorkspace(t, "")
+	nonGitDir := t.TempDir()
+	scratchDir := t.TempDir()
+
+	eval := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(r)
+		}
+		return filepath.Clean(p)
+	}
+
+	// 1. Explicit telemetryCwd resolves to its git toplevel and beats env, cwd, and repoRootEnv.
+	t.Setenv(EnvTelemetryCwd, otherRepo)
+	if got := resolveTelemetryRepoRoot(otherRepo, subDir, otherRepo); eval(got) != eval(realRepo) {
+		t.Errorf("explicit telemetryCwd subdir resolved to %q, want %q", got, realRepo)
+	}
+
+	// 1b. Explicit non-git telemetryCwd returns cleaned/abs path.
+	if got := resolveTelemetryRepoRoot(otherRepo, nonGitDir, otherRepo); eval(got) != eval(nonGitDir) {
+		t.Errorf("explicit non-git telemetryCwd resolved to %q, want %q", got, nonGitDir)
+	}
+
+	// 2. EnvTelemetryCwd beats cwd git repo and repoRootEnv when telemetryCwd is empty.
+	t.Setenv(EnvTelemetryCwd, subDir)
+	if got := resolveTelemetryRepoRoot(otherRepo, "", otherRepo); eval(got) != eval(realRepo) {
+		t.Errorf("env telemetryCwd resolved to %q, want %q", got, realRepo)
+	}
+	t.Setenv(EnvTelemetryCwd, "")
+
+	// 3. Normal in-repo cwd resolves to cwd's git toplevel and ignores repoRootEnv.
+	if got := resolveTelemetryRepoRoot(subDir, "", otherRepo); eval(got) != eval(realRepo) {
+		t.Errorf("in-repo cwd resolved to %q, want %q", got, realRepo)
+	}
+
+	// 4. Scratch cwd without .git falls back to repoRootEnv's git toplevel when repoRootEnv != cwd.
+	if got := resolveTelemetryRepoRoot(scratchDir, "", subDir); eval(got) != eval(realRepo) {
+		t.Errorf("scratch fallback resolved to %q, want %q", got, realRepo)
+	}
+
+	// 5. Scratch cwd without .git and non-git repoRootEnv falls back to cwd.
+	if got := resolveTelemetryRepoRoot(scratchDir, "", nonGitDir); got != scratchDir {
+		t.Errorf("non-git fallback resolved to %q, want %q", got, scratchDir)
+	}
+}
+
+func TestRunnerScratchTelemetryRouting(t *testing.T) {
+	eval := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(r)
+		}
+		return filepath.Clean(p)
+	}
+
+	writePwdUsageStub := func(t *testing.T) {
+		t.Helper()
+		stubDir := t.TempDir()
+		stub := filepath.Join(stubDir, "agy-pwd.sh")
+		script := `#!/bin/sh
+PWD_REAL=$(pwd -P)
+printf '{"session_id":"s-v","response":"pwd=%s","usage":{"input_tokens":100,"output_tokens":20,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":120}}\n' "$PWD_REAL"
+`
+		if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvAgyBin, stub)
+	}
+
+	t.Run("explicit telemetry-cwd CLI flag routes telemetry to realRepo while child runs in scratchDir", func(t *testing.T) {
+		realRepo := organicWorkspace(t, "")
+		writePwdUsageStub(t)
+		scratchDir := t.TempDir()
+
+		raw, err := captureStdoutRunner(t, func() error {
+			return RunCLI([]string{
+				"run",
+				"--role", "gentle-ai-verify",
+				"--cwd", scratchDir,
+				"--telemetry-cwd", realRepo,
+				"--prompt", "Risk: item 2 (verify)\nprobe",
+				"--json",
+			})
+		})
+		if err != nil {
+			t.Fatalf("agent run failed: %v", err)
+		}
+		var res RunResult
+		if err := json.Unmarshal([]byte(raw), &res); err != nil {
+			t.Fatalf("unmarshal RunResult: %v\n%s", err, raw)
+		}
+		if !strings.Contains(res.Output, "pwd="+eval(scratchDir)) {
+			t.Fatalf("expected child cmd.Dir to remain scratchDir %q, got output=%s", eval(scratchDir), res.Output)
+		}
+
+		st, err := telemetry.LoadRepoState(realRepo)
+		if err != nil {
+			t.Fatalf("LoadRepoState(realRepo): %v", err)
+		}
+		if len(st.Agents) != 1 || st.Agents[0].Role != "gentle-ai-verify" || st.Agents[0].Status != "done" {
+			t.Fatalf("expected 1 done gentle-ai-verify entry in realRepo, got %+v", st.Agents)
+		}
+		if _, err := os.Stat(telemetry.RepoStatePath(scratchDir)); !os.IsNotExist(err) {
+			t.Fatalf("telemetry must NOT be written to scratchDir (%s), stat err=%v", telemetry.RepoStatePath(scratchDir), err)
+		}
+	})
+
+	t.Run("GENTLE_ODD_TELEMETRY_CWD env var override routes telemetry to realRepo", func(t *testing.T) {
+		realRepo := organicWorkspace(t, "")
+		otherRepo := organicWorkspace(t, "")
+		writePwdUsageStub(t)
+		scratchDir := t.TempDir()
+		t.Setenv(EnvTelemetryCwd, realRepo)
+
+		res, err := RunTask(context.Background(), TaskSpec{
+			ID:     "v-env",
+			Role:   "gentle-ai-verify",
+			Cwd:    scratchDir,
+			Prompt: "Risk: item 2 (verify)\nprobe",
+		})
+		if err != nil {
+			t.Fatalf("RunTask failed: %v res=%+v", err, res)
+		}
+		if !strings.Contains(res.Output, "pwd="+eval(scratchDir)) {
+			t.Fatalf("expected child cmd.Dir to remain scratchDir %q, got output=%s", eval(scratchDir), res.Output)
+		}
+		st, err := telemetry.LoadRepoState(realRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.Agents) != 1 || st.Agents[0].Role != "gentle-ai-verify" {
+			t.Fatalf("expected telemetry in realRepo, got %+v", st.Agents)
+		}
+		if _, err := os.Stat(telemetry.RepoStatePath(scratchDir)); !os.IsNotExist(err) {
+			t.Fatalf("telemetry must NOT be written to scratchDir, stat err=%v", err)
+		}
+		if _, err := os.Stat(telemetry.RepoStatePath(otherRepo)); !os.IsNotExist(err) {
+			t.Fatalf("telemetry must NOT be written to otherRepo, stat err=%v", err)
+		}
+	})
+
+	t.Run("automatic scratch fallback routes verifier telemetry to process wd git repo", func(t *testing.T) {
+		realRepo := organicWorkspace(t, "")
+		writePwdUsageStub(t)
+		scratchDir := t.TempDir()
+
+		origWd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(realRepo); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWd) }()
+
+		res, err := RunTask(context.Background(), TaskSpec{
+			ID:     "v-auto",
+			Role:   "gentle-ai-verify",
+			Cwd:    scratchDir,
+			Prompt: "Risk: item 2 (verify)\nprobe",
+		})
+		if err != nil {
+			t.Fatalf("RunTask failed: %v res=%+v", err, res)
+		}
+		if !strings.Contains(res.Output, "pwd="+eval(scratchDir)) {
+			t.Fatalf("expected child cmd.Dir to remain scratchDir %q, got output=%s", eval(scratchDir), res.Output)
+		}
+		st, err := telemetry.LoadRepoState(realRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.Agents) != 1 || st.Agents[0].Role != "gentle-ai-verify" || st.Agents[0].Status != "done" {
+			t.Fatalf("expected auto-routed telemetry in realRepo, got %+v", st.Agents)
+		}
+		if _, err := os.Stat(telemetry.RepoStatePath(scratchDir)); !os.IsNotExist(err) {
+			t.Fatalf("telemetry must NOT be written to scratchDir, stat err=%v", err)
+		}
+	})
+
+	t.Run("preserves existing behavior for in-repo cwd and non-git environments", func(t *testing.T) {
+		outerRepo := organicWorkspace(t, "")
+		inRepo := organicWorkspace(t, "")
+		writePwdUsageStub(t)
+
+		origWd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(outerRepo); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWd) }()
+
+		// 1) cwd IS a git repo: telemetry goes to inRepo, not outerRepo.
+		if _, err := RunTask(context.Background(), TaskSpec{
+			Role:   "gentle-ai-verify",
+			Cwd:    inRepo,
+			Prompt: "Risk: item 2 (verify)\nprobe",
+		}); err != nil {
+			t.Fatalf("inRepo RunTask failed: %v", err)
+		}
+		stIn, err := telemetry.LoadRepoState(inRepo)
+		if err != nil || len(stIn.Agents) != 1 {
+			t.Fatalf("expected telemetry in inRepo, got err=%v agents=%+v", err, stIn.Agents)
+		}
+		if _, err := os.Stat(telemetry.RepoStatePath(outerRepo)); !os.IsNotExist(err) {
+			t.Fatalf("telemetry must NOT leak to outerRepo, stat err=%v", err)
+		}
+
+		// 2) non-verifier role in non-git scratch while wd is outerRepo: preserves cwd telemetry.
+		scratchNoGit := t.TempDir()
+		if _, err := RunTask(context.Background(), TaskSpec{
+			Role:   "gentle-ai-explore",
+			Cwd:    scratchNoGit,
+			Prompt: "scan",
+		}); err != nil {
+			t.Fatalf("explore RunTask failed: %v", err)
+		}
+		stScratch, err := telemetry.LoadRepoState(scratchNoGit)
+		if err != nil || len(stScratch.Agents) != 1 {
+			t.Fatalf("expected explore telemetry in scratchNoGit, got err=%v agents=%+v", err, stScratch.Agents)
+		}
+		if _, err := os.Stat(telemetry.RepoStatePath(outerRepo)); !os.IsNotExist(err) {
+			t.Fatalf("explore telemetry must NOT leak to outerRepo, stat err=%v", err)
+		}
+
+		// 3) verifier in non-git scratch when wd is ALSO non-git: preserves cwd telemetry.
+		nonGitWd := t.TempDir()
+		if err := os.Chdir(nonGitWd); err != nil {
+			t.Fatal(err)
+		}
+		scratchNoGit2 := t.TempDir()
+		if _, err := RunTask(context.Background(), TaskSpec{
+			Role:   "gentle-ai-verify",
+			Cwd:    scratchNoGit2,
+			Prompt: "Risk: item 2 (verify)\nprobe",
+		}); err != nil {
+			t.Fatalf("non-git verifier RunTask failed: %v", err)
+		}
+		stScratch2, err := telemetry.LoadRepoState(scratchNoGit2)
+		if err != nil || len(stScratch2.Agents) != 1 {
+			t.Fatalf("expected verifier telemetry in scratchNoGit2 when wd is non-git, got err=%v agents=%+v", err, stScratch2.Agents)
+		}
+		if _, err := os.Stat(telemetry.RepoStatePath(nonGitWd)); !os.IsNotExist(err) {
+			t.Fatalf("verifier telemetry must NOT write to non-git wd, stat err=%v", err)
+		}
+	})
 }
 

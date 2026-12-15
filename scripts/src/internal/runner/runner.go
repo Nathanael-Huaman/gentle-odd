@@ -33,6 +33,7 @@ const (
 	EnvChild           = "GENTLE_ODD_CHILD"
 	EnvRole            = "GENTLE_ODD_ROLE"
 	EnvRepoRoot        = "GENTLE_ODD_REPO_ROOT"
+	EnvTelemetryCwd    = "GENTLE_ODD_TELEMETRY_CWD"
 	EnvAllowedSurfaces = "GENTLE_ODD_ALLOWED_SURFACES"
 	EnvDepth           = "GENTLE_ODD_DEPTH"
 	EnvAgyBin          = "GENTLE_ODD_AGY_BIN"
@@ -56,20 +57,21 @@ var (
 )
 
 // TaskSpec describes one bounded child invocation.
-// Supports both camelCase (promptFile, jsonSchema, timeoutSeconds) and
-// snake_case (prompt_file, json_schema, timeout_seconds) keys in JSON specs.
+// Supports both camelCase (telemetryCwd, promptFile, jsonSchema, timeoutSeconds) and
+// snake_case (telemetry_cwd, prompt_file, json_schema, timeout_seconds) keys in JSON specs.
 type TaskSpec struct {
-	ID         string        `json:"id,omitempty"`
-	Role       string        `json:"role"`
-	Cwd        string        `json:"cwd,omitempty"`
-	Prompt     string        `json:"prompt,omitempty"`
-	PromptFile string        `json:"promptFile,omitempty"`
-	Model      string        `json:"model,omitempty"`
-	Effort     string        `json:"effort,omitempty"`
-	Surfaces   []string      `json:"surfaces,omitempty"`
-	JSONSchema string        `json:"jsonSchema,omitempty"`
-	Timeout    time.Duration `json:"-"`
-	TimeoutSec int           `json:"timeoutSeconds,omitempty"`
+	ID           string        `json:"id,omitempty"`
+	Role         string        `json:"role"`
+	Cwd          string        `json:"cwd,omitempty"`
+	TelemetryCwd string        `json:"telemetry_cwd,omitempty"`
+	Prompt       string        `json:"prompt,omitempty"`
+	PromptFile   string        `json:"promptFile,omitempty"`
+	Model        string        `json:"model,omitempty"`
+	Effort       string        `json:"effort,omitempty"`
+	Surfaces     []string      `json:"surfaces,omitempty"`
+	JSONSchema   string        `json:"jsonSchema,omitempty"`
+	Timeout      time.Duration `json:"-"`
+	TimeoutSec   int           `json:"timeoutSeconds,omitempty"`
 }
 
 func expandHomePath(p string) string {
@@ -87,14 +89,18 @@ func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 	type Alias TaskSpec
 	var raw struct {
 		Alias
-		PromptFileSnake string `json:"prompt_file,omitempty"`
-		JSONSchemaSnake string `json:"json_schema,omitempty"`
-		TimeoutSecSnake int    `json:"timeout_seconds,omitempty"`
+		TelemetryCwdCamel string `json:"telemetryCwd,omitempty"`
+		PromptFileSnake   string `json:"prompt_file,omitempty"`
+		JSONSchemaSnake   string `json:"json_schema,omitempty"`
+		TimeoutSecSnake   int    `json:"timeout_seconds,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	*t = TaskSpec(raw.Alias)
+	if strings.TrimSpace(t.TelemetryCwd) == "" && strings.TrimSpace(raw.TelemetryCwdCamel) != "" {
+		t.TelemetryCwd = raw.TelemetryCwdCamel
+	}
 	if strings.TrimSpace(t.PromptFile) == "" && strings.TrimSpace(raw.PromptFileSnake) != "" {
 		t.PromptFile = raw.PromptFileSnake
 	}
@@ -104,6 +110,7 @@ func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 	if t.TimeoutSec == 0 && raw.TimeoutSecSnake > 0 {
 		t.TimeoutSec = raw.TimeoutSecSnake
 	}
+	t.TelemetryCwd = expandHomePath(t.TelemetryCwd)
 	t.PromptFile = expandHomePath(t.PromptFile)
 	if strings.HasPrefix(strings.TrimSpace(t.JSONSchema), "~/") {
 		t.JSONSchema = expandHomePath(t.JSONSchema)
@@ -349,6 +356,50 @@ func checkOrganicAdmission(cwd string, spec TaskSpec, parallelBatch bool) error 
 	return specAdmissionError(cwd, spec.Prompt)
 }
 
+func resolveDirOrGitTop(dir string) string {
+	trimmed := expandHomePath(strings.TrimSpace(dir))
+	cleaned := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if top, err := gitutil.RunGit(cleaned, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(top) != "" {
+		return strings.TrimSpace(top)
+	}
+	return cleaned
+}
+
+func sameCleanPath(a, b string) bool {
+	norm := func(p string) string {
+		c := filepath.Clean(strings.TrimSpace(p))
+		if abs, err := filepath.Abs(c); err == nil {
+			c = abs
+		}
+		if eval, err := filepath.EvalSymlinks(c); err == nil {
+			c = eval
+		}
+		return filepath.Clean(c)
+	}
+	return norm(a) == norm(b)
+}
+
+func resolveTelemetryRepoRoot(cwd, telemetryCwd, repoRootEnv string) string {
+	if strings.TrimSpace(telemetryCwd) != "" {
+		return resolveDirOrGitTop(telemetryCwd)
+	}
+	if envDir := strings.TrimSpace(os.Getenv(EnvTelemetryCwd)); envDir != "" {
+		return resolveDirOrGitTop(envDir)
+	}
+	if top, err := gitutil.RunGit(cwd, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(top) != "" {
+		return strings.TrimSpace(top)
+	}
+	if strings.TrimSpace(repoRootEnv) != "" && !sameCleanPath(repoRootEnv, cwd) {
+		if top, err := gitutil.RunGit(repoRootEnv, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(top) != "" {
+			return strings.TrimSpace(top)
+		}
+	}
+	return cwd
+}
+
 // RunTask executes a single bounded child agent with fallback chain support.
 func RunTask(ctx context.Context, spec TaskSpec) (RunResult, error) {
 	return runTask(ctx, spec, false)
@@ -441,12 +492,9 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		EnvDepth+"="+strconv.Itoa(currentDepth()+1),
 	)
 
-	repoRoot := cwd
-	if top, gErr := gitutil.RunGit(cwd, "rev-parse", "--show-toplevel"); gErr == nil && strings.TrimSpace(top) != "" {
-		repoRoot = top
-	}
+	telemetryRoot := resolveTelemetryRepoRoot(cwd, spec.TelemetryCwd, repoRootEnv)
 	agentRunID := fmt.Sprintf("%s-%d-%d", spec.Role, time.Now().UnixNano(), atomic.AddUint64(&agentTelemetrySeq, 1))
-	_ = telemetry.StartAgent(repoRoot, telemetry.AgentEntry{
+	_ = telemetry.StartAgent(telemetryRoot, telemetry.AgentEntry{
 		ID:        agentRunID,
 		Role:      spec.Role,
 		Model:     resolved.Model,
@@ -460,7 +508,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		if runErr != nil || res.ExitCode != 0 {
 			status = "failed"
 		}
-		_ = telemetry.FinishAgentWithModel(repoRoot, agentRunID, res.Model, status, res.ExitCode, usage)
+		_ = telemetry.FinishAgentWithModel(telemetryRoot, agentRunID, res.Model, status, res.ExitCode, usage)
 	}
 
 	var attempted []string
@@ -786,6 +834,7 @@ func RunCLI(args []string) error {
 		fs := flag.NewFlagSet("agent run", flag.ContinueOnError)
 		role := fs.String("role", "", "agent role")
 		cwd := fs.String("cwd", "", "workspace directory")
+		telemetryCwd := fs.String("telemetry-cwd", "", "override repo directory for live sidebar/usage telemetry (e.g. when running gentle-ai-verify in a temp scratch)")
 		prompt := fs.String("prompt", "", "inline prompt text")
 		promptFile := fs.String("prompt-file", "", "path to prompt file")
 		model := fs.String("model", "", "override model id")
@@ -803,15 +852,16 @@ func RunCLI(args []string) error {
 			return err
 		}
 		spec := TaskSpec{
-			Role:       *role,
-			Cwd:        *cwd,
-			Prompt:     *prompt,
-			PromptFile: *promptFile,
-			Model:      *model,
-			Effort:     *effort,
-			Surfaces:   surfaces,
-			JSONSchema: *schema,
-			TimeoutSec: *timeoutSec,
+			Role:         *role,
+			Cwd:          *cwd,
+			TelemetryCwd: *telemetryCwd,
+			Prompt:       *prompt,
+			PromptFile:   *promptFile,
+			Model:        *model,
+			Effort:       *effort,
+			Surfaces:     surfaces,
+			JSONSchema:   *schema,
+			TimeoutSec:   *timeoutSec,
 		}
 		res, runErr := RunTask(context.Background(), spec)
 		if pretty {
