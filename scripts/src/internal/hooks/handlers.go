@@ -236,6 +236,15 @@ func findActiveODDTasks(cwd string) []string {
 	return files
 }
 
+// hasCodegraphIndex reports whether cwd contains a .codegraph directory.
+func hasCodegraphIndex(cwd string) bool {
+	if strings.TrimSpace(cwd) == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(cwd, ".codegraph"))
+	return err == nil && info.IsDir()
+}
+
 // HandleSessionStart injects a compact ODD/mode/RDD/Engram status block on parent session startup,
 // or bounded child-role and headless command hygiene instructions for gentle-odd agent run children.
 func HandleSessionStart(in CommonInput) InjectStepsOutput {
@@ -250,6 +259,12 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 			childLines = append(childLines, "Allowed edit surfaces (enforced at runtime): "+rawSurfaces)
 		}
 		childLines = append(childLines, "HEADLESS COMMAND HYGIENE: Use read_file/edit_file/write_file for all file inspection and edits (NEVER run ls, find, grep, or cat via shell). When running tests or checks, execute ONE simple prefix-matchable command per call (e.g. 'node --test src/foo.test.js', 'npm test', 'go test ./...', 'git status --short') — NEVER chain commands with &&, ||, ;, pipes |, subshells $(...), or stderr redirections, because headless Antigravity prefix-matches single allowlisted binaries.")
+		cwd := resolveWorkingDir(in)
+		if hasCodegraphIndex(cwd) {
+			childLines = append(childLines, "CODEGRAPH: .codegraph/ index detected. You may use codegraph_explore (read-only) to locate code, or read_file directly; NEVER run codegraph index.")
+		} else {
+			childLines = append(childLines, "CODEGRAPH: This repository has NO .codegraph/ directory. Do NOT call codegraph_explore or codegraph CLI; inspect files directly with read_file.")
+		}
 		return InjectStepsOutput{
 			InjectSteps: []InjectedStep{
 				{SystemMessage: &SystemMessageBody{SystemMessage: strings.Join(childLines, "\n")}},

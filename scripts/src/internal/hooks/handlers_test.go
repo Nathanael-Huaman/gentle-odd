@@ -2952,3 +2952,78 @@ func TestChildNestedInvokeSubagentFailClosed(t *testing.T) {
 		t.Fatalf("parent invoke_subagent = %+v, want allow", parentOut)
 	}
 }
+
+func TestChildSessionStartCodegraphAwareness(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+
+	const (
+		wantIndexLine   = "CODEGRAPH: .codegraph/ index detected. You may use codegraph_explore (read-only) to locate code, or read_file directly; NEVER run codegraph index."
+		wantNoIndexLine = "CODEGRAPH: This repository has NO .codegraph/ directory. Do NOT call codegraph_explore or codegraph CLI; inspect files directly with read_file."
+	)
+
+	cases := []struct {
+		name      string
+		setup     func(t *testing.T, repo string)
+		wantLine  string
+		forbidStr string
+	}{
+		{
+			name:      "without_codegraph_dir",
+			setup:     func(t *testing.T, repo string) {},
+			wantLine:  wantNoIndexLine,
+			forbidStr: "CODEGRAPH: .codegraph/ index detected.",
+		},
+		{
+			name: "with_codegraph_dir",
+			setup: func(t *testing.T, repo string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Join(repo, ".codegraph"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantLine:  wantIndexLine,
+			forbidStr: "CODEGRAPH: This repository has NO .codegraph/ directory.",
+		},
+		{
+			name: "codegraph_is_regular_file",
+			setup: func(t *testing.T, repo string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(repo, ".codegraph"), []byte("not a dir\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantLine:  wantNoIndexLine,
+			forbidStr: "CODEGRAPH: .codegraph/ index detected.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initHookRepo(t)
+			tc.setup(t, repo)
+
+			out := HandleSessionStart(CommonInput{Cwd: repo})
+			if len(out.InjectSteps) != 1 || out.InjectSteps[0].SystemMessage == nil {
+				t.Fatalf("unexpected SessionStart output: %+v", out)
+			}
+			msg := out.InjectSteps[0].SystemMessage.SystemMessage
+			if !strings.Contains(msg, "HEADLESS COMMAND HYGIENE:") {
+				t.Fatalf("expected HEADLESS COMMAND HYGIENE line, got:\n%s", msg)
+			}
+			if !strings.Contains(msg, tc.wantLine) {
+				t.Errorf("expected line %q in SystemMessage, got:\n%s", tc.wantLine, msg)
+			}
+			if strings.Contains(msg, tc.forbidStr) {
+				t.Errorf("did not expect %q in SystemMessage, got:\n%s", tc.forbidStr, msg)
+			}
+		})
+	}
+
+	if hasCodegraphIndex("") {
+		t.Errorf("hasCodegraphIndex(\"\") = true, want false")
+	}
+}
