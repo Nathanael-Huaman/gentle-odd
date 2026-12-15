@@ -35,7 +35,6 @@ const (
 	EnvAllowedSurfaces = "GENTLE_ODD_ALLOWED_SURFACES"
 	EnvDepth           = "GENTLE_ODD_DEPTH"
 	EnvAgyBin          = "GENTLE_ODD_AGY_BIN"
-	EnvChildSandbox    = "GENTLE_ODD_CHILD_SANDBOX"
 )
 
 var (
@@ -68,7 +67,6 @@ type TaskSpec struct {
 	Effort     string        `json:"effort,omitempty"`
 	Surfaces   []string      `json:"surfaces,omitempty"`
 	JSONSchema string        `json:"jsonSchema,omitempty"`
-	Sandbox    bool          `json:"sandbox,omitempty"`
 	Timeout    time.Duration `json:"-"`
 	TimeoutSec int           `json:"timeoutSeconds,omitempty"`
 }
@@ -164,16 +162,19 @@ func currentDepth() int {
 }
 
 var childHeadlessSettingsJSON = func() string {
+	// Strictly matched to the child run_command allowlist in guard/destructive.go
+	// (pureReadOnlyChildCmds + checked dev/test/inspection heads).
 	tools := []string{
-		"git", "go", "node", "npm", "npx", "pnpm", "yarn", "bun",
-		"python", "python3", "pytest", "uv", "pip", "cargo", "rustc",
-		"make", "cmake", "mvn", "gradle", "dotnet", "ruby", "bundle",
-		"php", "composer", "swift", "zig", "sh", "bash", "env",
-		"mktemp", "cp", "mv", "rm", "mkdir", "touch", "chmod", "ls",
-		"cat", "head", "tail", "wc", "grep", "rg", "find", "sed",
-		"awk", "sort", "uniq", "tr", "cut", "diff", "jq", "echo",
-		"printf", "pwd", "which", "true", "false", "test", "timeout",
-		"gentle-odd", "gentle-ai", "agy",
+		// Pure read-only (guard.pureReadOnlyChildCmds)
+		"ls", "pwd", "which", "type", "wc", "head", "tail", "cat", "nl",
+		"grep", "egrep", "fgrep", "diff", "cmp", "comm", "cut", "tr",
+		"basename", "dirname", "realpath", "readlink", "echo", "true", "false",
+		"uname", "id", "whoami", "date", "printenv", "shasum", "sha256sum",
+		"md5", "md5sum", "cksum",
+		// Checked dev/test/inspection heads (guard.checkChildCallExpr)
+		"rg", "sort", "find", "sed", "codesign", "git", "go", "node",
+		"npm", "pnpm", "yarn", "bun", "cargo", "pytest", "jest", "vitest",
+		"mocha", "rspec", "phpunit", "tsc", "agy",
 	}
 	allow := make([]string, len(tools))
 	for i, tool := range tools {
@@ -193,28 +194,20 @@ var childHeadlessSettingsJSON = func() string {
 }()
 
 // ChildHeadlessSettingsJSON returns an ephemeral `--settings` JSON payload for
-// headless writer and verifier roles, pre-allowing standard non-destructive
-// dev/build/test/inspection commands so `--mode auto` does not silently auto-deny
-// tool calls. Read-only and unknown roles return "".
+// headless writer and verifier roles, pre-allowing only the exact command heads
+// permitted by `guard/destructive.go` so `--mode auto` does not silently
+// auto-deny allowlisted tool calls. Read-only and unknown roles return "".
 //
-// Security boundary: `gentle-odd`'s `PreToolUse` hook (`GENTLE_ODD_CHILD=1`)
-// remains the authoritative guard for every child command and file edit
-// (enforcing `Allowed edit surfaces`, read-only repo protection on
-// `gentle-ai-verify`, destructive command blocking, and forbidding `git commit`
-// / `git push`).
+// Security boundary: OS-level `--sandbox` remains always-on for all child roles,
+// and `gentle-odd`'s `PreToolUse` hook (`GENTLE_ODD_CHILD=1`) remains the
+// authoritative guard for every child command and file edit (enforcing
+// `Allowed edit surfaces`, read-only repo protection on `gentle-ai-verify`,
+// destructive command blocking, and forbidding `git commit` / `git push`).
 func ChildHeadlessSettingsJSON(role string) string {
 	if WriterRoles[role] || role == "gentle-ai-verify" {
 		return childHeadlessSettingsJSON
 	}
 	return ""
-}
-
-func childSandboxEnabled(spec TaskSpec) bool {
-	if spec.Sandbox {
-		return true
-	}
-	v := strings.TrimSpace(os.Getenv(EnvChildSandbox))
-	return v == "1" || strings.EqualFold(v, "true")
 }
 
 // BuildAgyArgs constructs the exact `agy -p` command-line arguments for a role.
@@ -236,10 +229,7 @@ func BuildAgyArgs(spec TaskSpec, model, effort string) []string {
 	if ReadOnlyRoles[spec.Role] {
 		args = append(args, "--sandbox")
 	} else if WriterRoles[spec.Role] || spec.Role == "gentle-ai-verify" {
-		args = append(args, "--mode", "auto", "--settings", ChildHeadlessSettingsJSON(spec.Role))
-		if childSandboxEnabled(spec) {
-			args = append(args, "--sandbox")
-		}
+		args = append(args, "--mode", "auto", "--sandbox", "--settings", ChildHeadlessSettingsJSON(spec.Role))
 	}
 	return args
 }
@@ -792,7 +782,6 @@ func RunCLI(args []string) error {
 		model := fs.String("model", "", "override model id")
 		effort := fs.String("effort", "", "override effort level")
 		schema := fs.String("json-schema", "", "optional json schema string or file path")
-		sandbox := fs.Bool("sandbox", false, "enable sandbox mode for writer/verify roles")
 		timeoutSec := fs.Int("timeout", 600, "timeout in seconds")
 		var surfaces stringList
 		fs.Var(&surfaces, "surface", "allowed edit surface (repeatable; required for writers)")
@@ -813,7 +802,6 @@ func RunCLI(args []string) error {
 			Effort:     *effort,
 			Surfaces:   surfaces,
 			JSONSchema: *schema,
-			Sandbox:    *sandbox,
 			TimeoutSec: *timeoutSec,
 		}
 		res, runErr := RunTask(context.Background(), spec)

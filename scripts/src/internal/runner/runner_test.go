@@ -10,11 +10,29 @@ import (
 	"strings"
 	"testing"
 
+	"gentle-odd/internal/guard"
 	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/telemetry"
 )
 
+func clearRunnerChildAndOutputEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv(EnvChild, "")
+	t.Setenv(EnvRole, "")
+	t.Setenv(EnvRepoRoot, "")
+	t.Setenv(EnvAllowedSurfaces, "")
+	t.Setenv(EnvDepth, "")
+	t.Setenv("GENTLE_ODD_OUTPUT", "")
+	t.Setenv("GENTLE_ODD_COLOR", "")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("CLICOLOR", "")
+	t.Setenv("TERM", "")
+}
+
 func TestBuildAgyArgsAndValidation(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearRunnerChildAndOutputEnv(t)
+
 	args := BuildAgyArgs(TaskSpec{Role: "review-risk", Prompt: "audit", JSONSchema: `{"type":"object"}`}, "claude-opus-5-5-medium", "medium")
 	joined := strings.Join(args, " ")
 	for _, want := range []string{"-p audit", "--output-format json", "--disable-slash-commands", "--model claude-opus-5-5-medium", "--effort medium", "--json-schema", "--sandbox"} {
@@ -26,7 +44,18 @@ func TestBuildAgyArgsAndValidation(t *testing.T) {
 		t.Errorf("read-only args must omit --mode and --settings: %v", args)
 	}
 
-	// Writers and verifiers use --mode auto --settings <json> without --sandbox by default
+	// Contract: every read-only role includes --sandbox and excludes --mode and --settings
+	for role := range ReadOnlyRoles {
+		roArgs := BuildAgyArgs(TaskSpec{Role: role, Prompt: "inspect"}, "gemini-4-carbon-low", "low")
+		if !slices.Contains(roArgs, "--sandbox") {
+			t.Errorf("read-only role %s must include --sandbox: %v", role, roArgs)
+		}
+		if slices.Contains(roArgs, "--mode") || slices.Contains(roArgs, "--settings") {
+			t.Errorf("read-only role %s must omit --mode and --settings: %v", role, roArgs)
+		}
+	}
+
+	// Contract: every writer and verify role ALWAYS passes --mode auto, --sandbox, and --settings <json>
 	for _, role := range []string{"gentle-ai-worker", "gentle-ai-verify", "jd-fix-agent"} {
 		wArgs := BuildAgyArgs(TaskSpec{Role: role, Prompt: "run tests"}, "claude-sonnet-5-5-high", "high")
 		wJoined := strings.Join(wArgs, " ")
@@ -34,43 +63,23 @@ func TestBuildAgyArgsAndValidation(t *testing.T) {
 		if wantSettings == "" {
 			t.Fatalf("expected non-empty ChildHeadlessSettingsJSON for %s", role)
 		}
-		for _, want := range []string{"--mode auto", "--settings " + wantSettings, "--model claude-sonnet-5-5-high", "--effort high"} {
+		for _, want := range []string{"--mode auto", "--sandbox", "--settings " + wantSettings, "--model claude-sonnet-5-5-high", "--effort high"} {
 			if !strings.Contains(wJoined, want) {
 				t.Errorf("role %s expected %q in args: %s", role, want, wJoined)
 			}
 		}
-		for _, forbidden := range []string{"--dangerously-skip-permissions", "--mode accept-edits", "--sandbox"} {
+		for _, forbidden := range []string{"--dangerously-skip-permissions", "--mode accept-edits"} {
 			if strings.Contains(wJoined, forbidden) {
-				t.Errorf("role %s must not use %q by default: %s", role, forbidden, wJoined)
+				t.Errorf("role %s must not use %q: %s", role, forbidden, wJoined)
 			}
 		}
-
-		// Opt-in via spec.Sandbox
-		sbArgs := BuildAgyArgs(TaskSpec{Role: role, Prompt: "run tests", Sandbox: true}, "claude-sonnet-5-5-high", "high")
-		sbJoined := strings.Join(sbArgs, " ")
-		if !strings.Contains(sbJoined, "--sandbox") || !strings.Contains(sbJoined, "--mode auto") {
-			t.Errorf("role %s with spec.Sandbox=true expected --mode auto and --sandbox: %s", role, sbJoined)
-		}
-	}
-
-	// Opt-in via GENTLE_ODD_CHILD_SANDBOX env
-	if EnvChildSandbox != "GENTLE_ODD_CHILD_SANDBOX" {
-		t.Fatalf("EnvChildSandbox = %q, want GENTLE_ODD_CHILD_SANDBOX", EnvChildSandbox)
-	}
-	for _, envVal := range []string{"1", "true", "TRUE"} {
-		t.Run("env_sandbox_"+envVal, func(t *testing.T) {
-			t.Setenv(EnvChildSandbox, envVal)
-			args := BuildAgyArgs(TaskSpec{Role: "gentle-ai-worker", Prompt: "work"}, "", "")
-			if !strings.Contains(strings.Join(args, " "), "--sandbox") {
-				t.Errorf("expected --sandbox when %s=%s, got %v", EnvChildSandbox, envVal, args)
-			}
-		})
 	}
 
 	// Parallel writers with overlapping surfaces must fail preflight
+	workDir := t.TempDir()
 	err := ValidateParallelSpecs([]TaskSpec{
-		{ID: "w1", Role: "gentle-ai-worker", Surfaces: []string{"src/auth/**"}},
-		{ID: "w2", Role: "gentle-ai-worker", Surfaces: []string{"src/auth/login.go"}},
+		{ID: "w1", Role: "gentle-ai-worker", Cwd: workDir, Surfaces: []string{"src/auth/**"}},
+		{ID: "w2", Role: "gentle-ai-worker", Cwd: workDir, Surfaces: []string{"src/auth/login.go"}},
 	})
 	if err == nil {
 		t.Error("expected overlapping parallel writers to fail preflight")
@@ -78,8 +87,8 @@ func TestBuildAgyArgsAndValidation(t *testing.T) {
 
 	// Disjoint parallel writers pass preflight
 	err = ValidateParallelSpecs([]TaskSpec{
-		{ID: "w1", Role: "gentle-ai-worker", Surfaces: []string{"src/auth/**"}},
-		{ID: "w2", Role: "gentle-ai-worker", Surfaces: []string{"src/billing/**"}},
+		{ID: "w1", Role: "gentle-ai-worker", Cwd: workDir, Surfaces: []string{"src/auth/**"}},
+		{ID: "w2", Role: "gentle-ai-worker", Cwd: workDir, Surfaces: []string{"src/billing/**"}},
 	})
 	if err != nil {
 		t.Errorf("expected disjoint parallel writers to pass, got %v", err)
@@ -106,8 +115,7 @@ func TestValidateParallelSpecsUnreadablePromptFile(t *testing.T) {
 
 func TestRunTaskFallbackAndChildEnv(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
-	t.Setenv(EnvChild, "")
-	t.Setenv(EnvDepth, "")
+	clearRunnerChildAndOutputEnv(t)
 
 	// Create stub agy script: fails with 429 on first model, succeeds on fallback and echoes env
 	stubDir := t.TempDir()
@@ -192,9 +200,7 @@ func TestTaskSpecSnakeCaseAndHelpSubcommand(t *testing.T) {
 
 func TestVerifierTempCwdDoesNotSetRepoRootToScratch(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
-	t.Setenv(EnvChild, "")
-	t.Setenv(EnvDepth, "")
-	t.Setenv(EnvRepoRoot, "")
+	clearRunnerChildAndOutputEnv(t)
 	stubDir := t.TempDir()
 	stub := filepath.Join(stubDir, "agy-stub.sh")
 	script := "#!/bin/sh\nprintf 'repo_root=%s\\n' \"$GENTLE_ODD_REPO_ROOT\"\n"
@@ -231,8 +237,7 @@ func TestVerifierTempCwdDoesNotSetRepoRootToScratch(t *testing.T) {
 
 func TestVerifierTempRepoRootWipeCorrection(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
-	t.Setenv(EnvChild, "")
-	t.Setenv(EnvDepth, "")
+	clearRunnerChildAndOutputEnv(t)
 	stubDir := t.TempDir()
 	stub := filepath.Join(stubDir, "agy-stub.sh")
 	if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf 'repo_root=%s\\n' \"$GENTLE_ODD_REPO_ROOT\"\n"), 0o755); err != nil { t.Fatal(err) }
@@ -279,8 +284,7 @@ func writeStubAgy(t *testing.T) string {
 func organicWorkspace(t *testing.T, mode string) string {
 	t.Helper()
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
-	t.Setenv(EnvChild, "")
-	t.Setenv(EnvDepth, "")
+	clearRunnerChildAndOutputEnv(t)
 	dir := t.TempDir()
 	cmd := exec.Command("git", "init", "-b", "main")
 	cmd.Dir = dir
@@ -516,8 +520,6 @@ func captureStdoutRunner(t *testing.T, fn func() error) (string, error) {
 func TestRunnerCLIOutputFormatting(t *testing.T) {
 	writeStubAgy(t)
 	dir := organicWorkspace(t, "")
-	t.Setenv("GENTLE_ODD_OUTPUT", "")
-	t.Setenv("GENTLE_ODD_COLOR", "")
 	t.Setenv("NO_COLOR", "1")
 
 	// Default piped `agent roles` emits valid JSON array.
@@ -604,8 +606,6 @@ func TestRunnerCLIOutputFormatting(t *testing.T) {
 
 func TestRunnerPrettySanitizesUntrustedOutputAndError(t *testing.T) {
 	dir := organicWorkspace(t, "")
-	t.Setenv("GENTLE_ODD_OUTPUT", "")
-	t.Setenv("NO_COLOR", "")
 	t.Setenv("GENTLE_ODD_COLOR", "always")
 
 	stubDir := t.TempDir()
@@ -742,15 +742,35 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 	}
 
 	expectedTools := []string{
-		"git", "go", "node", "npm", "npx", "pnpm", "yarn", "bun",
-		"python", "python3", "pytest", "uv", "pip", "cargo", "rustc",
-		"make", "cmake", "mvn", "gradle", "dotnet", "ruby", "bundle",
-		"php", "composer", "swift", "zig", "sh", "bash", "env",
-		"mktemp", "cp", "mv", "rm", "mkdir", "touch", "chmod", "ls",
-		"cat", "head", "tail", "wc", "grep", "rg", "find", "sed",
-		"awk", "sort", "uniq", "tr", "cut", "diff", "jq", "echo",
-		"printf", "pwd", "which", "true", "false", "test", "timeout",
-		"gentle-odd", "gentle-ai", "agy",
+		// Pure read-only (guard.pureReadOnlyChildCmds)
+		"ls", "pwd", "which", "type", "wc", "head", "tail", "cat", "nl",
+		"grep", "egrep", "fgrep", "diff", "cmp", "comm", "cut", "tr",
+		"basename", "dirname", "realpath", "readlink", "echo", "true", "false",
+		"uname", "id", "whoami", "date", "printenv", "shasum", "sha256sum",
+		"md5", "md5sum", "cksum",
+		// Checked dev/test/inspection heads (guard.checkChildCallExpr)
+		"rg", "sort", "find", "sed", "codesign", "git", "go", "node",
+		"npm", "pnpm", "yarn", "bun", "cargo", "pytest", "jest", "vitest",
+		"mocha", "rspec", "phpunit", "tsc", "agy",
+	}
+
+	deniedOrRemoved := []string{
+		"sh", "bash", "env", "timeout", "gentle-odd", "gentle-ai",
+		"rm", "mv", "cp", "chmod", "python", "python3", "mktemp", "mkdir",
+		"touch", "make", "cmake", "pip", "uv", "npx", "rustc", "mvn",
+		"gradle", "dotnet", "ruby", "bundle", "php", "composer", "swift",
+		"zig", "awk", "uniq", "jq", "printf", "test",
+	}
+
+	// Valid sample invocations for checked dev/test/inspection heads whose flags exclude --version.
+	validCmdOverride := map[string]string{
+		"rg":       "rg --files",
+		"sort":     "sort -u",
+		"find":     "find . -print",
+		"sed":      "sed -n 1p",
+		"codesign": "codesign --verify bin",
+		"go":       "go version",
+		"tsc":      "tsc --noEmit",
 	}
 
 	for _, role := range []string{"gentle-ai-worker", "jd-fix-agent", "gentle-ai-verify"} {
@@ -769,6 +789,9 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 			t.Fatalf("ChildHeadlessSettingsJSON(%q) invalid JSON: %v\n%s", role, err, raw)
 		}
+		if len(parsed.Permissions.Allow) != len(expectedTools) {
+			t.Errorf("role %s allow list length = %d, want %d: %v", role, len(parsed.Permissions.Allow), len(expectedTools), parsed.Permissions.Allow)
+		}
 		allowSet := make(map[string]bool, len(parsed.Permissions.Allow))
 		for _, entry := range parsed.Permissions.Allow {
 			allowSet[entry] = true
@@ -777,6 +800,35 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 			want := "command(" + tool + ")"
 			if !allowSet[want] {
 				t.Errorf("role %s missing %q in allow list", role, want)
+			}
+		}
+		for _, denied := range deniedOrRemoved {
+			bad := "command(" + denied + ")"
+			if allowSet[bad] {
+				t.Errorf("role %s must NOT include denied/unallowlisted %q in allow list", role, bad)
+			}
+		}
+
+		// Contract: every command(<head>) in ChildHeadlessSettingsJSON is allowlisted by guard.CheckChildShellMutationForRole.
+		for _, entry := range parsed.Permissions.Allow {
+			head := strings.TrimSuffix(strings.TrimPrefix(entry, "command("), ")")
+			cmd := head + " --version"
+			if head == "true" || head == "false" || head == "pwd" || head == "ls" {
+				cmd = head
+			}
+			reason, blocked := guard.CheckChildShellMutationForRole(cmd, "/repo", false, []string{"src/**"}, "gentle-ai-worker", "/tmp")
+			if blocked {
+				if strings.Contains(reason, "blocked disallowed shell/wrapper") || strings.Contains(reason, "is not in the child run_command allowlist") {
+					t.Errorf("entry %q blocked as disallowed/unallowlisted head by guard (%q): %s", entry, cmd, reason)
+				}
+			}
+
+			validCmd := cmd
+			if override, ok := validCmdOverride[head]; ok {
+				validCmd = override
+			}
+			if reason, blocked := guard.CheckChildShellMutationForRole(validCmd, "/repo", false, []string{"src/**"}, "gentle-ai-worker", "/tmp"); blocked {
+				t.Errorf("valid command %q for entry %q unexpectedly blocked by guard: %s", validCmd, entry, reason)
 			}
 		}
 	}
@@ -935,13 +987,10 @@ func TestRunTaskErrorOrFailedStatusWithEmptyResponseFails(t *testing.T) {
 	}
 }
 
-func TestRunnerPrettyDisplaysSanitizedDeniedActionsAndSandboxFlag(t *testing.T) {
+func TestRunnerPrettyDisplaysSanitizedDeniedActionsAndAlwaysOnSandbox(t *testing.T) {
 	dir := organicWorkspace(t, "")
-	t.Setenv("GENTLE_ODD_OUTPUT", "")
 	t.Setenv("NO_COLOR", "1")
 	t.Setenv("GENTLE_ODD_COLOR", "never")
-	t.Setenv(EnvChild, "")
-	t.Setenv(EnvDepth, "")
 
 	stubDir := t.TempDir()
 	stub := filepath.Join(stubDir, "agy-pretty-deny.sh")
@@ -989,36 +1038,43 @@ printf '{"status":"OK","response":"ok %s","denied_actions":[{"action":"command",
 		t.Errorf("parallel pretty output leaked ANSI escape sequence:\n%q", prettyPar)
 	}
 
-	// --sandbox flag on `gentle-odd agent run` for writer role
-	rawNoSandbox, err := captureStdoutRunner(t, func() error {
+	// Worker and verify roles ALWAYS pass --sandbox alongside --mode auto and --settings
+	rawWorker, err := captureStdoutRunner(t, func() error {
 		return RunCLI([]string{"run", "--role", "gentle-ai-worker", "--cwd", dir, "--surface", "src/**", "--prompt", "Spec: odd/tasks/feature.md, T1\nwork", "--json"})
 	})
 	if err != nil {
-		t.Fatalf("agent run worker without --sandbox failed: %v", err)
+		t.Fatalf("agent run worker failed: %v", err)
 	}
-	var resNoSB RunResult
-	if err := json.Unmarshal([]byte(rawNoSandbox), &resNoSB); err != nil {
+	var resWorker RunResult
+	if err := json.Unmarshal([]byte(rawWorker), &resWorker); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(resNoSB.Output, "--sandbox") {
-		t.Errorf("worker without --sandbox must not pass --sandbox, got output=%s", resNoSB.Output)
+	if !strings.Contains(resWorker.Output, "--sandbox") {
+		t.Errorf("worker must always pass --sandbox, got output=%s", resWorker.Output)
 	}
-	if !strings.Contains(resNoSB.Output, "--mode auto") {
-		t.Errorf("worker must pass --mode auto, got output=%s", resNoSB.Output)
+	if !strings.Contains(resWorker.Output, "--mode auto") || !strings.Contains(resWorker.Output, "--settings ") {
+		t.Errorf("worker must pass --mode auto and --settings, got output=%s", resWorker.Output)
 	}
 
-	rawWithSandbox, err := captureStdoutRunner(t, func() error {
-		return RunCLI([]string{"run", "--role", "gentle-ai-worker", "--cwd", dir, "--surface", "src/**", "--prompt", "Spec: odd/tasks/feature.md, T1\nwork", "--sandbox", "--json"})
+	rawVerify, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-verify", "--cwd", dir, "--prompt", "Risk: item 2 (verify)\nprobe", "--json"})
 	})
 	if err != nil {
-		t.Fatalf("agent run worker with --sandbox failed: %v", err)
+		t.Fatalf("agent run verify failed: %v", err)
 	}
-	var resWithSB RunResult
-	if err := json.Unmarshal([]byte(rawWithSandbox), &resWithSB); err != nil {
+	var resVerify RunResult
+	if err := json.Unmarshal([]byte(rawVerify), &resVerify); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(resWithSB.Output, "--sandbox") {
-		t.Errorf("worker with --sandbox must pass --sandbox, got output=%s", resWithSB.Output)
+	if !strings.Contains(resVerify.Output, "--sandbox") || !strings.Contains(resVerify.Output, "--mode auto") || !strings.Contains(resVerify.Output, "--settings ") {
+		t.Errorf("gentle-ai-verify must pass --sandbox, --mode auto, and --settings, got output=%s", resVerify.Output)
+	}
+
+	// Removed --sandbox CLI flag must be rejected
+	if _, flagErr := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-worker", "--cwd", dir, "--surface", "src/**", "--prompt", "Spec: odd/tasks/feature.md, T1\nwork", "--sandbox", "--json"})
+	}); flagErr == nil {
+		t.Errorf("expected removed --sandbox flag on agent run to return a flag parse error")
 	}
 }
 

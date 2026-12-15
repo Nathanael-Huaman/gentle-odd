@@ -86,14 +86,14 @@ gentle-odd profile import --in <file> [--name <override>] [--force]
 
 # Per-role subagent dispatch via agy -p --model
 gentle-odd agent roles
-gentle-odd agent run --role gentle-ai-explore --cwd <repo> --prompt "..." [--sandbox]
+gentle-odd agent run --role gentle-ai-explore --cwd <repo> --prompt "..."
 gentle-odd agent run-parallel --spec tasks.json
 # Role-scoped headless policy & diagnostics:
 # - Read-only roles (`gentle-ai-explore`, `review-*`, `jd-judge-*`): strictly `--sandbox`.
-# - Writers (`gentle-ai-worker`, `jd-fix-agent`) & `gentle-ai-verify`: `--mode auto` + ephemeral
-#   `--settings` pre-allowing standard non-destructive dev/build/test commands under `PreToolUse`
-#   child guards (`Allowed edit surfaces`, read-only repo check on verify, destructive & commit/push
-#   blocks); sandbox is opt-in via `--sandbox`, `"sandbox": true`, or `GENTLE_ODD_CHILD_SANDBOX=1`.
+# - Writers (`gentle-ai-worker`, `jd-fix-agent`) & `gentle-ai-verify`: always-on `--sandbox`
+#   alongside `--mode auto` + trimmed ephemeral `--settings` matching the `PreToolUse` child
+#   command allowlist (`Allowed edit surfaces`, read-only repo check on verify, destructive &
+#   commit/push blocks).
 # - Fail-loud `denied_actions`: aborted headless runs (non-empty `denied_actions` or `ERROR`/`FAILED`
 #   status with empty `response`) fail with exit 1 (`DeniedActions` populated, telemetry `failed`,
 #   no fallback retry) and surface sanitized `Denied` diagnostics in `--json` / `--pretty`.

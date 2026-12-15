@@ -18,8 +18,18 @@ import (
 	"gentle-odd/internal/telemetry"
 )
 
+func clearChildEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv(runner.EnvChild, "")
+	t.Setenv(runner.EnvRole, "")
+	t.Setenv(runner.EnvRepoRoot, "")
+	t.Setenv(runner.EnvAllowedSurfaces, "")
+	t.Setenv(runner.EnvDepth, "")
+}
+
 func TestTempScratchShellPolicy(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearChildEnv(t)
 	scratch := t.TempDir()
 	if err := os.WriteFile(filepath.Join(scratch, "auth.js"), []byte("console.log(1)"), 0o644); err != nil { t.Fatal(err) }
 	if err := os.MkdirAll(filepath.Join(scratch, "bin"), 0o755); err != nil { t.Fatal(err) }
@@ -53,6 +63,9 @@ func TestTempScratchShellPolicy(t *testing.T) {
 	if got:=invoke("node auth.js", scratch); got!="deny" { t.Errorf("worker: %s", got) }
 	if got:=invoke("rm -rf "+scratch, scratch); got!="deny" { t.Errorf("child rm: %s",got) }
 	t.Setenv(runner.EnvChild, "")
+	t.Setenv(runner.EnvRole, "")
+	t.Setenv(runner.EnvAllowedSurfaces, "")
+	t.Setenv(runner.EnvDepth, "")
 	for _, tc := range []struct{cmd, want string}{
 		{"rm -rf "+filepath.Join(scratch,"one"), "allow"},
 		{"rm -rf "+filepath.Join(scratch,"one")+" "+filepath.Join(scratch,"two"), "allow"},
@@ -68,6 +81,7 @@ func TestTempScratchShellPolicy(t *testing.T) {
 
 func TestTempScratchShellPolicy_VerifierRunnerAndExtraBoundaries(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearChildEnv(t)
 	scratch := t.TempDir()
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(scratch, "auth.js"), []byte("console.log(1)"), 0o644); err != nil { t.Fatal(err) }
@@ -111,8 +125,7 @@ func TestTempScratchShellPolicy_VerifierRunnerAndExtraBoundaries(t *testing.T) {
 	// Node with script via symlink inside scratch pointing outside
 	if got := invokeArgs("node evil-link.js", map[string]any{"Cwd": scratch}); got != "deny" { t.Errorf("symlink escape: got %s", got) }
 	// Parent temp-hosted repoRoot protected from IsSafeTempCleanupForRepo via handlers path
-	t.Setenv(runner.EnvChild, "")
-	t.Setenv(runner.EnvRole, "")
+	clearChildEnv(t)
 	t.Setenv(runner.EnvRepoRoot, scratch)
 	parentInvoke := func(cmd string) string {
 		return HandlePreToolUse(PreToolUseInput{CommonInput: CommonInput{Cwd: scratch}, ToolCall: ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}}}).Decision
@@ -133,8 +146,7 @@ func TestParentTempCwdProtectedAndAliasConflictFailClosed(t *testing.T) {
 
 	// 1. R1-TEMP-CLEANUP-CWD-UNPROTECTED & R3-PARENT-TEMP-CWD-UNUSED-IN-HOOK:
 	// Non-temp GENTLE_ODD_REPO_ROOT with temp-hosted CommonInput.Cwd (or Args Cwd) must protect that temp cwd from rm -rf.
-	t.Setenv(runner.EnvChild, "")
-	t.Setenv(runner.EnvRole, "")
+	clearChildEnv(t)
 	t.Setenv(runner.EnvRepoRoot, nonTempRepo)
 
 	for _, tc := range []struct {
@@ -267,7 +279,7 @@ func TestSessionStartAndFullDelegationEnforcement(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"ok","version":"3.7.2"}`))
@@ -316,7 +328,7 @@ func TestPreToolUseParentVsChildGuards(t *testing.T) {
 	repo := initHookRepo(t)
 
 	// Parent destructive command -> force_ask
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	out := HandlePreToolUse(PreToolUseInput{
 		CommonInput: CommonInput{Cwd: repo},
 		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git push --force origin main"}},
@@ -389,7 +401,7 @@ func TestPreToolUseParentVsChildGuards(t *testing.T) {
 func TestEvidenceBudgetAndStopAntiLoop(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	conv := "conv-budget-1"
 	repo := t.TempDir()
 
@@ -429,7 +441,7 @@ func TestEvidenceBudgetAndStopAntiLoop(t *testing.T) {
 func TestMetadataReadsScratchWritesAndSubagentWait(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	conv := "conv-regressions-1"
 	repo := t.TempDir()
 
@@ -470,7 +482,7 @@ func TestMetadataReadsScratchWritesAndSubagentWait(t *testing.T) {
 func TestNativeSubagentAllowedSurfacesInFullDelegation(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	repo := initHookRepo(t)
 	if err := profiles.RunCLI([]string{"mode", "set", profiles.ModeFullDelegation, "--scope", "repo", "--cwd", repo}); err != nil {
@@ -536,7 +548,7 @@ func TestNativeSubagentAllowedSurfacesInFullDelegation(t *testing.T) {
 func TestNativeSubagentIgnoresParentUserExplicitAndBackgroundTasks(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	repo := initHookRepo(t)
 
@@ -639,7 +651,7 @@ func TestReleaseWorkflowTagInjectionFix_JDA001(t *testing.T) {
 func TestNativeSubagentOutsideCwdAndLargeTranscript_JDA004(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	repo := initHookRepo(t)
 	outsidePath := filepath.Join(t.TempDir(), "outside.txt")
@@ -864,8 +876,7 @@ func TestChildShellMutationInHandlePreToolUse_JDB001(t *testing.T) {
 	}
 
 	// 3. Parent (non-child) run_command behavior remains unchanged (not gated by child allowlist)
-	t.Setenv(runner.EnvChild, "")
-	t.Setenv(runner.EnvRole, "")
+	clearChildEnv(t)
 	parentOut := HandlePreToolUse(PreToolUseInput{
 		CommonInput: CommonInput{Cwd: repo},
 		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "python3 -c 'print(1)'"}},
@@ -875,7 +886,7 @@ func TestChildShellMutationInHandlePreToolUse_JDB001(t *testing.T) {
 	}
 
 	// 3. Native read-only subagent (isNativeChild without surfaces) blocked on shell mutations
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	roTranscript := filepath.Join(t.TempDir(), "native-ro.jsonl")
 	roLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
 		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] sender=parent-1 content=Review only\n</SYSTEM_MESSAGE>"}` + "\n"
@@ -896,7 +907,7 @@ func TestPreToolUseRound2ASTGuards_JDA002_JDB001(t *testing.T) {
 	repo := initHookRepo(t)
 
 	// Parent session: destructive & sensitive AST bypass attempts trigger force_ask
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	for _, cmd := range []string{
 		"echo $((1<<true))\nrm -rf /\ntrue",
 		"echo $'it\\'s <<EOF '\nrm -rf /\nEOF",
@@ -976,7 +987,7 @@ func TestPreToolUseRound3ASTGuards_JDA002_JDB001(t *testing.T) {
 	repo := initHookRepo(t)
 
 	// Parent session: Round 3 destructive & sensitive bypass attempts trigger force_ask
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	for _, cmd := range []string{
 		"sh <<< 'rm -rf /'",
 		"bash <<< 'rm -rf ~'",
@@ -1076,7 +1087,7 @@ func TestPreToolUseRound4ASTGuards_JDA002_JDB001(t *testing.T) {
 	repo := initHookRepo(t)
 
 	// Parent session: Round 4 destructive & sensitive bypass attempts trigger force_ask
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	for _, cmd := range []string{
 		"(cat <<'EOF') | sh\nrm -rf /\nEOF",
 		"{ cat <<'EOF'; } | psql\nDROP TABLE users;\nEOF",
@@ -1200,7 +1211,7 @@ func TestPreToolUseRound5FinalMicroGaps_JDA002_JDB001(t *testing.T) {
 	repo := initHookRepo(t)
 
 	// Parent session: all JD-A-002 micro-gap bypasses trigger force_ask
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	for _, cmd := range []string{
 		"sh <<EOF\necho \"\\$(rm -rf /)\"\nEOF",
 		"sh <<EOF\necho \"\\$(cat .env)\"\nEOF",
@@ -1271,7 +1282,7 @@ func TestPreToolUseRound6SurgicalFixes_JDA002_JDB001(t *testing.T) {
 	repo := initHookRepo(t)
 
 	// Parent session: all Round 6 destructive & sensitive bypasses trigger force_ask
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	for _, cmd := range []string{
 		"bash -c -O extglob 'rm -rf /'",
 		"bash -cO extglob 'cat .env'",
@@ -1351,7 +1362,7 @@ func TestPreToolUseRDD4RCorrections_RISK001_002_003_005_REL001(t *testing.T) {
 	repo := initHookRepo(t)
 
 	// Parent session: RISK-005 chained env destructive & sensitive commands trigger force_ask
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	for _, cmd := range []string{
 		"env env -S rm -rf /",
 		"env -i env -S 'rm -rf /'",
@@ -1417,7 +1428,7 @@ func TestPreToolUseRDD4RCorrections_RISK001_002_003_005_REL001(t *testing.T) {
 func TestPreToolUseEnvSplitStringAndFlags(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	repo := initHookRepo(t)
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	for _, cmd := range []string{
 		"env -S sh -u -c 'rm -rf /'",
@@ -1470,7 +1481,7 @@ func TestPreToolUseEnvSplitStringAndFlags(t *testing.T) {
 func TestPreToolUseEnvSplitStringRegressions_RISK001_RISK002(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	repo := initHookRepo(t)
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	for _, cmd := range []string{
 		`env -S 'sh -c "rm -rf /" ; x'`,
@@ -1512,7 +1523,7 @@ func TestPreToolUseEnvSplitStringRegressions_RISK001_RISK002(t *testing.T) {
 func TestPreToolUseEnvSplitStringHashComment_RISK003_RISK004(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	repo := initHookRepo(t)
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	for _, cmd := range []string{
 		"env -S '# x' -i rm -rf /",
@@ -1548,7 +1559,7 @@ func TestPreToolUseEnvSplitStringHashComment_RISK003_RISK004(t *testing.T) {
 func TestSessionStartReportsGentleAIBackendAndSurvivesSandboxEPERM(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
 
 	repo := initHookRepo(t)
@@ -1642,7 +1653,7 @@ func initRepoWithCommit(t *testing.T, paths ...string) string {
 func TestPreDeliveryRDDAdvisory_S1(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	setRDDBackendNative(t)
 
 	// High-risk committed candidate: prod code under guard/sensitive path without tests.
@@ -1722,7 +1733,7 @@ func TestPreDeliveryRDDAdvisory_S1(t *testing.T) {
 
 func TestPreDeliveryRDDAdvisoryFailOpen_S1(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	setRDDBackendNative(t)
 	// Non-git directory: Assess errors; gate must fail open with allow + advisory.
 	dir := t.TempDir()
@@ -1740,7 +1751,7 @@ func TestPreDeliveryRDDAdvisoryFailOpen_S1(t *testing.T) {
 
 func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	setRDDBackendNative(t)
 
 	repo := initRepoWithCommit(t, "README.md")
@@ -1925,7 +1936,7 @@ func TestOrganicOutsideWorkspaceWriteGuard_S1(t *testing.T) {
 
 func TestOrganicOutsideWorkspaceGuardDanglingSymlinkInTemp(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	setRDDBackendNative(t)
 
 	repo := initRepoWithCommit(t, "README.md")
@@ -1965,7 +1976,7 @@ func TestOrganicOutsideWorkspaceGuardDanglingSymlinkInTemp(t *testing.T) {
 func TestPreDeliveryRDDAdvisoryGitCTargetRepo_S7(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	setRDDBackendNative(t)
 
 	// Dirty high-risk repo: prod code under guard/ without tests (review-due).
@@ -2086,7 +2097,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
 	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	repo := initHookRepo(t)
 
@@ -2191,7 +2202,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git status"}},
 	})
 	_ = HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: "child-conv"}})
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	st, _ = telemetry.LoadRepoState(repo)
 	if st.Session.State != "working" || len(st.Jobs) != 2 {
 		t.Fatalf("child hook mutated parent telemetry: session=%+v jobs=%+v", st.Session, st.Jobs)
@@ -2218,7 +2229,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 func TestHandleStopNonIdlePreservesWorkingAndRunningJobs(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	repo := initHookRepo(t)
 	conv := "conv-nonidle-stop"
@@ -2303,7 +2314,7 @@ func TestHandleStopNonIdlePreservesWorkingAndRunningJobs(t *testing.T) {
 func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 
 	repo := initHookRepo(t)
 	conv := "conv-native-subagent"
@@ -2462,7 +2473,7 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 		CommonInput: CommonInput{Cwd: repo, ConversationID: "child-conv"},
 		ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: map[string]any{"TypeName": "research"}},
 	})
-	t.Setenv(runner.EnvChild, "")
+	clearChildEnv(t)
 	st, _ = telemetry.LoadRepoState(repo)
 	if len(st.Agents) != 4 {
 		t.Fatalf("child invoke_subagent mutated parent agents: %+v", st.Agents)
