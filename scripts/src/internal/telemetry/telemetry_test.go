@@ -534,6 +534,100 @@ func TestParseAndRefreshQuotaCLIJSON(t *testing.T) {
 	}
 }
 
+func TestParseAndRefreshQuotaDisabledBuckets(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	raw := []byte(`{
+		"command": {
+			"data": {
+				"groups": [
+					{
+						"name": "Gemini",
+						"buckets": [
+							{"id": "gemini-5h", "name": "5h window", "window": "5h", "remaining_fraction": 0.8149, "reset_time": "2026-12-15T16:00:00Z"}
+						]
+					},
+					{
+						"name": "Claude / GPT",
+						"buckets": [
+							{"id": "3p-weekly", "name": "Weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-20T00:00:00Z"},
+							{"id": "3p-5h", "name": "5h window", "window": "5h", "remaining_fraction": 0.73866695, "reset_time": "", "disabled": true}
+						]
+					}
+				]
+			}
+		}
+	}`)
+
+	snap, err := ParseQuotaCLIJSON(raw, now)
+	if err != nil {
+		t.Fatalf("ParseQuotaCLIJSON failed: %v", err)
+	}
+	if len(snap.Groups) != 2 || len(snap.Groups[1].Buckets) != 2 {
+		t.Fatalf("unexpected groups: %+v", snap.Groups)
+	}
+	if snap.Groups[0].Buckets[0].Disabled {
+		t.Fatalf("expected active Gemini bucket Disabled=false, got true")
+	}
+	if snap.Groups[1].Buckets[0].Disabled {
+		t.Fatalf("expected 3p-weekly Disabled=false, got true")
+	}
+	disabledBucket := snap.Groups[1].Buckets[1]
+	if !disabledBucket.Disabled || disabledBucket.ID != "3p-5h" || disabledBucket.RemainingFraction != 0.73866695 {
+		t.Fatalf("unexpected 3p-5h bucket: %+v", disabledBucket)
+	}
+
+	stubDir := t.TempDir()
+	stubBin := filepath.Join(stubDir, "agy-disabled-stub.sh")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n" +
+		"  cat <<'JSON'\n" + string(raw) + "\nJSON\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(stubBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshed, err := RefreshQuota(context.Background(), stubBin, 60*time.Second)
+	if err != nil {
+		t.Fatalf("RefreshQuota failed: %v", err)
+	}
+	if !refreshed.Groups[1].Buckets[1].Disabled {
+		t.Fatalf("expected RefreshQuota to preserve Disabled=true on 3p-5h: %+v", refreshed.Groups[1].Buckets[1])
+	}
+
+	reloaded, err := LoadQuotaCache()
+	if err != nil {
+		t.Fatalf("LoadQuotaCache failed: %v", err)
+	}
+	if !reloaded.Groups[1].Buckets[1].Disabled {
+		t.Fatalf("expected reloaded quota.json to preserve Disabled=true on 3p-5h: %+v", reloaded.Groups[1].Buckets[1])
+	}
+	if reloaded.Groups[0].Buckets[0].Disabled || reloaded.Groups[1].Buckets[0].Disabled {
+		t.Fatalf("expected non-disabled buckets to remain Disabled=false after reload")
+	}
+
+	// Backward compatibility: older quota.json without "disabled" field loads cleanly.
+	legacyQuota := []byte(`{
+		"fetched_at": "2026-12-15T11:00:00Z",
+		"groups": [
+			{"name": "Gemini", "buckets": [{"id": "g-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": ""}]}
+		]
+	}`)
+	if err := os.WriteFile(QuotaCachePath(), legacyQuota, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyLoaded, err := LoadQuotaCache()
+	if err != nil {
+		t.Fatalf("LoadQuotaCache on legacy quota.json failed: %v", err)
+	}
+	if len(legacyLoaded.Groups) != 1 || len(legacyLoaded.Groups[0].Buckets) != 1 || legacyLoaded.Groups[0].Buckets[0].Disabled {
+		t.Fatalf("unexpected legacy quota load: %+v", legacyLoaded)
+	}
+}
+
 func TestPruneTranscriptCursorsAndBackwardCompat(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_BRAIN_DIR", t.TempDir())

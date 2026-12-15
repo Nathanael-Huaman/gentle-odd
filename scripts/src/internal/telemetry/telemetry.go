@@ -193,6 +193,7 @@ type QuotaBucket struct {
 	RemainingFraction float64 `json:"remaining_fraction"`
 	ResetTime         string  `json:"reset_time"`
 	Description       string  `json:"description,omitempty"`
+	Disabled          bool    `json:"disabled,omitempty"`
 }
 
 // QuotaGroup groups quota buckets by provider/model family.

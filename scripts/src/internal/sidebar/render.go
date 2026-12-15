@@ -47,8 +47,12 @@ func RenderHBar(pct float64, width int, color bool, mode string) string {
 	}
 	pct = clampPct(pct)
 	filled := int(math.Round(pct / 100.0 * float64(width)))
-	if pct < 100 && filled == width {
+	if pct == 0 {
+		filled = 0
+	} else if pct < 100 && filled >= width {
 		filled = width - 1
+	} else if pct >= 100 {
+		filled = width
 	}
 	if filled < 0 {
 		filled = 0
@@ -773,7 +777,11 @@ func renderQuotaSection(snap *Snapshot, now time.Time, folded bool, innerW int, 
 			gName := compactQuotaFoldGroupName(g.Name)
 			pcts := make([]string, 0, len(g.Buckets))
 			for _, b := range g.Buckets {
-				pcts = append(pcts, fmt.Sprintf("%.0f%%", clampPct(b.RemainingFraction*100.0)))
+				if b.Disabled {
+					pcts = append(pcts, "off")
+				} else {
+					pcts = append(pcts, fmt.Sprintf("%d%%", quotaDisplayPct(b.RemainingFraction)))
+				}
 			}
 			if len(pcts) > 0 {
 				parts = append(parts, gName+" "+strings.Join(pcts, "/"))
@@ -800,16 +808,26 @@ func renderQuotaSection(snap *Snapshot, now time.Time, folded bool, innerW int, 
 			if win == "" {
 				win = "window"
 			}
-			pct := clampPct(b.RemainingFraction * 100.0)
-			bar := RenderHBar(pct, 10, color, "quota")
+			resetStr := FormatResetCountdown(b.ResetTime, now)
+			if b.Disabled {
+				emptyBar := cliout.Style(strings.Repeat("─", 10), cliout.Dim, color)
+				lbl := cliout.Style("disabled", cliout.Dim, color)
+				row := fmt.Sprintf("  %-6s  %s  %s", win, emptyBar, lbl)
+				if resetStr != "" {
+					row += "   " + cliout.Style(resetStr, cliout.Dim, color)
+				}
+				lines = append(lines, row)
+				continue
+			}
+			pct := quotaDisplayPct(b.RemainingFraction)
+			bar := RenderHBar(float64(pct), 10, color, "quota")
 			pctCol := cliout.Green
 			if pct < 20 {
 				pctCol = cliout.Red
 			} else if pct < 50 {
 				pctCol = cliout.Amber
 			}
-			pctStr := cliout.Style(fmt.Sprintf("%3.0f%%", pct), pctCol, color)
-			resetStr := FormatResetCountdown(b.ResetTime, now)
+			pctStr := cliout.Style(fmt.Sprintf("%3d%%", pct), pctCol, color)
 
 			row := fmt.Sprintf("  %-6s  %s  %s", win, bar, pctStr)
 			if resetStr != "" {
@@ -927,6 +945,11 @@ func elapsedSince(start time.Time, end *time.Time, now time.Time) time.Duration 
 		return 0
 	}
 	return d
+}
+
+// quotaDisplayPct returns the floored integer quota percentage [0, 100] matching `agy usage` truncation.
+func quotaDisplayPct(remainingFraction float64) int {
+	return int(math.Floor(clampPct(remainingFraction * 100.0)))
 }
 
 func clampPct(pct float64) float64 {

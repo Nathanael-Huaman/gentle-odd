@@ -1207,3 +1207,122 @@ func TestSnapshotJSONCostFields(t *testing.T) {
 	}
 }
 
+func TestRenderQuotaDisabledAndPctAlignment(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("disabled_bucket_expanded_and_folded", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Quota = &telemetry.QuotaSnapshot{
+			FetchedAt: now.Add(-10 * time.Second),
+			Groups: []telemetry.QuotaGroup{
+				{
+					Name: "Claude and GPT models",
+					Buckets: []telemetry.QuotaBucket{
+						{ID: "3p-weekly", Window: "weekly", RemainingFraction: 0.0, ResetTime: now.Add(24 * time.Hour).Format(time.RFC3339)},
+						{ID: "3p-5h", Window: "5h", RemainingFraction: 0.74, Disabled: true},
+					},
+				},
+			},
+		}
+
+		plain := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(plain, "  5h      ──────────  disabled") {
+			t.Fatalf("expected dim empty bar + disabled label for disabled 5h bucket:\n%s", plain)
+		}
+		if strings.Contains(plain, "74%") {
+			t.Fatalf("disabled bucket must not render 74%%:\n%s", plain)
+		}
+
+		colored := Render(snap, ViewState{Width: 50}, true)
+		if cliout.StripANSI(colored) != plain {
+			t.Fatalf("color and plain outputs differ:\nplain:\n%s\nstripped:\n%s", plain, cliout.StripANSI(colored))
+		}
+		if !strings.Contains(colored, cliout.Style("──────────", cliout.Dim, true)) {
+			t.Fatalf("expected dim empty bar in colored output:\n%q", colored)
+		}
+		if !strings.Contains(colored, cliout.Style("disabled", cliout.Dim, true)) {
+			t.Fatalf("expected dim disabled label in colored output:\n%q", colored)
+		}
+
+		var folded [6]bool
+		folded[5] = true
+		foldedOut := Render(snap, ViewState{Width: 50, Folded: folded}, false)
+		if !strings.Contains(foldedOut, "▸ QUOTA · Claude 0%/off") {
+			t.Fatalf("expected folded quota summary with 'off' for disabled bucket:\n%s", foldedOut)
+		}
+		if strings.Contains(foldedOut, "74%") {
+			t.Fatalf("folded quota summary must not contain 74%%:\n%s", foldedOut)
+		}
+	})
+
+	t.Run("disabled_bucket_with_reset_time", func(t *testing.T) {
+		snap := sampleSnapshot(now)
+		snap.Quota = &telemetry.QuotaSnapshot{
+			FetchedAt: now.Add(-5 * time.Second),
+			Groups: []telemetry.QuotaGroup{
+				{
+					Name: "Claude / GPT",
+					Buckets: []telemetry.QuotaBucket{
+						{ID: "3p-5h", Window: "5h", RemainingFraction: 0.74, ResetTime: now.Add(2*time.Hour + 15*time.Minute).Format(time.RFC3339), Disabled: true},
+					},
+				},
+			},
+		}
+		out := Render(snap, ViewState{Width: 50}, false)
+		if !strings.Contains(out, "5h      ──────────  disabled   reset 2h 15m") {
+			t.Fatalf("expected reset countdown when non-empty on disabled bucket:\n%s", out)
+		}
+	})
+
+	t.Run("pct_truncation_and_bar_alignment", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			frac     float64
+			wantRow  string
+			wantFold string
+		}{
+			{"99_6_not_100", 0.996, "5h      ━━━━━━━━━─   99%", "99%"},
+			{"100_0_full", 1.0, "5h      ━━━━━━━━━━  100%", "100%"},
+			{"81_49_floored", 0.8149, "5h      ━━━━━━━━──   81%", "81%"},
+			{"82_40_floored", 0.8240, "5h      ━━━━━━━━──   82%", "82%"},
+			{"0_0_empty", 0.0, "5h      ──────────    0%", "0%"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				snap := sampleSnapshot(now)
+				snap.Quota = &telemetry.QuotaSnapshot{
+					FetchedAt: now.Add(-5 * time.Second),
+					Groups: []telemetry.QuotaGroup{
+						{
+							Name: "Gemini",
+							Buckets: []telemetry.QuotaBucket{
+								{ID: "g-5h", Window: "5h", RemainingFraction: tc.frac},
+							},
+						},
+					},
+				}
+				out := Render(snap, ViewState{Width: 50}, false)
+				if !strings.Contains(out, tc.wantRow) {
+					t.Fatalf("frac=%v: expected %q in:\n%s", tc.frac, tc.wantRow, out)
+				}
+				var folded [6]bool
+				folded[5] = true
+				foldedOut := Render(snap, ViewState{Width: 50, Folded: folded}, false)
+				if !strings.Contains(foldedOut, "▸ QUOTA · Gemini "+tc.wantFold) {
+					t.Fatalf("frac=%v: expected folded %q in:\n%s", tc.frac, tc.wantFold, foldedOut)
+				}
+			})
+		}
+
+		if got := RenderHBar(99.6, 10, false, "quota"); got != "━━━━━━━━━─" {
+			t.Fatalf("RenderHBar(99.6) = %q, want ━━━━━━━━━─", got)
+		}
+		if got := RenderHBar(100.0, 10, false, "quota"); got != "━━━━━━━━━━" {
+			t.Fatalf("RenderHBar(100.0) = %q, want ━━━━━━━━━━", got)
+		}
+		if got := RenderHBar(0.0, 10, false, "quota"); got != "──────────" {
+			t.Fatalf("RenderHBar(0.0) = %q, want ──────────", got)
+		}
+	})
+}
+
