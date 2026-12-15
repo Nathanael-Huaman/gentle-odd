@@ -426,25 +426,48 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) (mode, backend, backen
 	}
 
 	rep, statusErr := rdd.Status(repoRoot, "")
-	if statusErr == nil && rep != nil && rep.LatestReceipt != nil {
-		lineage = rep.LatestReceipt.LineageID
-		status = rep.LatestReceipt.Status
-	}
-
 	committedOnly := gitSum.DirtyCount == 0
 	ass, assessErr := rdd.Assess(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: committedOnly})
+	status, lineage, reviewDue, tier = resolveRDDStatus(rep, statusErr, ass, assessErr, committedOnly)
+	return mode, backend, backendVer, status, lineage, reviewDue, tier
+}
+
+// resolveRDDStatus reconciles the latest RDD receipt with the current candidate assessment.
+func resolveRDDStatus(rep *rdd.StatusReport, statusErr error, ass *rdd.Assessment, assessErr error, committedOnly bool) (status, lineage string, reviewDue bool, tier string) {
+	var latestHeadSHA, latestCandidateSHA string
+	if statusErr == nil && rep != nil && rep.LatestReceipt != nil {
+		lineage = rep.LatestReceipt.LineageID
+		status = strings.TrimSpace(rep.LatestReceipt.Status)
+		latestHeadSHA = strings.TrimSpace(rep.LatestReceipt.HeadSHA)
+		latestCandidateSHA = strings.TrimSpace(rep.LatestReceipt.CandidateSHA256)
+	}
+
+	ackCoversCurrent := false
+	if status == "acknowledged" && assessErr == nil && ass != nil {
+		if committedOnly {
+			ackCoversCurrent = latestHeadSHA != "" && strings.EqualFold(latestHeadSHA, strings.TrimSpace(ass.HeadSHA))
+		} else {
+			ackCoversCurrent = latestCandidateSHA != "" && strings.EqualFold(latestCandidateSHA, strings.TrimSpace(ass.CandidateSHA256))
+		}
+	}
+
 	if assessErr == nil && ass != nil {
 		tier = ass.Tier
 		reviewDue = ass.ReviewDue
+		assessHeadSHA := strings.TrimSpace(ass.HeadSHA)
 		switch {
 		case status == "frozen" || status == "approved" || status == "correction_required" || status == "escalated":
 			// Active in-flight receipt takes precedence.
+		case ackCoversCurrent:
+			reviewDue = false
 		case ass.ReviewDue:
 			status = "review_due"
+			reviewDue = true
 		case status == "acknowledged":
-			// Keep acknowledged status + lineage.
-		case ass.ReviewDueReason == "already_reviewed":
-			status = "up to date"
+			if latestHeadSHA != "" && assessHeadSHA != "" && !strings.EqualFold(latestHeadSHA, assessHeadSHA) {
+				status = "up to date"
+				lineage = ""
+			}
 		default:
 			status = "up to date"
 		}
@@ -457,7 +480,7 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) (mode, backend, backen
 			status = "up to date"
 		}
 	}
-	return mode, backend, backendVer, status, lineage, reviewDue, tier
+	return status, lineage, reviewDue, tier
 }
 
 func probeEngram(ctx context.Context) (bool, string) {

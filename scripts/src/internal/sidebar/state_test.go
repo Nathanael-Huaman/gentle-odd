@@ -1,9 +1,13 @@
 package sidebar
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"gentle-odd/internal/rdd"
 )
 
 func TestParseTaskLineCheckboxAndODDFormats(t *testing.T) {
@@ -260,4 +264,355 @@ func TestSidebarCommandsHelpReturnsNil(t *testing.T) {
 			t.Errorf("sidebar.RunSplit(%q) returned %v, want nil", helpArg, err)
 		}
 	}
+}
+
+func TestResolveRDDStatus(t *testing.T) {
+	cases := []struct {
+		name          string
+		rep           *rdd.StatusReport
+		statusErr     error
+		ass           *rdd.Assessment
+		assessErr     error
+		committedOnly bool
+		wantStatus    string
+		wantLineage   string
+		wantReviewDue bool
+		wantTier      string
+	}{
+		{
+			name: "post_merge_main_ack_matching_head_sha",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID:       "review-main-ack",
+					Status:          "acknowledged",
+					HeadSHA:         "DeadBeef01234567",
+					CandidateSHA256: "old-candidate-sha",
+				},
+			},
+			ass: &rdd.Assessment{
+				HeadSHA:         "  deadbeef01234567 ",
+				CandidateSHA256: "different-range-hash",
+				Tier:            "high_risk",
+				ReviewDue:       true,
+				ReviewDueReason: "high_risk",
+			},
+			committedOnly: true,
+			wantStatus:    "acknowledged",
+			wantLineage:   "review-main-ack",
+			wantReviewDue: false,
+			wantTier:      "high_risk",
+		},
+		{
+			name: "working_tree_ack_matching_candidate_sha",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID:       "review-wt-ack",
+					Status:          "acknowledged",
+					HeadSHA:         "aaaa1111",
+					CandidateSHA256: "CafeBabe9988",
+				},
+			},
+			ass: &rdd.Assessment{
+				HeadSHA:         "aaaa1111",
+				CandidateSHA256: " cafebabe9988 ",
+				Tier:            "high_risk",
+				ReviewDue:       true,
+				ReviewDueReason: "high_risk",
+			},
+			committedOnly: false,
+			wantStatus:    "acknowledged",
+			wantLineage:   "review-wt-ack",
+			wantReviewDue: false,
+			wantTier:      "high_risk",
+		},
+		{
+			name: "working_tree_changed_after_ack_high_risk",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID:       "review-wt-stale",
+					Status:          "acknowledged",
+					HeadSHA:         "aaaa1111",
+					CandidateSHA256: "cafebabe9988",
+				},
+			},
+			ass: &rdd.Assessment{
+				HeadSHA:         "aaaa1111",
+				CandidateSHA256: "new-dirty-sha",
+				Tier:            "high_risk",
+				ReviewDue:       true,
+				ReviewDueReason: "high_risk",
+			},
+			committedOnly: false,
+			wantStatus:    "review_due",
+			wantLineage:   "review-wt-stale",
+			wantReviewDue: true,
+			wantTier:      "high_risk",
+		},
+		{
+			name: "newer_high_risk_commit_after_older_ack",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID:       "review-old-ack",
+					Status:          "acknowledged",
+					HeadSHA:         "1111aaaa",
+					CandidateSHA256: "hash1",
+				},
+			},
+			ass: &rdd.Assessment{
+				HeadSHA:         "2222bbbb",
+				CandidateSHA256: "hash2",
+				Tier:            "high_risk",
+				ReviewDue:       true,
+				ReviewDueReason: "high_risk",
+			},
+			committedOnly: true,
+			wantStatus:    "review_due",
+			wantLineage:   "review-old-ack",
+			wantReviewDue: true,
+			wantTier:      "high_risk",
+		},
+		{
+			name: "newer_low_risk_commit_after_older_ack",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID:       "review-old-ack",
+					Status:          "acknowledged",
+					HeadSHA:         "1111aaaa",
+					CandidateSHA256: "hash1",
+				},
+			},
+			ass: &rdd.Assessment{
+				HeadSHA:         "2222bbbb",
+				CandidateSHA256: "hash2",
+				Tier:            "medium",
+				ReviewDue:       false,
+				ReviewDueReason: "under_budget",
+			},
+			committedOnly: true,
+			wantStatus:    "up to date",
+			wantLineage:   "",
+			wantReviewDue: false,
+			wantTier:      "medium",
+		},
+		{
+			name: "acknowledged_without_head_sha_preserved_when_not_review_due",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID: "review-no-head",
+					Status:    "acknowledged",
+				},
+			},
+			ass: &rdd.Assessment{
+				HeadSHA:   "2222bbbb",
+				Tier:      "passive",
+				ReviewDue: false,
+			},
+			committedOnly: true,
+			wantStatus:    "acknowledged",
+			wantLineage:   "review-no-head",
+			wantReviewDue: false,
+			wantTier:      "passive",
+		},
+		{
+			name: "active_frozen_receipt_takes_precedence",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID: "review-frozen",
+					Status:    "frozen",
+					HeadSHA:   "1111aaaa",
+				},
+			},
+			ass: &rdd.Assessment{
+				HeadSHA:   "2222bbbb",
+				Tier:      "high_risk",
+				ReviewDue: true,
+			},
+			committedOnly: true,
+			wantStatus:    "frozen",
+			wantLineage:   "review-frozen",
+			wantReviewDue: true,
+			wantTier:      "high_risk",
+		},
+		{
+			name: "active_approved_receipt_takes_precedence",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID: "review-approved",
+					Status:    "approved",
+					HeadSHA:   "1111aaaa",
+				},
+			},
+			ass: &rdd.Assessment{
+				HeadSHA:   "1111aaaa",
+				Tier:      "high_risk",
+				ReviewDue: true,
+			},
+			committedOnly: true,
+			wantStatus:    "approved",
+			wantLineage:   "review-approved",
+			wantReviewDue: true,
+			wantTier:      "high_risk",
+		},
+		{
+			name: "active_correction_required_takes_precedence",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID: "review-corr",
+					Status:    "correction_required",
+				},
+			},
+			ass: &rdd.Assessment{
+				Tier:      "high_risk",
+				ReviewDue: true,
+			},
+			committedOnly: true,
+			wantStatus:    "correction_required",
+			wantLineage:   "review-corr",
+			wantReviewDue: true,
+			wantTier:      "high_risk",
+		},
+		{
+			name: "active_escalated_takes_precedence",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID: "review-esc",
+					Status:    "escalated",
+				},
+			},
+			ass: &rdd.Assessment{
+				Tier:      "high_risk",
+				ReviewDue: true,
+			},
+			committedOnly: true,
+			wantStatus:    "escalated",
+			wantLineage:   "review-esc",
+			wantReviewDue: true,
+			wantTier:      "high_risk",
+		},
+		{
+			name:          "partial_assess_error_without_receipt_returns_unavailable",
+			rep:           &rdd.StatusReport{},
+			assessErr:     errors.New("not inside a git repository"),
+			committedOnly: true,
+			wantStatus:    "unavailable",
+			wantLineage:   "",
+			wantReviewDue: false,
+			wantTier:      "",
+		},
+		{
+			name: "partial_assess_error_with_acknowledged_receipt_keeps_acknowledged",
+			rep: &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID: "review-keep",
+					Status:    "acknowledged",
+				},
+			},
+			assessErr:     errors.New("assess failed"),
+			committedOnly: true,
+			wantStatus:    "acknowledged",
+			wantLineage:   "review-keep",
+			wantReviewDue: false,
+			wantTier:      "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, lineage, reviewDue, tier := resolveRDDStatus(tc.rep, tc.statusErr, tc.ass, tc.assessErr, tc.committedOnly)
+			if status != tc.wantStatus || lineage != tc.wantLineage || reviewDue != tc.wantReviewDue || tier != tc.wantTier {
+				t.Fatalf("resolveRDDStatus() = (%q, %q, %v, %q), want (%q, %q, %v, %q)",
+					status, lineage, reviewDue, tier,
+					tc.wantStatus, tc.wantLineage, tc.wantReviewDue, tc.wantTier)
+			}
+		})
+	}
+}
+
+func TestCollectRDDStatusAckPreservedOnDetachedAndWorkingTree(t *testing.T) {
+	setupAuthRepo := func(t *testing.T) string {
+		t.Helper()
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+
+		repo := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repo
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+			}
+		}
+
+		runGit("init", "-b", "main")
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "user.name", "Tester")
+
+		if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# demo\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "README.md")
+		runGit("commit", "-m", "init")
+
+		if err := os.MkdirAll(filepath.Join(repo, "auth"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "auth", "guard.go"), []byte("package auth\n\nfunc Allow() bool { return true }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "auth/guard.go")
+		runGit("commit", "-m", "feat: add auth guard")
+		return repo
+	}
+
+	cleanPayload := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["auth/guard.go:3 verified"]}]}}`)
+
+	t.Run("detached_head_committed_ack", func(t *testing.T) {
+		repo := setupAuthRepo(t)
+		cmd := exec.Command("git", "checkout", "--detach", "HEAD")
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git checkout --detach HEAD failed: %v (%s)", err, string(out))
+		}
+
+		rec, err := rdd.Freeze(repo, "", true, []string{"review-risk"}, "security change")
+		if err != nil {
+			t.Fatalf("rdd.Freeze(committed): %v", err)
+		}
+		if _, err := rdd.RecordLens(repo, rec.LineageID, "review-risk", cleanPayload); err != nil {
+			t.Fatalf("rdd.RecordLens(committed): %v", err)
+		}
+		if _, err := rdd.Acknowledge(repo, rec.LineageID); err != nil {
+			t.Fatalf("rdd.Acknowledge(committed): %v", err)
+		}
+
+		_, _, _, status, lineage, reviewDue, tier := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0})
+		if status != "acknowledged" || lineage != rec.LineageID || reviewDue || tier != "high_risk" {
+			t.Fatalf("committed detached ack: collectRDDStatus = (%q, %q, %v, %q), want (%q, %q, false, %q)",
+				status, lineage, reviewDue, tier, "acknowledged", rec.LineageID, "high_risk")
+		}
+	})
+
+	t.Run("working_tree_ack", func(t *testing.T) {
+		repo := setupAuthRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "auth", "guard.go"), []byte("package auth\n\nfunc Allow() bool { return false }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wtRec, err := rdd.Freeze(repo, "", false, []string{"review-risk"}, "working tree security change")
+		if err != nil {
+			t.Fatalf("rdd.Freeze(wt): %v", err)
+		}
+		if _, err := rdd.RecordLens(repo, wtRec.LineageID, "review-risk", cleanPayload); err != nil {
+			t.Fatalf("rdd.RecordLens(wt): %v", err)
+		}
+		if _, err := rdd.Acknowledge(repo, wtRec.LineageID); err != nil {
+			t.Fatalf("rdd.Acknowledge(wt): %v", err)
+		}
+
+		_, _, _, wtStatus, wtLineage, wtReviewDue, wtTier := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 1})
+		if wtStatus != "acknowledged" || wtLineage != wtRec.LineageID || wtReviewDue || wtTier != "high_risk" {
+			t.Fatalf("working-tree ack: collectRDDStatus = (%q, %q, %v, %q), want (%q, %q, false, %q)",
+				wtStatus, wtLineage, wtReviewDue, wtTier, "acknowledged", wtRec.LineageID, "high_risk")
+		}
+	})
 }
