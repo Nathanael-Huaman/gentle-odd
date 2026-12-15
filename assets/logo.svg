@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Gentle ODD logo">
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#1e1e2e" stroke="#313244" stroke-width="2"/>
+  <path d="M 76.31 30.17 A 36 36 0 0 1 99.45 70.25" fill="none" stroke="#cba6f7" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 87.14 91.58 A 36 36 0 0 1 40.86 91.58" fill="none" stroke="#89b4fa" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 28.55 70.25 A 36 36 0 0 1 51.69 30.17" fill="none" stroke="#f5c2e7" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="64" cy="28" r="5.5" fill="#f5c2e7"/>
+  <circle cx="95.18" cy="82" r="5.5" fill="#cba6f7"/>
+  <circle cx="32.82" cy="82" r="5.5" fill="#89b4fa"/>
+  <polygon points="64,46 79.59,55 79.59,73 64,82 48.41,73 48.41,55" fill="#181825" stroke="#cba6f7" stroke-width="3" stroke-linejoin="round"/>
+  <circle cx="64" cy="64" r="6" fill="#f5c2e7"/>
+</svg>

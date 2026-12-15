@@ -56,7 +56,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --version)
-      [ "$#" -ge 2 ] || die "--version requires an argument (e.g. v1.0.0)"
+      [ "$#" -ge 2 ] || die "--version requires an argument (e.g. v1.5.5)"
       VERSION="$2"
       shift 2
       ;;
@@ -183,7 +183,7 @@ sync_plugin_files() {
   done
 
   # Replace managed directories cleanly without ever touching $PLUGIN_DIR/.state
-  for d in rules skills agents; do
+  for d in rules skills agents assets; do
     if [ -d "$src_root/$d" ]; then
       rm -rf "$PLUGIN_DIR/$d"
       cp -R "$src_root/$d" "$PLUGIN_DIR/$d"
@@ -237,16 +237,29 @@ detect_source_dir() {
   die "--from-source requires running from a gentle-odd repository containing plugin.json and scripts/src/go.mod"
 }
 
+read_plugin_version() {
+  manifest="$1"
+  v=""
+  if [ -f "$manifest" ]; then
+    v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | head -n 1 || true)"
+  fi
+  if [ -z "$v" ]; then
+    v="dev"
+  fi
+  printf '%s\n' "$v"
+}
+
 install_from_source() {
   command -v go >/dev/null 2>&1 || die "go is required for --from-source installation"
 
   src_dir="$(detect_source_dir)"
-  log "Building gentle-odd from source: $src_dir ($OS/$ARCH)"
+  plugin_version="$(read_plugin_version "$src_dir/plugin.json")"
+  log "Building gentle-odd from source: $src_dir ($OS/$ARCH, version=$plugin_version)"
 
   built_bin="$TMP_DIR/gentle-odd"
   (
     cd "$src_dir/scripts/src"
-    go build -ldflags="-s -w" -o "$built_bin" ./cmd/gentle-odd
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${plugin_version}" -o "$built_bin" ./cmd/gentle-odd
   )
 
   sync_plugin_files "$src_dir"

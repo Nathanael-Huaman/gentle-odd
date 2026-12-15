@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0; defaults to ref name)'
+        description: 'Release tag (e.g. v1.5.5; defaults to ref name)'
         required: false
         type: string
 
@@ -24,6 +24,10 @@ jobs:
         with:
           go-version-file: scripts/src/go.mod
           cache-dependency-path: scripts/src/go.mod
+
+      - name: Run go vet
+        working-directory: scripts/src
+        run: go vet ./...
 
       - name: Run unit tests with race detector
         working-directory: scripts/src
@@ -83,13 +87,13 @@ jobs:
             (
               cd scripts/src
               CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-                go build -trimpath -ldflags="-s -w" -o "$stage/gentle-odd" ./cmd/gentle-odd
+                go build -trimpath -ldflags="-s -w -X main.version=${TAG#v}" -o "$stage/gentle-odd" ./cmd/gentle-odd
             )
 
             pkg="$stage/pkg"
             mkdir -p "$pkg/scripts"
             cp plugin.json hooks.json mcp_config.json README.md "$pkg/"
-            cp -R rules skills agents "$pkg/"
+            cp -R rules skills agents assets "$pkg/"
             cp -R scripts/src "$pkg/scripts/src"
             cp "$stage/gentle-odd" "$pkg/scripts/gentle-odd"
             chmod 755 "$pkg/scripts/gentle-odd"
@@ -103,6 +107,7 @@ jobs:
               rules \
               skills \
               agents \
+              assets \
               scripts/gentle-odd \
               scripts/src
 

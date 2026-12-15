@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test:
+    name: Go Vet, Tests & Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: scripts/src/go.mod
+          cache-dependency-path: scripts/src/go.mod
+
+      - name: Run go vet
+        working-directory: scripts/src
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        working-directory: scripts/src
+        run: go test -v -count=1 -race ./...
+
+      - name: Verify CGO_ENABLED=0 cross-compile builds
+        working-directory: scripts/src
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          for target in darwin/arm64 linux/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            echo "Cross-compiling gentle-odd for ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="-s -w -X main.version=ci" -o "$stage/gentle-odd-${GOOS}-${GOARCH}" ./cmd/gentle-odd
+          done
