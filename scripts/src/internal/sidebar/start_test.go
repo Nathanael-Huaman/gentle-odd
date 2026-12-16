@@ -650,7 +650,7 @@ func TestRunStartCLI_InvalidFlagsAndQuoting(t *testing.T) {
 	splitGOOSFn = func() string { return "darwin" }
 	splitTermColsFn = func() int { return 214 }
 	origScopeQ := startNewScopeIDFn
-	startNewScopeIDFn = func() string { return "scope-q '1'" }
+	startNewScopeIDFn = func() string { return "scope-quoted-1" }
 	t.Cleanup(func() { startNewScopeIDFn = origScopeQ })
 
 	var gotOpenArgs []string
@@ -681,7 +681,7 @@ func TestRunStartCLI_InvalidFlagsAndQuoting(t *testing.T) {
 	if len(gotOpenArgs) < 5 || gotOpenArgs[3] != absQuotedDir {
 		t.Fatalf("expected argv[1] = %q, got %#v", absQuotedDir, gotOpenArgs)
 	}
-	wantSidebar := shellQuote(selfBin) + " sidebar --cwd " + shellQuote(absQuotedDir) + " --scope " + shellQuote("scope-q '1'")
+	wantSidebar := shellQuote(selfBin) + " sidebar --cwd " + shellQuote(absQuotedDir) + " --scope scope-quoted-1"
 	if gotOpenArgs[4] != wantSidebar {
 		t.Errorf("sidebarCmd = %q, want %q", gotOpenArgs[4], wantSidebar)
 	}

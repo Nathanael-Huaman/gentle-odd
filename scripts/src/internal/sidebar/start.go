@@ -168,7 +168,9 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if !*noSidebar && scopeID != "" {
-		_ = telemetry.InitScope(scopeID, absCwd)
+		if err := telemetry.InitScope(scopeID, absCwd); err != nil {
+			fmt.Fprintf(stderr, "gentle-odd start: warning: could not initialize session scope (%v); continuing\n", err)
+		}
 		if !*keepSidebar {
 			defer func() {
 				_ = telemetry.RemoveScope(scopeID)
@@ -258,16 +260,20 @@ func formatCommandForDisplay(bin string, args []string) string {
 	return strings.Join(parts, " ")
 }
 
-func replaceEnvVar(environ []string, key, value string) []string {
+func stripEnvVar(environ []string, key string) []string {
 	prefix := key + "="
-	out := make([]string, 0, len(environ)+1)
+	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
 		if strings.HasPrefix(entry, prefix) {
 			continue
 		}
 		out = append(out, entry)
 	}
-	return append(out, prefix+value)
+	return out
+}
+
+func replaceEnvVar(environ []string, key, value string) []string {
+	return append(stripEnvVar(environ, key), key+"="+value)
 }
 
 func defaultStartRunAgy(absCwd string, agyArgs []string, scopeID string) error {
@@ -282,6 +288,8 @@ func defaultStartRunAgy(absCwd string, agyArgs []string, scopeID string) error {
 	cmd.Stderr = os.Stderr
 	if sid := strings.TrimSpace(scopeID); sid != "" {
 		cmd.Env = replaceEnvVar(os.Environ(), telemetry.EnvSessionScope, sid)
+	} else {
+		cmd.Env = stripEnvVar(os.Environ(), telemetry.EnvSessionScope)
 	}
 
 	// Catch SIGINT, SIGTERM, and SIGHUP in the parent wrapper (instead of

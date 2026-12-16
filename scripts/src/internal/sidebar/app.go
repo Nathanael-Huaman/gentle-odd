@@ -455,6 +455,7 @@ func cycleWatchSession(view *ViewState) {
 		view.SessionID = ""
 		return
 	}
+	manualPin := strings.TrimSpace(view.SessionID) != ""
 	current := strings.TrimSpace(view.SessionID)
 	if current == "" {
 		current = strings.TrimSpace(view.ActiveSessionID)
@@ -472,7 +473,7 @@ func cycleWatchSession(view *ViewState) {
 	}
 	nextIdx := curIdx + 1
 	if nextIdx >= len(view.Sessions) {
-		if strings.TrimSpace(view.ScopeID) != "" {
+		if strings.TrimSpace(view.ScopeID) != "" && manualPin {
 			view.SessionID = ""
 		} else {
 			view.SessionID = view.Sessions[0].ConversationID

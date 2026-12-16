@@ -236,13 +236,7 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 	if viewMode == ViewProject {
 		_ = telemetry.SyncAllRepoSessionTranscripts(repoRoot)
 		live, _ := telemetry.LoadProjectAggregateState(repoRoot)
-		if live != nil {
-			live.Prune(now)
-		}
-		snap.Live = live
-		populateModelCosts(snap)
-		snap.Tasks = ParseFeatureTasks(repoRoot)
-		populateQuota(ctx, snap, opts, now)
+		finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, true)
 		return
 	}
 
@@ -250,7 +244,7 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 	if targetSessionID == "" && scopeID != "" {
 		convID, _ := telemetry.ResolveScopeConversation(scopeID, repoRoot)
 		if convID == "" {
-			snap.Live = &telemetry.RepoLiveState{
+			live := &telemetry.RepoLiveState{
 				Version:           telemetry.LiveStateVersion,
 				RepoRoot:          repoRoot,
 				Session:           telemetry.SessionInfo{State: "idle", ContextPct: -1},
@@ -259,8 +253,7 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 				Models:            map[string]telemetry.ModelUsageEntry{},
 				TranscriptCursors: map[string]telemetry.TranscriptCursor{},
 			}
-			snap.Tasks = nil
-			populateQuota(ctx, snap, opts, now)
+			finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, false)
 			return
 		}
 		targetSessionID = convID
@@ -272,29 +265,25 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 	if targetSessionID != "" {
 		_ = telemetry.SyncSessionTranscriptsForSession(repoRoot, targetSessionID)
 		live, _ := telemetry.LoadSessionState(repoRoot, targetSessionID)
-		if live != nil {
-			live.Prune(now)
-		}
-		snap.Live = live
 		snap.SessionID = targetSessionID
-		populateModelCosts(snap)
-		if live != nil && live.Session.TaskFile != "" {
-			snap.Tasks = ParseFeatureTaskFile(repoRoot, live.Session.TaskFile)
-		} else {
-			snap.Tasks = nil
-		}
-		populateQuota(ctx, snap, opts, now)
+		finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, false)
 		return
 	}
 
 	_ = telemetry.SyncSessionTranscripts(repoRoot)
 	live, _ := telemetry.LoadRepoState(repoRoot)
+	finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, false)
+}
+
+func finalizeLiveSnapshot(ctx context.Context, snap *Snapshot, repoRoot string, opts CollectOptions, now time.Time, live *telemetry.RepoLiveState, useRepoTasks bool) {
 	if live != nil {
 		live.Prune(now)
 	}
 	snap.Live = live
 	populateModelCosts(snap)
-	if live != nil && live.Session.TaskFile != "" {
+	if useRepoTasks {
+		snap.Tasks = ParseFeatureTasks(repoRoot)
+	} else if live != nil && live.Session.TaskFile != "" {
 		snap.Tasks = ParseFeatureTaskFile(repoRoot, live.Session.TaskFile)
 	} else {
 		snap.Tasks = nil
@@ -334,14 +323,10 @@ func populateQuota(ctx context.Context, snap *Snapshot, opts CollectOptions, now
 	cached, err := telemetry.LoadQuotaCache()
 	needRefresh := opts.RefreshQuota || err != nil || cached == nil || now.Sub(cached.FetchedAt) >= quotaCacheTTL
 	if !opts.CacheOnlyQuota && needRefresh {
-		if refreshed, rErr := telemetry.RefreshQuota(ctx, opts.AgyBin, quotaCacheTTL); refreshed != nil {
+		if refreshed, _ := telemetry.RefreshQuota(ctx, opts.AgyBin, quotaCacheTTL); refreshed != nil {
 			snap.Quota = refreshed
-		} else if rErr == nil {
-			snap.Quota = cached
-		} else {
-			snap.Quota = cached
+			return
 		}
-		return
 	}
 	snap.Quota = cached
 }
@@ -673,7 +658,8 @@ func ParseFeatureTasks(repoRoot string) *FeatureTasks {
 // ParseFeatureTaskFile validates a clean repo-relative odd/tasks/<file>.md path
 // inside repoRoot and parses only that file, returning nil if empty, invalid, traversal, or missing.
 func ParseFeatureTaskFile(repoRoot, relPath string) *FeatureTasks {
-	if strings.TrimSpace(repoRoot) == "" || strings.ContainsAny(relPath, "\x00\r\n") {
+	trimmedRepo := strings.TrimSpace(repoRoot)
+	if trimmedRepo == "" || strings.ContainsAny(relPath, "\x00\r\n") {
 		return nil
 	}
 	trimmed := strings.TrimSpace(relPath)
@@ -701,12 +687,25 @@ func ParseFeatureTaskFile(repoRoot, relPath string) *FeatureTasks {
 		return nil
 	}
 
-	tasksDir := filepath.Join(repoRoot, "odd", "tasks")
-	fullPath := filepath.Join(tasksDir, fileName)
-	resolvedTasksDir, err := filepath.EvalSymlinks(tasksDir)
+	absRepo, err := filepath.Abs(trimmedRepo)
 	if err != nil {
 		return nil
 	}
+	resolvedRepo, err := filepath.EvalSymlinks(absRepo)
+	if err != nil {
+		return nil
+	}
+	expectedTasksDir := filepath.Join(resolvedRepo, "odd", "tasks")
+	resolvedTasksDir, err := filepath.EvalSymlinks(expectedTasksDir)
+	if err != nil || resolvedTasksDir != expectedTasksDir {
+		return nil
+	}
+	tasksInfo, err := os.Stat(resolvedTasksDir)
+	if err != nil || !tasksInfo.IsDir() {
+		return nil
+	}
+
+	fullPath := filepath.Join(resolvedTasksDir, fileName)
 	resolvedFile, err := filepath.EvalSymlinks(fullPath)
 	if err != nil {
 		return nil

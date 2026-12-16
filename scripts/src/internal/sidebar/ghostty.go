@@ -133,11 +133,11 @@ func buildSidebarCommand(selfBin, absCwd string, widthSet bool, width int, targe
 	if widthSet {
 		args = append(args, "--width", strconv.Itoa(width))
 	}
-	if sid := strings.TrimSpace(target.ScopeID); sid != "" {
-		args = append(args, "--scope", shellQuote(sid))
+	if isSafeSidebarTargetID(target.ScopeID) {
+		args = append(args, "--scope", shellQuote(target.ScopeID))
 	}
-	if sess := strings.TrimSpace(target.SessionID); sess != "" {
-		args = append(args, "--session", shellQuote(sess))
+	if isSafeSidebarTargetID(target.SessionID) {
+		args = append(args, "--session", shellQuote(target.SessionID))
 	}
 	return strings.Join(args, " ")
 }

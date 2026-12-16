@@ -50,11 +50,11 @@ func buildSidebarArgv(selfBin, absCwd string, widthSet bool, width int, target s
 	if widthSet {
 		argv = append(argv, "--width", strconv.Itoa(width))
 	}
-	if sid := strings.TrimSpace(target.ScopeID); sid != "" {
-		argv = append(argv, "--scope", sid)
+	if isSafeSidebarTargetID(target.ScopeID) {
+		argv = append(argv, "--scope", target.ScopeID)
 	}
-	if sess := strings.TrimSpace(target.SessionID); sess != "" {
-		argv = append(argv, "--session", sess)
+	if isSafeSidebarTargetID(target.SessionID) {
+		argv = append(argv, "--session", target.SessionID)
 	}
 	return argv
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"gentle-odd/internal/cliout"
 	"gentle-odd/internal/telemetry"
@@ -66,14 +67,25 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 		}
 	})
 
+	if *scopeFlag != "" {
+		if err := validateSidebarTargetID("scope", *scopeFlag); err != nil {
+			return err
+		}
+	}
+	if *sessionFlag != "" {
+		if err := validateSidebarTargetID("session", *sessionFlag); err != nil {
+			return err
+		}
+	}
+
 	target := sidebarTarget{
-		ScopeID:   strings.TrimSpace(*scopeFlag),
-		SessionID: strings.TrimSpace(*sessionFlag),
+		ScopeID:   *scopeFlag,
+		SessionID: *sessionFlag,
 	}
 	if target.ScopeID == "" && target.SessionID == "" {
-		if envScope := telemetry.ActiveScopeIDFromEnv(); envScope != "" {
+		if envScope := os.Getenv(telemetry.EnvSessionScope); isSafeSidebarTargetID(envScope) {
 			target.ScopeID = envScope
-		} else if envSession := telemetry.ActiveSessionIDFromEnv(); envSession != "" {
+		} else if envSession := os.Getenv(telemetry.EnvAntigravityConversationID); isSafeSidebarTargetID(envSession) {
 			target.SessionID = envSession
 		}
 	}
@@ -208,11 +220,11 @@ func openTmuxSplit(absCwd, selfBin string, width int, capturePaneID bool, target
 	tmuxArgs = append(tmuxArgs, "-l", widthStr, "-c", tmuxCwd,
 		selfBin, "sidebar", "--cwd", absCwd, "--width", widthStr,
 	)
-	if sid := strings.TrimSpace(target.ScopeID); sid != "" {
-		tmuxArgs = append(tmuxArgs, "--scope", sid)
+	if isSafeSidebarTargetID(target.ScopeID) {
+		tmuxArgs = append(tmuxArgs, "--scope", target.ScopeID)
 	}
-	if sess := strings.TrimSpace(target.SessionID); sess != "" {
-		tmuxArgs = append(tmuxArgs, "--session", sess)
+	if isSafeSidebarTargetID(target.SessionID) {
+		tmuxArgs = append(tmuxArgs, "--session", target.SessionID)
 	}
 	out, execErr := splitExecFn("tmux", tmuxArgs...)
 	if execErr != nil {
@@ -249,4 +261,36 @@ func shellQuote(s string) string {
 func escapeJSONString(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 	return r.Replace(sanitizeSingleLine(s))
+}
+
+func validateSidebarTargetID(flagName, val string) error {
+	if val == "" {
+		return fmt.Errorf("invalid --%s: value is empty", flagName)
+	}
+	if strings.HasPrefix(val, "-") {
+		return fmt.Errorf("invalid --%s %q: leading '-' is not allowed", flagName, val)
+	}
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return fmt.Errorf("invalid --%s: control characters are not allowed", flagName)
+		}
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("invalid --%s %q: whitespace is not allowed", flagName, val)
+		}
+		if !isAllowedSidebarTargetRune(r) {
+			return fmt.Errorf("invalid --%s %q: disallowed character %q", flagName, val, r)
+		}
+	}
+	return nil
+}
+
+func isSafeSidebarTargetID(val string) bool {
+	return val != "" && validateSidebarTargetID("id", val) == nil
+}
+
+func isAllowedSidebarTargetRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') ||
+		r == '-' || r == '_' || r == '.' || r == ':'
 }

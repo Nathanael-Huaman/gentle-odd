@@ -21,10 +21,25 @@ func isolatePerSessionEnv(t *testing.T) {
 	t.Setenv("GENTLE_ODD_PRICING_FILE", filepath.Join(t.TempDir(), "missing-pricing.json"))
 	t.Setenv("GENTLE_ODD_BRAIN_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_AGY_BIN", filepath.Join(t.TempDir(), "missing-agy"))
 	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
 	t.Setenv("NO_COLOR", "1")
 	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+
+	if err := telemetry.SaveQuotaCache(&telemetry.QuotaSnapshot{
+		FetchedAt: time.Now().UTC(),
+		Groups: []telemetry.QuotaGroup{
+			{
+				Name: "Gemini Models",
+				Buckets: []telemetry.QuotaBucket{
+					{ID: "g-5h", Window: "5h", RemainingFraction: 0.90},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	origClient := engramHTTPClient
 	engramHTTPClient = &http.Client{
@@ -192,10 +207,6 @@ func TestRunCLIRejectsInvalidViewMode(t *testing.T) {
 
 func TestRunSplitCLI_ForwardsScopeSessionAndEnvFallback(t *testing.T) {
 	dir := t.TempDir()
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	origExec := splitExecFn
 	origSelf := splitExecutableFn
@@ -249,9 +260,6 @@ func TestRunSplitCLI_ForwardsScopeSessionAndEnvFallback(t *testing.T) {
 	if !strings.Contains(joined, "--session explicit-sess") || strings.Contains(joined, "scope-from-env") {
 		t.Fatalf("expected explicit --session to suppress env scope, got %#v", gotArgs)
 	}
-	_ = absDir
-	_ = json.Marshal
-	_ = context.Background
 }
 
 func TestScopeLifecycleWaitingNewAndResume(t *testing.T) {
@@ -461,6 +469,47 @@ func TestParseFeatureTaskFileValidation(t *testing.T) {
 			t.Errorf("ParseFeatureTaskFile(%q) = %+v, want nil", bad, got)
 		}
 	}
+
+	// Symlinked repoRoot still resolves its own odd/tasks/valid.md.
+	repoAlias := filepath.Join(t.TempDir(), "repo-alias")
+	if err := os.Symlink(repo, repoAlias); err != nil {
+		t.Fatal(err)
+	}
+	if ft := ParseFeatureTaskFile(repoAlias, "odd/tasks/valid.md"); ft == nil || ft.Feature != "valid" || ft.Done != 1 {
+		t.Fatalf("symlinked repoRoot ParseFeatureTaskFile failed: %+v", ft)
+	}
+
+	// Symlinked odd/tasks directory pointing outside the repo must be rejected.
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.md"), []byte("## Tasks\n- [x] T1 | Outside | done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoSymTasks := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoSymTasks, "odd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repoSymTasks, "odd", "tasks")); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseFeatureTaskFile(repoSymTasks, "odd/tasks/secret.md"); got != nil {
+		t.Fatalf("ParseFeatureTaskFile accepted symlinked odd/tasks outside repo: %+v", got)
+	}
+
+	// Symlinked odd directory pointing outside the repo must also be rejected.
+	outsideOdd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(outsideOdd, "tasks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideOdd, "tasks", "secret.md"), []byte("## Tasks\n- [x] T1 | OutsideOdd | done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoSymOdd := t.TempDir()
+	if err := os.Symlink(outsideOdd, filepath.Join(repoSymOdd, "odd")); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseFeatureTaskFile(repoSymOdd, "odd/tasks/secret.md"); got != nil {
+		t.Fatalf("ParseFeatureTaskFile accepted symlinked odd dir outside repo: %+v", got)
+	}
 }
 
 func TestWatchHotkeysViewAndSessionCycle(t *testing.T) {
@@ -479,11 +528,19 @@ func TestWatchHotkeysViewAndSessionCycle(t *testing.T) {
 		},
 	}
 
-	// 'v' toggles session -> project and resets scroll.
+	// 'v' toggles session -> project -> session and resets scroll.
 	view.ScrollOffset = 4
 	quit, refresh := applyWatchKey(&view, "v", 10)
 	if quit || !refresh || view.ViewMode != ViewProject || view.ScrollOffset != 0 {
 		t.Fatalf("v toggle failed: quit=%v refresh=%v view=%+v", quit, refresh, view)
+	}
+	quit, refresh = applyWatchKey(&view, "v", 10)
+	if quit || !refresh || view.ViewMode != ViewSession || view.ScrollOffset != 0 {
+		t.Fatalf("second v toggle failed: quit=%v refresh=%v view=%+v", quit, refresh, view)
+	}
+	quit, refresh = applyWatchKey(&view, "v", 10)
+	if quit || !refresh || view.ViewMode != ViewProject || view.ScrollOffset != 0 {
+		t.Fatalf("third v toggle failed: quit=%v refresh=%v view=%+v", quit, refresh, view)
 	}
 
 	// 's' from project switches to session view on newest session (s1).
@@ -502,6 +559,48 @@ func TestWatchHotkeysViewAndSessionCycle(t *testing.T) {
 	_, _ = applyWatchKey(&view, "s", 10)
 	if view.SessionID != "" {
 		t.Fatalf("expected empty SessionID to resume following --scope, got %q", view.SessionID)
+	}
+
+	// 1b. With --scope following the LAST session in view.Sessions (SessionID == ""),
+	// pressing 's' must wrap cleanly to Sessions[0] instead of no-oping.
+	viewScopeLast := ViewState{
+		Width:           50,
+		ViewMode:        ViewSession,
+		ScopeID:         "scope-watch-last",
+		ActiveSessionID: s2,
+		Sessions: []telemetry.SessionSummary{
+			{ConversationID: s1},
+			{ConversationID: s2},
+		},
+	}
+	_, _ = applyWatchKey(&viewScopeLast, "s", 10)
+	if viewScopeLast.SessionID != s1 {
+		t.Fatalf("expected 's' from last scoped session to wrap to %q, got %q", s1, viewScopeLast.SessionID)
+	}
+	_, _ = applyWatchKey(&viewScopeLast, "s", 10)
+	if viewScopeLast.SessionID != s2 {
+		t.Fatalf("expected second 's' to advance to %q, got %q", s2, viewScopeLast.SessionID)
+	}
+	_, _ = applyWatchKey(&viewScopeLast, "s", 10)
+	if viewScopeLast.SessionID != "" {
+		t.Fatalf("expected third 's' to clear manual pin back to scope, got %q", viewScopeLast.SessionID)
+	}
+
+	// 1c. With --scope and single session, pressing 's' toggles manual pin cleanly.
+	viewScopeSingle := ViewState{
+		Width:           50,
+		ViewMode:        ViewSession,
+		ScopeID:         "scope-watch-single",
+		ActiveSessionID: s1,
+		Sessions:        []telemetry.SessionSummary{{ConversationID: s1}},
+	}
+	_, _ = applyWatchKey(&viewScopeSingle, "s", 10)
+	if viewScopeSingle.SessionID != s1 {
+		t.Fatalf("expected 's' on single scoped session to pin %q, got %q", s1, viewScopeSingle.SessionID)
+	}
+	_, _ = applyWatchKey(&viewScopeSingle, "s", 10)
+	if viewScopeSingle.SessionID != "" {
+		t.Fatalf("expected second 's' on single scoped session to clear pin, got %q", viewScopeSingle.SessionID)
 	}
 
 	// 2. Without --scope: 's' wraps around s1 -> s2 -> s1.
@@ -622,5 +721,188 @@ func TestStartScopeInitCleanupAndIDFormat(t *testing.T) {
 	}
 	if _, err := telemetry.ResolveScope(scopeKeep); err != nil {
 		t.Fatalf("expected --keep-sidebar to preserve scope file, got err=%v", err)
+	}
+}
+
+func TestRunSplitCLI_RejectsUnsafeFlagsAndIgnoresUnsafeEnv(t *testing.T) {
+	dir := t.TempDir()
+
+	origExec := splitExecFn
+	origSelf := splitExecutableFn
+	t.Cleanup(func() {
+		splitExecFn = origExec
+		splitExecutableFn = origSelf
+	})
+	splitExecutableFn = func() (string, error) { return "/opt/bin/gentle-odd", nil }
+
+	execCalled := false
+	var gotArgs []string
+	splitExecFn = func(name string, args ...string) ([]byte, error) {
+		execCalled = true
+		gotArgs = append([]string(nil), args...)
+		return nil, nil
+	}
+
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,1,0")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
+	t.Setenv("TERM_PROGRAM", "")
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+
+	badIDs := []string{
+		"-evil",
+		"--option",
+		"bad\nid",
+		"bad\rid",
+		"bad\x00id",
+		"bad\x7fid",
+		"bad id",
+		"bad\tid",
+		"bad;rm",
+		"bad$(id)",
+		"bad`id`",
+		"bad'quote'",
+		`bad"quote"`,
+		"bad&bg",
+		"bad|pipe",
+	}
+
+	for _, bad := range badIDs {
+		for _, flagName := range []string{"--scope", "--session"} {
+			execCalled = false
+			var out bytes.Buffer
+			err := RunSplitCLI([]string{"--cwd", dir, flagName, bad, "--no-color"}, &out)
+			if err == nil {
+				t.Errorf("RunSplitCLI(%s %q) succeeded, want error", flagName, bad)
+			}
+			if execCalled {
+				t.Errorf("RunSplitCLI(%s %q) invoked splitExecFn despite invalid flag", flagName, bad)
+			}
+		}
+	}
+
+	// Unsafe env values are ignored cleanly without failing or embedding tokens.
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "-evil")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "bad\nsession")
+	var out bytes.Buffer
+	if err := RunSplitCLI([]string{"--cwd", dir, "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI with unsafe env failed: %v", err)
+	}
+	for _, arg := range gotArgs {
+		if arg == "--scope" || arg == "--session" || arg == "-evil" || strings.Contains(arg, "bad\nsession") {
+			t.Fatalf("unsafe env token leaked into tmux args: %#v", gotArgs)
+		}
+	}
+
+	// Unsafe GENTLE_ODD_SESSION_SCOPE falls back to safe ANTIGRAVITY_CONVERSATION_ID.
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "scope;evil")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-safe-123")
+	out.Reset()
+	gotArgs = nil
+	if err := RunSplitCLI([]string{"--cwd", dir, "--no-color"}, &out); err != nil {
+		t.Fatalf("RunSplitCLI fallback with unsafe scope env failed: %v", err)
+	}
+	joined := strings.Join(gotArgs, " ")
+	if !strings.Contains(joined, "--session conv-safe-123") || strings.Contains(joined, "--scope") {
+		t.Fatalf("expected safe --session fallback without --scope, got %#v", gotArgs)
+	}
+
+	// Direct target builders also strip unsafe scope/session tokens.
+	unsafeTarget := sidebarTarget{ScopeID: "-evil", SessionID: "bad\nid;rm"}
+	cmdStr := buildSidebarCommand("/opt/bin/gentle-odd", dir, true, 50, unsafeTarget)
+	if strings.Contains(cmdStr, "--scope") || strings.Contains(cmdStr, "--session") || strings.Contains(cmdStr, "-evil") || strings.Contains(cmdStr, "bad") {
+		t.Fatalf("buildSidebarCommand leaked unsafe target: %q", cmdStr)
+	}
+	argv := buildSidebarArgv("/opt/bin/gentle-odd", dir, true, 50, unsafeTarget)
+	for _, a := range argv {
+		if a == "--scope" || a == "--session" || a == "-evil" || strings.Contains(a, "bad") {
+			t.Fatalf("buildSidebarArgv leaked unsafe target: %#v", argv)
+		}
+	}
+	gotArgs = nil
+	if _, err := openTmuxSplit(dir, "/opt/bin/gentle-odd", 50, false, unsafeTarget); err != nil {
+		t.Fatalf("openTmuxSplit failed: %v", err)
+	}
+	for _, a := range gotArgs {
+		if a == "--scope" || a == "--session" || a == "-evil" || strings.Contains(a, "bad") {
+			t.Fatalf("openTmuxSplit leaked unsafe target: %#v", gotArgs)
+		}
+	}
+}
+
+func TestStartNoSidebarStripsInheritedScopeEnv(t *testing.T) {
+	isolatePerSessionEnv(t)
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "child-env.txt")
+	scriptPath := filepath.Join(dir, "fake-agy-env")
+	script := "#!/bin/sh\nenv > " + shellQuote(envFile) + "\nexit 0\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GENTLE_ODD_AGY_BIN", scriptPath)
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "parent-window-scope-1234")
+	t.Setenv("TMUX", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
+	t.Setenv("TERM_PROGRAM", "")
+
+	var out, errOut bytes.Buffer
+	if err := RunStartCLI([]string{"--cwd", dir, "--no-sidebar"}, &out, &errOut); err != nil {
+		t.Fatalf("RunStartCLI --no-sidebar failed: %v", err)
+	}
+	data, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, telemetry.EnvSessionScope+"=") {
+			t.Fatalf("expected %s to be stripped on start --no-sidebar, got %q", telemetry.EnvSessionScope, line)
+		}
+	}
+}
+
+func TestRunStartCLI_InitScopeErrorWarnsToStderr(t *testing.T) {
+	isolatePerSessionEnv(t)
+	repo := t.TempDir()
+
+	// Point GENTLE_ODD_STATE_DIR at a regular file so InitScope cannot create live/scopes/.
+	blockingFile := filepath.Join(t.TempDir(), "state-as-file")
+	if err := os.WriteFile(blockingFile, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_STATE_DIR", blockingFile)
+	t.Setenv("TMUX", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
+	t.Setenv("TERM_PROGRAM", "Apple_Terminal")
+
+	origGOOS := splitGOOSFn
+	origAgy := startRunAgyFn
+	origScope := startNewScopeIDFn
+	t.Cleanup(func() {
+		splitGOOSFn = origGOOS
+		startRunAgyFn = origAgy
+		startNewScopeIDFn = origScope
+	})
+	splitGOOSFn = func() string { return "darwin" }
+	startNewScopeIDFn = func() string { return "scope-err-warn-1" }
+
+	agyRan := false
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
+		agyRan = true
+		return nil
+	}
+
+	var out, errOut bytes.Buffer
+	if err := RunStartCLI([]string{"--cwd", repo}, &out, &errOut); err != nil {
+		t.Fatalf("RunStartCLI should not block on InitScope error, got: %v", err)
+	}
+	if !agyRan {
+		t.Fatal("expected agy to still run when InitScope fails")
+	}
+	if !strings.Contains(errOut.String(), "warning:") || !strings.Contains(strings.ToLower(errOut.String()), "scope") {
+		t.Fatalf("expected scope initialization warning on stderr, got %q", errOut.String())
 	}
 }
