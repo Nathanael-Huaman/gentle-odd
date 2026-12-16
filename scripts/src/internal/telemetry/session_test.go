@@ -442,31 +442,29 @@ func TestListRepoSessionsOrderingAndPruning(t *testing.T) {
 		}
 	}
 
-	// Create 52 sessions: newest 50 must be retained even if older than 7d,
-	// while sessions beyond 50 and >7d old must be pruned.
-	for i := 0; i < 51; i++ {
+	// Create 52 sessions all >7d old: newest 50 (including tie-break) must be retained
+	// even though >7d old, while sessions beyond 50 and >7d old must be pruned.
+	oldBase := now.Add(-8 * 24 * time.Hour)
+	for i := 0; i < 49; i++ {
 		sid := fmt.Sprintf("sess-%02d", i)
-		ts := now.Add(-time.Duration(i+1) * time.Minute)
-		if i == 50 {
-			ts = now.Add(-8 * 24 * time.Hour)
-		}
+		ts := oldBase.Add(-time.Duration(i+1) * time.Minute)
 		writeSessionFixture(sid, ts, int64(100+i), i == 0)
 	}
-	// Tie-break session with identical timestamp to sess-01.
-	tieTS := now.Add(-2 * time.Minute)
+	// Tie-break session with identical timestamp to sess-01 (both >7d old).
+	tieTS := oldBase.Add(-2 * time.Minute)
 	writeSessionFixture("sess-01a", tieTS, 50, false)
-	// Write a very old (>7d) session that becomes index >= 50.
-	writeSessionFixture("sess-stale-old", now.Add(-10*24*time.Hour), 10, false)
-
 	// Align sess-01 timestamp exactly with sess-01a.
 	writeSessionFixture("sess-01", tieTS, 101, false)
+	// Write two overflow >7d sessions at index >= 50 that must be pruned.
+	writeSessionFixture("sess-50", now.Add(-9*24*time.Hour), 20, false)
+	writeSessionFixture("sess-stale-old", now.Add(-10*24*time.Hour), 10, false)
 
 	list, err := ListRepoSessions(repo)
 	if err != nil {
 		t.Fatalf("ListRepoSessions failed: %v", err)
 	}
-	if len(list) != 51 {
-		t.Fatalf("expected 51 retained sessions (50 newest + tie, 2 >7d beyond top 50 pruned), got %d", len(list))
+	if len(list) != 50 {
+		t.Fatalf("expected 50 retained >7d sessions (top 50 kept, 2 overflow >7d pruned), got %d", len(list))
 	}
 	if list[0].ConversationID != "sess-00" || list[0].ActiveJobs != 1 || list[0].TotalTokens != 100 {
 		t.Errorf("unexpected first session summary: %+v", list[0])
@@ -474,8 +472,13 @@ func TestListRepoSessionsOrderingAndPruning(t *testing.T) {
 	if list[1].ConversationID != "sess-01" || list[2].ConversationID != "sess-01a" {
 		t.Errorf("unexpected tie-break order: [1]=%q [2]=%q", list[1].ConversationID, list[2].ConversationID)
 	}
-	if _, err := os.Stat(SessionStatePath(repo, "sess-stale-old")); !os.IsNotExist(err) {
-		t.Errorf("expected sess-stale-old to be pruned, stat err=%v", err)
+	if list[49].ConversationID != "sess-48" {
+		t.Errorf("expected oldest retained top-50 session sess-48, got %q", list[49].ConversationID)
+	}
+	for _, pruned := range []string{"sess-50", "sess-stale-old"} {
+		if _, err := os.Stat(SessionStatePath(repo, pruned)); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be pruned, stat err=%v", pruned, err)
+		}
 	}
 }
 
@@ -1172,5 +1175,295 @@ func TestListRepoSessionsPruneTOCTOUAndConcurrency(t *testing.T) {
 
 	if _, err := LoadSessionState(repo, "sess-zzz-resumed"); err != nil {
 		t.Fatalf("LoadSessionState after concurrent stress failed: %v", err)
+	}
+}
+
+func TestScopeValidationRejectsEmptyAndPreservesBinding(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	scopeID := "scope-valid-01"
+
+	// InitScope, ResolveScope, RemoveScope reject empty/whitespace scopeID and empty repoRoot.
+	for _, badScope := range []string{"", "   ", "\t\n"} {
+		if err := InitScope(badScope, repo); err == nil {
+			t.Errorf("InitScope(%q, repo) expected error, got nil", badScope)
+		}
+		if err := BindScope(badScope, repo, "conv-1234"); err == nil {
+			t.Errorf("BindScope(%q, repo, conv) expected error, got nil", badScope)
+		}
+		if _, err := ResolveScope(badScope); err == nil {
+			t.Errorf("ResolveScope(%q) expected error, got nil", badScope)
+		}
+		if err := RemoveScope(badScope); err == nil {
+			t.Errorf("RemoveScope(%q) expected error, got nil", badScope)
+		}
+	}
+	for _, badRepo := range []string{"", "   "} {
+		if err := InitScope("scope-no-repo", badRepo); err == nil {
+			t.Errorf("InitScope(scope, %q) expected error, got nil", badRepo)
+		}
+		if _, err := os.Stat(ScopePath("scope-no-repo")); !os.IsNotExist(err) {
+			t.Errorf("InitScope with empty repo created scope file: %v", err)
+		}
+		if err := BindScope("scope-no-repo", badRepo, "conv-1234"); err == nil {
+			t.Errorf("BindScope(scope, %q, conv) expected error, got nil", badRepo)
+		}
+		if _, err := os.Stat(ScopePath("scope-no-repo")); !os.IsNotExist(err) {
+			t.Errorf("BindScope with empty repo created scope file: %v", err)
+		}
+	}
+
+	// BindScope rejects empty/whitespace/control conversationID on a fresh scope without creating file.
+	for _, badConv := range []string{"", "   ", "\t", "conv\x00bad", "conv\x1b[31m"} {
+		if err := BindScope("scope-fresh-reject", repo, badConv); err == nil {
+			t.Errorf("BindScope(fresh, %q) expected error, got nil", badConv)
+		}
+		if _, err := os.Stat(ScopePath("scope-fresh-reject")); !os.IsNotExist(err) {
+			t.Errorf("BindScope(%q) must not create scope file, stat err=%v", badConv, err)
+		}
+	}
+
+	// Establish valid binding, then verify invalid BindScope calls leave prior binding intact.
+	if err := BindScope(scopeID, repo, "conv-existing-1234"); err != nil {
+		t.Fatalf("BindScope valid failed: %v", err)
+	}
+	for _, badConv := range []string{"", "   ", "conv\x1b", "conv\x7f"} {
+		if err := BindScope(scopeID, repo, badConv); err == nil {
+			t.Errorf("BindScope(existing, %q) expected error, got nil", badConv)
+		}
+	}
+	if err := BindScope(scopeID, "", "conv-other"); err == nil {
+		t.Errorf("BindScope(existing, empty repo) expected error, got nil")
+	}
+
+	b, err := ResolveScope(scopeID)
+	if err != nil {
+		t.Fatalf("ResolveScope failed after rejected binds: %v", err)
+	}
+	if b.ConversationID != "conv-existing-1234" || b.RepoRoot != CanonicalRepoRoot(repo) {
+		t.Fatalf("rejected BindScope mutated existing binding: %+v", b)
+	}
+}
+
+func TestSafeStorageKeyCaseDistinct(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+
+	lowerKey := safeStorageKey("conv-a")
+	upperKey := safeStorageKey("conv-A")
+	if lowerKey != "conv-a" {
+		t.Fatalf("safeStorageKey(conv-a) = %q, want conv-a", lowerKey)
+	}
+	if upperKey == "conv-A" || upperKey == lowerKey {
+		t.Fatalf("safeStorageKey(conv-A) = %q collided with conv-a (%q)", upperKey, lowerKey)
+	}
+	if !strings.HasPrefix(upperKey, "key-") || len(upperKey) != len("key-")+32 {
+		t.Fatalf("safeStorageKey(conv-A) = %q, want key-<32hex>", upperKey)
+	}
+
+	if err := UpdateSessionForSession(repo, "conv-a", func(s *SessionInfo, _ time.Time) {
+		s.ActiveModel = "model-lower"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSessionForSession(repo, "conv-A", func(s *SessionInfo, _ time.Time) {
+		s.ActiveModel = "model-upper"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stLower, err := LoadSessionState(repo, "conv-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stUpper, err := LoadSessionState(repo, "conv-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stLower.Session.ActiveModel != "model-lower" || stUpper.Session.ActiveModel != "model-upper" {
+		t.Fatalf("case-distinct sessions collided: lower=%+v upper=%+v", stLower.Session, stUpper.Session)
+	}
+}
+
+func TestSyncAllRepoSessionTranscriptsStorageKeyStability(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convID := "12345678-1111-2222-3333-444444444444"
+	writeTranscriptLines(t, brainTranscriptPath(brain, convID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":123,"output_tokens":45}`,
+	)
+
+	// Persist state under a storage key distinct from ConversationID.
+	aliasPath := filepath.Join(SessionsDir(repo), "alias-storage-key.json")
+	st := newRepoLiveState(CanonicalRepoRoot(repo))
+	st.UpdatedAt = time.Now().UTC().Add(-time.Minute)
+	st.Session.ConversationID = convID
+	st.Session.UpdatedAt = st.UpdatedAt
+	if err := writeJSONAtomic(aliasPath, st); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SyncAllRepoSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncAllRepoSessionTranscripts failed: %v", err)
+	}
+
+	// Phantom file at SessionStatePath(repo, convID) must NOT be created.
+	phantomPath := SessionStatePath(repo, convID)
+	if _, err := os.Stat(phantomPath); !os.IsNotExist(err) {
+		t.Fatalf("SyncAllRepoSessionTranscripts created phantom session file at %q (err=%v)", phantomPath, err)
+	}
+
+	updated, err := readRepoStateUnlocked(aliasPath, CanonicalRepoRoot(repo))
+	if err != nil {
+		t.Fatalf("read updated alias state failed: %v", err)
+	}
+	if updated.Models["gemini-4-neon-high"].Usage.InputTokens != 123 {
+		t.Fatalf("expected alias file at %q to be synced, got models=%+v", aliasPath, updated.Models)
+	}
+}
+
+func TestRecordSessionTaskFileRejectsAllASCIIControlChars(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	sid := "sess-ctrl-01"
+
+	if err := RecordSessionTaskFile(repo, sid, "odd/tasks/good.md"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		"odd/tasks/esc\x1b[31m.md",
+		"odd/tasks/bel\x07.md",
+		"odd/tasks/del\x7f.md",
+		"\x1bodd/tasks/good.md",
+		"odd/tasks/tab\t.md",
+	} {
+		if err := RecordSessionTaskFile(repo, sid, bad); err == nil {
+			t.Errorf("RecordSessionTaskFile(%q) expected error for control char, got nil", bad)
+		}
+	}
+	st, err := LoadSessionState(repo, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.TaskFile != "odd/tasks/good.md" {
+		t.Fatalf("rejected control-char path mutated TaskFile to %q", st.Session.TaskFile)
+	}
+}
+
+func TestSymlinkAndOversizedFileRejection(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	outside := t.TempDir()
+
+	// Seed external JSON targets that symlinks attempt to read.
+	secretScope := filepath.Join(outside, "secret-scope.json")
+	if err := os.WriteFile(secretScope, []byte(`{"scope_id":"scope-sym","repo_root":"`+CanonicalRepoRoot(repo)+`","conversation_id":"conv-secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureLiveDir(ScopesDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretScope, ScopePath("scope-sym")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveScope("scope-sym"); err == nil {
+		t.Fatalf("ResolveScope must reject symlinked scope file")
+	}
+	if conv, found := ResolveScopeConversation("scope-sym", repo); found || conv != "" {
+		t.Fatalf("ResolveScopeConversation must reject symlink, got (%q, %v)", conv, found)
+	}
+
+	secretSession := filepath.Join(outside, "secret-session.json")
+	secretState := newRepoLiveState(CanonicalRepoRoot(repo))
+	secretState.UpdatedAt = time.Now().UTC()
+	secretState.Session.ConversationID = "conv-secret-session"
+	secretState.Models["secret-model"] = ModelUsageEntry{Model: "secret-model", Runs: 1, Usage: TokenUsage{TotalTokens: 999}}
+	rawSecret, _ := json.Marshal(secretState)
+	if err := os.WriteFile(secretSession, rawSecret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ensureLiveDir(SessionsDir(repo)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretSession, SessionStatePath(repo, "sess-sym")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretSession, RepoStatePath(repo)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadSessionState(repo, "sess-sym"); err == nil {
+		t.Fatalf("LoadSessionState must reject symlinked session file")
+	}
+	sessions, err := ListRepoSessions(repo)
+	if err != nil {
+		t.Fatalf("ListRepoSessions failed: %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("ListRepoSessions must ignore symlinked session files, got %+v", sessions)
+	}
+	agg, err := LoadProjectAggregateState(repo)
+	if err != nil {
+		t.Fatalf("LoadProjectAggregateState failed: %v", err)
+	}
+	if _, leaked := agg.Models["secret-model"]; leaked || len(agg.Models) != 0 {
+		t.Fatalf("LoadProjectAggregateState leaked data from symlinked files: %+v", agg.Models)
+	}
+
+	// Oversized (>4 MiB) session file must be rejected cleanly.
+	bigPath := SessionStatePath(repo, "sess-oversized")
+	f, err := os.OpenFile(bigPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxLiveStateFileBytes + 1024); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := LoadSessionState(repo, "sess-oversized"); err == nil {
+		t.Fatalf("LoadSessionState must reject oversized session file")
+	}
+}
+
+func TestLoadProjectAggregateStateIncludesLegacyWithEmptyConversationID(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	now := time.Now().UTC()
+
+	s1 := newRepoLiveState(CanonicalRepoRoot(repo))
+	s1.UpdatedAt = now.Add(-2 * time.Minute)
+	s1.Session = SessionInfo{ConversationID: "conv-1", State: "working", ContextPct: 30, UpdatedAt: s1.UpdatedAt}
+	s1.Models["gemini-4-neon-high"] = ModelUsageEntry{
+		Model: "gemini-4-neon-high", Runs: 1, Usage: TokenUsage{InputTokens: 100, TotalTokens: 100}, LastUsedAt: s1.UpdatedAt,
+	}
+	if err := writeJSONAtomic(SessionStatePath(repo, "conv-1"), s1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy state has empty ConversationID, non-empty Models & Jobs -> MUST be included.
+	legacy := newRepoLiveState(CanonicalRepoRoot(repo))
+	legacy.UpdatedAt = now.Add(-10 * time.Minute)
+	legacy.Session = SessionInfo{ConversationID: "", State: "idle", ContextPct: -1, UpdatedAt: legacy.UpdatedAt}
+	legacy.Models["gemini-4-flash"] = ModelUsageEntry{
+		Model: "gemini-4-flash", Runs: 2, Usage: TokenUsage{InputTokens: 200, TotalTokens: 200}, LastUsedAt: legacy.UpdatedAt,
+	}
+	legacy.Jobs = []JobEntry{{ID: "j-legacy", Label: "lint", Status: "done", StartedAt: legacy.UpdatedAt, EndedAt: &legacy.UpdatedAt}}
+	if err := writeJSONAtomic(RepoStatePath(repo), legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	agg, err := LoadProjectAggregateState(repo)
+	if err != nil {
+		t.Fatalf("LoadProjectAggregateState failed: %v", err)
+	}
+	if m := agg.Models["gemini-4-flash"]; m.Runs != 2 || m.Usage.TotalTokens != 200 {
+		t.Fatalf("expected legacy state with empty ConversationID to be included, got %+v", agg.Models)
+	}
+	if len(agg.Jobs) != 1 || agg.Jobs[0].ID != "j-legacy" {
+		t.Fatalf("expected legacy job j-legacy to be included, got %+v", agg.Jobs)
+	}
+	if agg.Session.ConversationID != "conv-1" {
+		t.Fatalf("expected newest session conv-1 in agg.Session, got %+v", agg.Session)
 	}
 }

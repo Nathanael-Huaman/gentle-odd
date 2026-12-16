@@ -13,7 +13,7 @@ import (
 )
 
 func readScopeBindingUnlocked(path string) (*ScopeBinding, error) {
-	data, err := os.ReadFile(path)
+	data, _, err := readRegularFileBounded(path, maxLiveStateFileBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -25,11 +25,14 @@ func readScopeBindingUnlocked(path string) (*ScopeBinding, error) {
 }
 
 func isScopeFileStale(path string, now time.Time) (bool, bool) {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, false
 		}
+		return false, true
+	}
+	if !info.Mode().IsRegular() {
 		return false, true
 	}
 	b, readErr := readScopeBindingUnlocked(path)
@@ -57,8 +60,12 @@ func pruneStaleScopes(now time.Time, skipPath string) {
 		if full == skipPath {
 			continue
 		}
+		info, lstatErr := os.Lstat(full)
+		if lstatErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
 		stale := false
-		if info, err := entry.Info(); err == nil && now.Sub(info.ModTime()) > staleScopeTTL {
+		if now.Sub(info.ModTime()) > staleScopeTTL {
 			stale = true
 		} else if b, err := readScopeBindingUnlocked(full); err == nil && !b.UpdatedAt.IsZero() && now.Sub(b.UpdatedAt) > staleScopeTTL {
 			stale = true
@@ -88,6 +95,9 @@ func InitScope(scopeID, repoRoot string) error {
 	if sid == "" {
 		return fmt.Errorf("empty scope ID")
 	}
+	if strings.TrimSpace(repoRoot) == "" {
+		return fmt.Errorf("empty repo root")
+	}
 	canon := CanonicalRepoRoot(repoRoot)
 	path := ScopePath(sid)
 	err := withFileLock(path, func() error {
@@ -115,9 +125,15 @@ func BindScope(scopeID, repoRoot, conversationID string) error {
 	if sid == "" {
 		return fmt.Errorf("empty scope ID")
 	}
-	convID := strings.TrimSpace(conversationID)
-	if strings.ContainsAny(convID, "\x00\r\n") {
+	if strings.TrimSpace(repoRoot) == "" {
+		return fmt.Errorf("empty repo root")
+	}
+	if containsASCIIControl(conversationID) {
 		return fmt.Errorf("conversation ID contains control characters")
+	}
+	convID := strings.TrimSpace(conversationID)
+	if convID == "" {
+		return fmt.Errorf("empty conversation ID")
 	}
 	canon := CanonicalRepoRoot(repoRoot)
 	path := ScopePath(sid)
@@ -140,7 +156,7 @@ func BindScope(scopeID, repoRoot, conversationID string) error {
 func ResolveScope(scopeID string) (*ScopeBinding, error) {
 	sid := strings.TrimSpace(scopeID)
 	if sid == "" {
-		return nil, os.ErrNotExist
+		return nil, fmt.Errorf("empty scope ID: %w", os.ErrNotExist)
 	}
 	return readScopeBindingUnlocked(ScopePath(sid))
 }
@@ -148,6 +164,9 @@ func ResolveScope(scopeID string) (*ScopeBinding, error) {
 // ResolveScopeConversation returns (binding.ConversationID, true) when scopeID exists and
 // matches CanonicalRepoRoot(repoRoot) (if binding.RepoRoot is non-empty).
 func ResolveScopeConversation(scopeID, repoRoot string) (convID string, found bool) {
+	if strings.TrimSpace(scopeID) == "" || strings.TrimSpace(repoRoot) == "" {
+		return "", false
+	}
 	binding, err := ResolveScope(scopeID)
 	if err != nil || binding == nil {
 		return "", false
@@ -164,7 +183,7 @@ func ResolveScopeConversation(scopeID, repoRoot string) (convID string, found bo
 func RemoveScope(scopeID string) error {
 	sid := strings.TrimSpace(scopeID)
 	if sid == "" {
-		return nil
+		return fmt.Errorf("empty scope ID")
 	}
 	path := ScopePath(sid)
 	return withFileLock(path, func() error {
@@ -231,7 +250,7 @@ func readRepoSessionFiles(canonRoot string) ([]loadedSessionFile, error) {
 			continue
 		}
 		full := filepath.Join(dir, name)
-		data, err := os.ReadFile(full)
+		data, info, err := readRegularFileBounded(full, maxLiveStateFileBytes)
 		if err != nil {
 			continue
 		}
@@ -243,7 +262,6 @@ func readRepoSessionFiles(canonRoot string) ([]loadedSessionFile, error) {
 		if strings.TrimSpace(norm.Session.ConversationID) == "" {
 			continue
 		}
-		info, _ := entry.Info()
 		loaded = append(loaded, loadedSessionFile{
 			path:      full,
 			state:     norm,
@@ -270,16 +288,13 @@ func hasActiveSessionWork(st *RepoLiveState) bool {
 	return false
 }
 
-// ListRepoSessions lists valid session files in SessionsDir(repoRoot) sorted by UpdatedAt desc
-// (tie-break ConversationID asc), pruning stale files (>7 days old beyond the newest 50 sessions).
-func ListRepoSessions(repoRoot string) ([]SessionSummary, error) {
-	canon := CanonicalRepoRoot(repoRoot)
+func listAndPruneRepoSessionFiles(canon string) ([]loadedSessionFile, error) {
 	loaded, err := readRepoSessionFiles(canon)
 	if err != nil {
 		return nil, err
 	}
 	if len(loaded) == 0 {
-		return []SessionSummary{}, nil
+		return nil, nil
 	}
 
 	now := time.Now().UTC()
@@ -290,18 +305,22 @@ func ListRepoSessions(repoRoot string) ([]SessionSummary, error) {
 		return loaded[i].state.Session.ConversationID < loaded[j].state.Session.ConversationID
 	})
 
-	summaries := make([]SessionSummary, 0, len(loaded))
+	kept := make([]loadedSessionFile, 0, len(loaded))
 	for idx, item := range loaded {
 		if idx >= maxRetainedSessions && !item.updatedAt.IsZero() && now.Sub(item.updatedAt) > staleSessionTTL {
 			removedOrMissing := false
 			_ = withFileLock(item.path, func() error {
-				info, statErr := os.Stat(item.path)
+				info, statErr := os.Lstat(item.path)
 				if statErr != nil {
 					if errors.Is(statErr, os.ErrNotExist) {
 						removedOrMissing = true
 						return nil
 					}
 					return statErr
+				}
+				if !info.Mode().IsRegular() {
+					removedOrMissing = true
+					return nil
 				}
 				freshState, readErr := readRepoStateUnlocked(item.path, canon)
 				freshUpdatedAt := item.updatedAt
@@ -338,10 +357,30 @@ func ListRepoSessions(repoRoot string) ([]SessionSummary, error) {
 				continue
 			}
 		}
+		kept = append(kept, item)
+	}
+	return kept, nil
+}
+
+// ListRepoSessions lists valid session files in SessionsDir(repoRoot) sorted by UpdatedAt desc
+// (tie-break ConversationID asc), pruning stale files (>7 days old beyond the newest 50 sessions).
+func ListRepoSessions(repoRoot string) ([]SessionSummary, error) {
+	canon := CanonicalRepoRoot(repoRoot)
+	loaded, err := listAndPruneRepoSessionFiles(canon)
+	if err != nil {
+		return nil, err
+	}
+	if len(loaded) == 0 {
+		return []SessionSummary{}, nil
+	}
+
+	now := time.Now().UTC()
+	summaries := make([]SessionSummary, 0, len(loaded))
+	for _, item := range loaded {
 		item.state.Prune(now)
 		activeJobs := 0
 		for _, j := range item.state.Jobs {
-			if j.Status == "running" || j.Status == "bg" {
+			if isActiveJobStatus(j.Status) {
 				activeJobs++
 			}
 		}
@@ -460,13 +499,12 @@ func LoadProjectAggregateState(repoRoot string) (*RepoLiveState, error) {
 	}
 
 	legacyPath := RepoStatePath(canon)
-	if data, readErr := os.ReadFile(legacyPath); readErr == nil {
+	if data, info, readErr := readRegularFileBounded(legacyPath, maxLiveStateFileBytes); readErr == nil {
 		var legacySt RepoLiveState
 		if json.Unmarshal(data, &legacySt) == nil {
 			normLegacy := normalizeRepoLiveState(&legacySt, canon)
 			legacyCID := strings.TrimSpace(normLegacy.Session.ConversationID)
 			if legacyStateHasData(normLegacy) && (legacyCID == "" || !seenConvIDs[legacyCID]) {
-				info, _ := os.Stat(legacyPath)
 				loaded = append(loaded, loadedSessionFile{
 					path:      legacyPath,
 					state:     normLegacy,
@@ -541,27 +579,29 @@ func LoadProjectAggregateState(repoRoot string) (*RepoLiveState, error) {
 // SyncAllRepoSessionTranscripts syncs up to the 16 most recently updated session files
 // (updated within 24h) plus legacy repo state if present.
 func SyncAllRepoSessionTranscripts(repoRoot string) error {
-	sessions, err := ListRepoSessions(repoRoot)
+	canon := CanonicalRepoRoot(repoRoot)
+	loaded, err := listAndPruneRepoSessionFiles(canon)
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC()
 	var firstErr error
 	synced := 0
-	for _, s := range sessions {
+	for _, item := range loaded {
 		if synced >= maxSyncSessions {
 			break
 		}
-		if s.UpdatedAt.IsZero() || now.Sub(s.UpdatedAt) > syncSessionTTL {
+		if item.updatedAt.IsZero() || now.Sub(item.updatedAt) > syncSessionTTL {
 			continue
 		}
 		synced++
-		if err := SyncSessionTranscriptsForSession(repoRoot, s.ConversationID); err != nil && firstErr == nil {
+		if err := syncSessionTranscriptsAtPath(canon, item.path); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	if _, err := os.Stat(RepoStatePath(repoRoot)); err == nil {
-		if err := SyncSessionTranscriptsForSession(repoRoot, ""); err != nil && firstErr == nil {
+	legacyPath := RepoStatePath(canon)
+	if info, err := os.Lstat(legacyPath); err == nil && info.Mode().IsRegular() {
+		if err := syncSessionTranscriptsAtPath(canon, legacyPath); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

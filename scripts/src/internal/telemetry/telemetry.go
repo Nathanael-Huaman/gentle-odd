@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -40,15 +41,16 @@ const (
 	maxSyncSessions      = 16
 	syncSessionTTL       = 24 * time.Hour
 
-	lockTimeout  = 2 * time.Second
-	quotaTimeout = 8 * time.Second
+	lockTimeout           = 2 * time.Second
+	quotaTimeout          = 8 * time.Second
+	maxLiveStateFileBytes = int64(4 * 1024 * 1024)
 )
 
 var (
 	pathMuMapMu      sync.Mutex
 	pathMuMap        = map[string]*sync.Mutex{}
 	idSeq            uint64
-	safeStorageKeyRe = regexp.MustCompile(`\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z`)
+	safeStorageKeyRe = regexp.MustCompile(`\A[a-z0-9][a-z0-9_-]{0,63}\z`)
 )
 
 // ActiveSessionIDFromEnv returns the trimmed ANTIGRAVITY_CONVERSATION_ID env var.
@@ -581,8 +583,55 @@ func writeJSONAtomic(targetPath string, v any) error {
 	return nil
 }
 
+func containsASCIIControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func readRegularFileBounded(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, info, fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, info, fmt.Errorf("%s exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, info, err
+	}
+	defer f.Close()
+
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, info, err
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return nil, info, fmt.Errorf("%s changed or is not a regular file", path)
+	}
+	if fInfo.Size() > maxBytes {
+		return nil, info, fmt.Errorf("%s exceeds maximum size of %d bytes", path, maxBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, info, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, info, fmt.Errorf("%s exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	return data, fInfo, nil
+}
+
 func readRepoStateUnlocked(path, canonRoot string) (*RepoLiveState, error) {
-	data, err := os.ReadFile(path)
+	data, _, err := readRegularFileBounded(path, maxLiveStateFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return newRepoLiveState(canonRoot), nil
@@ -628,11 +677,16 @@ func updateRepoState(repoRoot string, fn func(st *RepoLiveState, now time.Time))
 func updateStateForSession(repoRoot, sessionID string, fn func(st *RepoLiveState, now time.Time)) error {
 	canon := CanonicalRepoRoot(repoRoot)
 	targetPath, sid := statePathForSession(canon, sessionID)
+	return updateStateAtPath(canon, targetPath, sid, fn)
+}
+
+func updateStateAtPath(canonRoot, targetPath, fallbackSessionID string, fn func(st *RepoLiveState, now time.Time)) error {
+	sid := strings.TrimSpace(fallbackSessionID)
 	return withFileLock(targetPath, func() error {
-		st, err := readRepoStateUnlocked(targetPath, canon)
+		st, err := readRepoStateUnlocked(targetPath, canonRoot)
 		if err != nil {
 			// Recover cleanly from corrupt JSON by starting fresh rather than failing future writes.
-			st = newRepoLiveState(canon)
+			st = newRepoLiveState(canonRoot)
 		}
 		if sid != "" && strings.TrimSpace(st.Session.ConversationID) == "" {
 			st.Session.ConversationID = sid
@@ -694,7 +748,7 @@ func RecordStatuslineForSession(repoRoot, sessionID, model string, contextPct in
 }
 
 func validateRepoTaskRelPath(relPath string) (string, error) {
-	if strings.ContainsAny(relPath, "\x00\r\n") {
+	if containsASCIIControl(relPath) {
 		return "", fmt.Errorf("task path contains control characters")
 	}
 	trimmed := strings.TrimSpace(relPath)

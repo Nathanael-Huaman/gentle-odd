@@ -434,9 +434,24 @@ func SyncSessionTranscripts(repoRoot string) error {
 // SyncSessionTranscriptsForSession incrementally syncs PLANNER_RESPONSE token usage purely
 // within sessionID's state file (or legacy repo state when sessionID is empty).
 func SyncSessionTranscriptsForSession(repoRoot, sessionID string) error {
-	st, err := LoadSessionState(repoRoot, sessionID)
+	canon := CanonicalRepoRoot(repoRoot)
+	targetPath, sid := statePathForSession(canon, sessionID)
+	return syncSessionTranscriptsAtPathWithFallback(canon, targetPath, sid)
+}
+
+func syncSessionTranscriptsAtPath(repoRoot, statePath string) error {
+	canon := CanonicalRepoRoot(repoRoot)
+	return syncSessionTranscriptsAtPathWithFallback(canon, statePath, "")
+}
+
+func syncSessionTranscriptsAtPathWithFallback(canonRoot, statePath, fallbackSessionID string) error {
+	st, err := readRepoStateUnlocked(statePath, canonRoot)
 	if err != nil {
 		return err
+	}
+	sid := strings.TrimSpace(fallbackSessionID)
+	if sid != "" && strings.TrimSpace(st.Session.ConversationID) == "" {
+		st.Session.ConversationID = sid
 	}
 
 	queue, parentID := collectSyncCandidates(st)
@@ -556,7 +571,7 @@ func SyncSessionTranscriptsForSession(repoRoot, sessionID string) error {
 		return nil
 	}
 
-	return updateStateForSession(repoRoot, sessionID, func(live *RepoLiveState, now time.Time) {
+	return updateStateAtPath(canonRoot, statePath, sid, func(live *RepoLiveState, now time.Time) {
 		for _, sub := range discoveredSubagents {
 			cur, exists := live.TranscriptCursors[sub.convID]
 			if !exists {
