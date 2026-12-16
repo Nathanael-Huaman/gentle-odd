@@ -26,6 +26,8 @@ func clearRunnerChildAndOutputEnv(t *testing.T) {
 	t.Setenv(EnvTelemetryCwd, "")
 	t.Setenv(EnvAllowedSurfaces, "")
 	t.Setenv(EnvDepth, "")
+	t.Setenv(telemetry.EnvAntigravityConversationID, "")
+	t.Setenv(telemetry.EnvSessionScope, "")
 	t.Setenv("GENTLE_ODD_OUTPUT", "")
 	t.Setenv("GENTLE_ODD_COLOR", "")
 	t.Setenv("NO_COLOR", "")
@@ -2031,6 +2033,121 @@ func TestRunnerCLIPrettyUTF8TruncationEndToEnd(t *testing.T) {
 		if !strings.Contains(prettyOut, sample) {
 			t.Errorf("pretty output missing expected multi-byte UTF-8 token %q", sample)
 		}
+	}
+}
+
+func TestRunnerSessionAttributionAndStrippedChildScopeEnv(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+
+	parentSessionID := "conv-runner-parent-1111"
+	scopeID := "scope-runner-parent-1"
+	if err := telemetry.InitScope(scopeID, dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(telemetry.EnvAntigravityConversationID, parentSessionID)
+	t.Setenv(telemetry.EnvSessionScope, scopeID)
+
+	stubDir := t.TempDir()
+	envCaptureFile := filepath.Join(stubDir, "child-env.txt")
+	stub := filepath.Join(stubDir, "agy-session-check.sh")
+	script := `#!/bin/sh
+env >> "` + envCaptureFile + `"
+printf '%s\n' "---" >> "` + envCaptureFile + `"
+printf '{"status":"SUCCESS","response":"ok","usage":{"input_tokens":150,"output_tokens":50,"thinking_tokens":10,"cache_read_tokens":300,"total_tokens":510}}\n'
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	// 1. RunTask attributes agent + token usage strictly to parentSessionID and binds scope.
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "exp-sess",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Model:  "gemini-4-carbon-low",
+		Prompt: "scan",
+	})
+	if err != nil {
+		t.Fatalf("RunTask failed: %v res=%+v", err, res)
+	}
+
+	// Verify GENTLE_ODD_SESSION_SCOPE was completely stripped from child env.
+	envData, err := os.ReadFile(envCaptureFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(envData), "\n") {
+		if strings.HasPrefix(line, telemetry.EnvSessionScope+"=") {
+			t.Fatalf("child agy -p env must NOT contain %s, found %q", telemetry.EnvSessionScope, line)
+		}
+	}
+
+	// Legacy repo state must NOT exist when session ID is set.
+	if _, err := os.Stat(telemetry.RepoStatePath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("legacy RepoStatePath must not be written when %s is set; stat err=%v", telemetry.EnvAntigravityConversationID, err)
+	}
+
+	// Scope must be bound to parentSessionID.
+	if got, found := telemetry.ResolveScopeConversation(scopeID, dir); !found || got != parentSessionID {
+		t.Fatalf("ResolveScopeConversation = (%q, %v), want (%q, true)", got, found, parentSessionID)
+	}
+
+	// 2. RunParallel attributes parallel agents + model usage strictly to parentSessionID.
+	results, err := RunParallel(context.Background(), []TaskSpec{
+		{ID: "r1", Role: "review-risk", Cwd: dir, Model: "claude-opus-5-5-medium", Prompt: "audit"},
+		{ID: "r2", Role: "review-readability", Cwd: dir, Model: "gemini-4-neon-high", Prompt: "read"},
+	}, 2)
+	if err != nil || len(results) != 2 {
+		t.Fatalf("RunParallel failed: err=%v results=%+v", err, results)
+	}
+
+	// Re-verify stripped scope env across RunParallel children too.
+	envDataAfter, err := os.ReadFile(envCaptureFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(envDataAfter), "\n") {
+		if strings.HasPrefix(line, telemetry.EnvSessionScope+"=") {
+			t.Fatalf("RunParallel child agy -p env must NOT contain %s, found %q", telemetry.EnvSessionScope, line)
+		}
+	}
+
+	st, err := telemetry.LoadSessionState(dir, parentSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 3 {
+		t.Fatalf("expected 3 agents in session state, got %+v", st.Agents)
+	}
+	if m := st.Models["gemini-4-carbon-low"]; m.Runs != 1 || m.Usage.TotalTokens != 510 {
+		t.Errorf("unexpected gemini-4-carbon-low usage: %+v", m)
+	}
+	if m := st.Models["claude-opus-5-5-medium"]; m.Runs != 1 || m.Usage.TotalTokens != 510 {
+		t.Errorf("unexpected claude-opus-5-5-medium usage: %+v", m)
+	}
+	if m := st.Models["gemini-4-neon-high"]; m.Runs != 1 || m.Usage.TotalTokens != 510 {
+		t.Errorf("unexpected gemini-4-neon-high usage: %+v", m)
+	}
+
+	// 3. When ANTIGRAVITY_CONVERSATION_ID is empty, legacy repo state is preserved.
+	t.Setenv(telemetry.EnvAntigravityConversationID, "")
+	if _, err := RunTask(context.Background(), TaskSpec{
+		ID:     "exp-legacy",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Model:  "gemini-4-flash",
+		Prompt: "legacy scan",
+	}); err != nil {
+		t.Fatalf("legacy RunTask failed: %v", err)
+	}
+	leg, err := telemetry.LoadRepoState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leg.Agents) != 1 || leg.Models["gemini-4-flash"].Runs != 1 {
+		t.Fatalf("legacy repo state missing fallback agent/model usage: agents=%+v models=%+v", leg.Agents, leg.Models)
 	}
 }
 

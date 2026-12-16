@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"gentle-odd/internal/cliout"
@@ -23,8 +22,6 @@ import (
 	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/telemetry"
 )
-
-var agentTelemetrySeq uint64
 
 // Ported from Gentleman-Programming/gentle-shell lib/agents-runner.ts,
 // adapted to launch isolated `agy -p --model --effort --output-format json` children.
@@ -439,6 +436,18 @@ func resolveTelemetryRepoRoot(cwd, telemetryCwd, repoRootEnv string) string {
 	return cwd
 }
 
+func stripEnvPrefix(environ []string, key string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // RunTask executes a single bounded child agent with fallback chain support.
 func RunTask(ctx context.Context, spec TaskSpec) (RunResult, error) {
 	return runTask(ctx, spec, false)
@@ -513,7 +522,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	if spec.Role == "gentle-ai-verify" {
 		repoRootEnv = resolveVerifierRepoRoot(cwd)
 	}
-	childEnv := append(os.Environ(),
+	childEnv := append(stripEnvPrefix(os.Environ(), telemetry.EnvSessionScope),
 		EnvChild+"=1",
 		EnvRole+"="+spec.Role,
 		EnvRepoRoot+"="+repoRootEnv,
@@ -522,22 +531,22 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	)
 
 	telemetryRoot := resolveTelemetryRepoRoot(cwd, spec.TelemetryCwd, repoRootEnv)
-	agentRunID := fmt.Sprintf("%s-%d-%d", spec.Role, time.Now().UnixNano(), atomic.AddUint64(&agentTelemetrySeq, 1))
-	_ = telemetry.StartAgent(telemetryRoot, telemetry.AgentEntry{
-		ID:        agentRunID,
-		Role:      spec.Role,
-		Model:     resolved.Model,
-		Effort:    resolved.Effort,
-		Status:    "running",
-		StartedAt: time.Now().UTC(),
-	})
+	sessionID := telemetry.ActiveSessionIDFromEnv()
+	if scopeID := telemetry.ActiveScopeIDFromEnv(); scopeID != "" && sessionID != "" {
+		_ = telemetry.BindScope(scopeID, telemetryRoot, sessionID)
+	}
+	agentRunID, _ := telemetry.StartAgentForSession(telemetryRoot, sessionID, spec.Role, resolved.Model, resolved.Effort)
 	finishTelemetry := func(res RunResult, rawOutput string, runErr error) {
-		usage, _ := telemetry.ParseAgyUsageJSON([]byte(rawOutput))
+		usage, hasUsage := telemetry.ParseAgyUsageJSON([]byte(rawOutput))
+		var usagePtr *telemetry.TokenUsage
+		if hasUsage {
+			usagePtr = &usage
+		}
 		status := "done"
 		if runErr != nil || res.ExitCode != 0 {
 			status = "failed"
 		}
-		_ = telemetry.FinishAgentWithModel(telemetryRoot, agentRunID, res.Model, status, res.ExitCode, usage)
+		_ = telemetry.FinishAgentWithModelForSession(telemetryRoot, sessionID, agentRunID, status, res.Model, res.ExitCode, usagePtr)
 	}
 
 	var attempted []string

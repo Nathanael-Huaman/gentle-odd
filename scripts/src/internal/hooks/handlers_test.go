@@ -27,6 +27,8 @@ func clearChildEnv(t *testing.T) {
 	t.Setenv(runner.EnvRepoRoot, "")
 	t.Setenv(runner.EnvAllowedSurfaces, "")
 	t.Setenv(runner.EnvDepth, "")
+	t.Setenv(telemetry.EnvAntigravityConversationID, "")
+	t.Setenv(telemetry.EnvSessionScope, "")
 }
 
 func TestTempScratchShellPolicy(t *testing.T) {
@@ -2104,9 +2106,9 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 	repo := initHookRepo(t)
 
 	// 1. SessionStart sets idle + conversationId, preserving any existing ActiveModel/ContextPct.
-	_ = telemetry.RecordStatusline(repo, "gemini-4-hydrogen-high", 35)
+	_ = telemetry.RecordStatuslineForSession(repo, "conv-1", "gemini-4-hydrogen-high", 35, true)
 	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: "conv-1"})
-	st, err := telemetry.LoadRepoState(repo)
+	st, err := telemetry.LoadSessionState(repo, "conv-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2119,7 +2121,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 
 	// 2. PreInvocation sets working.
 	_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-1"}})
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, "conv-1")
 	if st.Session.State != "working" {
 		t.Fatalf("expected working state after PreInvocation, got %q", st.Session.State)
 	}
@@ -2135,7 +2137,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 	if preOut.Decision != "allow" {
 		t.Fatalf("expected allow, got %+v", preOut)
 	}
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, "conv-1")
 	if st.Session.LastTool != "run_command" {
 		t.Errorf("expected LastTool=run_command, got %q", st.Session.LastTool)
 	}
@@ -2147,7 +2149,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 		CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-1"},
 		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "go test ./..."}},
 	})
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, "conv-1")
 	if len(st.Jobs) != 1 || st.Jobs[0].Status != "done" || st.Jobs[0].ExitCode == nil || *st.Jobs[0].ExitCode != 0 {
 		t.Fatalf("expected job marked done with exit 0, got %+v", st.Jobs)
 	}
@@ -2164,7 +2166,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": skippedCmd}},
 		})
 	}
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, "conv-1")
 	if len(st.Jobs) != 1 {
 		t.Fatalf("expected agent/sidebar/statusline commands to be skipped from JOBS, got %+v", st.Jobs)
 	}
@@ -2188,7 +2190,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(postPayload), &cliOut); err != nil {
 		t.Fatalf("RunCLI post-tool-use failed: %v", err)
 	}
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, "conv-1")
 	if len(st.Jobs) != 2 || st.Jobs[1].Status != "bg" || st.Jobs[1].TaskID != "bg-task-99" || st.Jobs[1].LogPath != "/tmp/dev.log" {
 		t.Fatalf("expected bg job with extracted task id & log path, got %+v", st.Jobs)
 	}
@@ -2205,7 +2207,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 	})
 	_ = HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: "child-conv"}})
 	clearChildEnv(t)
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, "conv-1")
 	if st.Session.State != "working" || len(st.Jobs) != 2 {
 		t.Fatalf("child hook mutated parent telemetry: session=%+v jobs=%+v", st.Session, st.Jobs)
 	}
@@ -2219,7 +2221,7 @@ func TestHookTelemetryLifecycle(t *testing.T) {
 	if stopOut.Decision != "stop" {
 		t.Fatalf("expected stop, got %+v", stopOut)
 	}
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, "conv-1")
 	if st.Session.State != "idle" {
 		t.Errorf("expected idle state after Stop, got %q", st.Session.State)
 	}
@@ -2258,7 +2260,7 @@ func TestHandleStopNonIdlePreservesWorkingAndRunningJobs(t *testing.T) {
 	if stopCont.Decision != "stop" {
 		t.Fatalf("expected stop decision, got %+v", stopCont)
 	}
-	st, err := telemetry.LoadRepoState(repo)
+	st, err := telemetry.LoadSessionState(repo, conv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2279,7 +2281,7 @@ func TestHandleStopNonIdlePreservesWorkingAndRunningJobs(t *testing.T) {
 	if stopBusy.Decision != "stop" {
 		t.Fatalf("expected stop decision, got %+v", stopBusy)
 	}
-	st, err = telemetry.LoadRepoState(repo)
+	st, err = telemetry.LoadSessionState(repo, conv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2301,7 +2303,7 @@ func TestHandleStopNonIdlePreservesWorkingAndRunningJobs(t *testing.T) {
 	if stopIdle.Decision != "stop" {
 		t.Fatalf("expected stop decision, got %+v", stopIdle)
 	}
-	st, err = telemetry.LoadRepoState(repo)
+	st, err = telemetry.LoadSessionState(repo, conv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2322,13 +2324,7 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 	conv := "conv-native-subagent"
 
 	// Seed a runner-launched running agent to confirm Stop preserves it.
-	if err := telemetry.StartAgent(repo, telemetry.AgentEntry{
-		ID:     "runner-ag-1",
-		Role:   "gentle-ai-explore",
-		Model:  "gemini-4-carbon-low",
-		Effort: "low",
-		Status: "running",
-	}); err != nil {
+	if _, err := telemetry.StartAgentForSession(repo, conv, "gentle-ai-explore", "gemini-4-carbon-low", "low"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2350,7 +2346,7 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 		t.Fatalf("expected allow for invoke_subagent, got %+v", preAsync)
 	}
 
-	st, err := telemetry.LoadRepoState(repo)
+	st, err := telemetry.LoadSessionState(repo, conv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2376,7 +2372,7 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 		t.Fatalf("RunCLI post-tool-use failed: %v", err)
 	}
 
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, conv)
 	if st.Agents[1].Status != "running" {
 		t.Fatalf("expected async invoke_subagent to stay running after PostToolUse, got %+v", st.Agents[1])
 	}
@@ -2388,7 +2384,7 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 		TerminationReason: "NO_TOOL_CALL",
 		FullyIdle:         &notIdle,
 	})
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, conv)
 	if st.Agents[1].Status != "running" {
 		t.Fatalf("expected non-idle Stop to keep native agent running, got %+v", st.Agents[1])
 	}
@@ -2400,7 +2396,7 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 		TerminationReason: "NO_TOOL_CALL",
 		FullyIdle:         &idle,
 	})
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, conv)
 	if st.Agents[1].Status != "done" || st.Agents[1].EndedAt == nil {
 		t.Fatalf("expected idle Stop to transition native agent to done, got %+v", st.Agents[1])
 	}
@@ -2432,7 +2428,7 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(syncPostPayload), &cliOut); err != nil {
 		t.Fatalf("RunCLI post-tool-use failed: %v", err)
 	}
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, conv)
 	if len(st.Agents) != 3 {
 		t.Fatalf("expected 3 agents, got %+v", st.Agents)
 	}
@@ -2459,7 +2455,7 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(failPostPayload), &cliOut); err != nil {
 		t.Fatalf("RunCLI post-tool-use failed: %v", err)
 	}
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, conv)
 	if len(st.Agents) != 4 {
 		t.Fatalf("expected 4 agents, got %+v", st.Agents)
 	}
@@ -2476,7 +2472,7 @@ func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 		ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: map[string]any{"TypeName": "research"}},
 	})
 	clearChildEnv(t)
-	st, _ = telemetry.LoadRepoState(repo)
+	st, _ = telemetry.LoadSessionState(repo, conv)
 	if len(st.Agents) != 4 {
 		t.Fatalf("child invoke_subagent mutated parent agents: %+v", st.Agents)
 	}
@@ -2506,7 +2502,8 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 	}
 
 	parentLines := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"check code"}` + "\n" +
-		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":500,"output_tokens":100,"cache_read_tokens":1500,"created_at":"` + nowTS + `","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore","Model":"inherit"}}]}` + "\n"
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":500,"output_tokens":100,"cache_read_tokens":1500,"created_at":"` + nowTS + `","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"gentle-ai-explore","Model":"inherit"}}]}` + "\n" +
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created the following subagent: { \"conversationId\": \"` + subID + `\" }"}` + "\n"
 	if err := os.WriteFile(parentTP, []byte(parentLines), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -2525,7 +2522,7 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 	if err := RunCLI([]string{"session-start"}, bytes.NewReader(ssPayload), &cliOut); err != nil {
 		t.Fatalf("RunCLI session-start failed: %v", err)
 	}
-	st, err := telemetry.LoadRepoState(repo)
+	st, err := telemetry.LoadSessionState(repo, parentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2538,7 +2535,7 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 	_ = HandlePreInvocation(PreInvocationInput{
 		CommonInput: CommonInput{Cwd: repoPre, ConversationID: parentID, TranscriptPath: parentTP},
 	})
-	stPre, err := telemetry.LoadRepoState(repoPre)
+	stPre, err := telemetry.LoadSessionState(repoPre, parentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2573,7 +2570,7 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 		t.Fatalf("RunCLI post-tool-use failed: %v", err)
 	}
 
-	st, err = telemetry.LoadRepoState(repo)
+	st, err = telemetry.LoadSessionState(repo, parentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2595,7 +2592,7 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pf.WriteString(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":25,"cache_read_tokens":400,"created_at":"` + nowTS + `"}` + "\n"); err != nil {
+	if _, err := pf.WriteString(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":25,"cache_read_tokens":400,"created_at":"` + nowTS + `"}` + "\n"); err != nil {
 		pf.Close()
 		t.Fatal(err)
 	}
@@ -2608,7 +2605,7 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 	if stopOut.Decision != "stop" {
 		t.Fatalf("expected stop, got %+v", stopOut)
 	}
-	st, err = telemetry.LoadRepoState(repo)
+	st, err = telemetry.LoadSessionState(repo, parentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2622,7 +2619,7 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 		CommonInput: CommonInput{Cwd: repoFresh, ConversationID: parentID, TranscriptPath: parentTP},
 		ToolCall:    ToolCallPayload{Name: "read_file"},
 	})
-	stFresh, err := telemetry.LoadRepoState(repoFresh)
+	stFresh, err := telemetry.LoadSessionState(repoFresh, parentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2635,7 +2632,7 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 		CommonInput:       CommonInput{Cwd: repoStop, ConversationID: parentID, TranscriptPath: parentTP},
 		TerminationReason: "NO_TOOL_CALL",
 	})
-	stStop, err := telemetry.LoadRepoState(repoStop)
+	stStop, err := telemetry.LoadSessionState(repoStop, parentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3367,4 +3364,315 @@ func TestHighRiskVerifierReminderInPostToolUse_S4(t *testing.T) {
 		t.Fatalf("native child must never update verifier state or trigger ODD Verify check, got %+v", st)
 	}
 	assertPreInvocationHasVerifyCheck(t, convNativeChild, false)
+}
+
+func TestPerSessionHookIsolationAndConcurrentStop(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	convA := "conv-A-session-1111"
+	convB := "conv-B-session-2222"
+
+	errCh := make(chan error, 2)
+	go func() {
+		_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: convA, ModelName: "gemini-4-neon-high"})
+		_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: convA}})
+		preCmd := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: convA},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "go test ./a", "toolSummary": "test-a"}},
+		})
+		if preCmd.Decision != "allow" {
+			errCh <- errors.New("convA run_command not allowed")
+			return
+		}
+		preSub := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: convA},
+			ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: map[string]any{"TypeName": "research", "Model": "flash"}},
+		})
+		if preSub.Decision != "allow" {
+			errCh <- errors.New("convA invoke_subagent not allowed")
+			return
+		}
+		errCh <- nil
+	}()
+	go func() {
+		_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: convB, ModelName: "claude-sonnet-5-5-high"})
+		_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: convB}})
+		preCmd := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: convB},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "go test ./b", "toolSummary": "test-b"}},
+		})
+		if preCmd.Decision != "allow" {
+			errCh <- errors.New("convB run_command not allowed")
+			return
+		}
+		preSub := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: convB},
+			ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: map[string]any{"TypeName": "gentle-ai-explore", "Model": "inherit"}},
+		})
+		if preSub.Decision != "allow" {
+			errCh <- errors.New("convB invoke_subagent not allowed")
+			return
+		}
+		errCh <- nil
+	}()
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Stop convA only -> convA transitions to idle with done jobs/agents; convB stays working with running job/agent.
+	idle := true
+	stopA := HandleStop(StopInput{
+		CommonInput:       CommonInput{Cwd: repo, ConversationID: convA},
+		TerminationReason: "NO_TOOL_CALL",
+		FullyIdle:         &idle,
+	})
+	if stopA.Decision != "stop" {
+		t.Fatalf("HandleStop(convA) = %+v, want stop", stopA)
+	}
+
+	if _, err := os.Stat(telemetry.RepoStatePath(repo)); !os.IsNotExist(err) {
+		t.Fatalf("legacy RepoStatePath must not be written when session ID is present; stat err=%v", err)
+	}
+
+	stA, err := telemetry.LoadSessionState(repo, convA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stB, err := telemetry.LoadSessionState(repo, convB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if stA.Session.State != "idle" || stA.Session.ConversationID != convA {
+		t.Errorf("convA session = %+v, want idle with ConversationID=%s", stA.Session, convA)
+	}
+	if len(stA.Jobs) != 1 || stA.Jobs[0].Command != "go test ./a" || stA.Jobs[0].Status != "done" {
+		t.Errorf("convA jobs = %+v, want 1 done job go test ./a", stA.Jobs)
+	}
+	if len(stA.Agents) != 1 || stA.Agents[0].Role != "research" || stA.Agents[0].Status != "done" {
+		t.Errorf("convA agents = %+v, want 1 done native research agent", stA.Agents)
+	}
+
+	if stB.Session.State != "working" || stB.Session.ConversationID != convB {
+		t.Errorf("convB session clobbered by convA Stop: %+v", stB.Session)
+	}
+	if len(stB.Jobs) != 1 || stB.Jobs[0].Command != "go test ./b" || stB.Jobs[0].Status != "running" {
+		t.Errorf("convB running job affected by convA Stop: %+v", stB.Jobs)
+	}
+	if len(stB.Agents) != 1 || stB.Agents[0].Role != "gentle-ai-explore" || stB.Agents[0].Status != "running" {
+		t.Errorf("convB running native agent affected by convA Stop: %+v", stB.Agents)
+	}
+}
+
+func TestHookScopeBindingNewAndResumeAndEnvFallback(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	scopeID := "scope-hook-follow-1"
+	t.Setenv(telemetry.EnvSessionScope, scopeID)
+	if err := telemetry.InitScope(scopeID, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	convA := "conv-follow-aaaa1111"
+	convB := "conv-follow-bbbb2222"
+
+	// 1. Initial session convA binds scope.
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: convA})
+	if got, found := telemetry.ResolveScopeConversation(scopeID, repo); !found || got != convA {
+		t.Fatalf("ResolveScopeConversation after SessionStart convA = (%q, %v), want (%q, true)", got, found, convA)
+	}
+
+	// 2. /new switches to convB -> scope rebinds to convB and convB starts clean.
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: convB})
+	if got, found := telemetry.ResolveScopeConversation(scopeID, repo); !found || got != convB {
+		t.Fatalf("ResolveScopeConversation after /new convB = (%q, %v), want (%q, true)", got, found, convB)
+	}
+	stB, err := telemetry.LoadSessionState(repo, convB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stB.Session.TaskFile != "" || len(stB.Jobs) != 0 || len(stB.Agents) != 0 || len(stB.Models) != 0 {
+		t.Fatalf("fresh /new convB should start clean, got %+v", stB)
+	}
+
+	// 3. /resume back to convA via PreInvocation with env fallback (empty in.ConversationID).
+	t.Setenv(telemetry.EnvAntigravityConversationID, convA)
+	_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo}})
+	if got, found := telemetry.ResolveScopeConversation(scopeID, repo); !found || got != convA {
+		t.Fatalf("ResolveScopeConversation after /resume convA = (%q, %v), want (%q, true)", got, found, convA)
+	}
+	stA, err := telemetry.LoadSessionState(repo, convA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stA.Session.State != "working" || stA.Session.ConversationID != convA {
+		t.Fatalf("env fallback PreInvocation did not update convA: %+v", stA.Session)
+	}
+}
+
+func TestSessionScopedTaskFileRecording(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	convA := "conv-task-aaaa1111"
+	convB := "conv-task-bbbb2222"
+
+	// 1. read_file on odd/tasks/demo.md must NOT set TaskFile.
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: convA},
+		ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": filepath.Join(repo, "odd", "tasks", "demo.md")}},
+	})
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: convA},
+		ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": filepath.Join(repo, "odd", "tasks", "demo.md")}},
+	})
+	stA, _ := telemetry.LoadSessionState(repo, convA)
+	if stA.Session.TaskFile != "" {
+		t.Fatalf("read_file must not set TaskFile, got %q", stA.Session.TaskFile)
+	}
+
+	// 2. Writing non-task files or outside-repo task files must NOT set TaskFile.
+	outsideRepo := initHookRepo(t)
+	for _, p := range []string{
+		filepath.Join(repo, "README.md"),
+		filepath.Join(repo, "scripts", "src", "main.go"),
+		filepath.Join(repo, "odd", "other", "demo.md"),
+		filepath.Join(repo, "odd", "tasks", "sub", "nested.md"),
+		filepath.Join(repo, "odd", "tasks", "notes.txt"),
+		filepath.Join(outsideRepo, "odd", "tasks", "demo.md"),
+	} {
+		_ = HandlePostToolUse(PostToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: convA},
+			ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": p}},
+		})
+	}
+	stA, _ = telemetry.LoadSessionState(repo, convA)
+	if stA.Session.TaskFile != "" {
+		t.Fatalf("non-task or external writes must not set TaskFile, got %q", stA.Session.TaskFile)
+	}
+
+	// 3. Errored write on odd/tasks/demo.md must NOT set TaskFile.
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: convA},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": filepath.Join(repo, "odd", "tasks", "demo.md")}},
+		Error:       "permission denied",
+	})
+	stA, _ = telemetry.LoadSessionState(repo, convA)
+	if stA.Session.TaskFile != "" {
+		t.Fatalf("errored write must not set TaskFile, got %q", stA.Session.TaskFile)
+	}
+
+	// 4. Denied PreToolUse write must NOT set TaskFile (even on .env or full-delegation non-task).
+	preDenied := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: convA},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": filepath.Join(repo, ".env")}},
+	})
+	if preDenied.Decision != "force_ask" {
+		t.Fatalf("expected force_ask on .env, got %+v", preDenied)
+	}
+	stA, _ = telemetry.LoadSessionState(repo, convA)
+	if stA.Session.TaskFile != "" {
+		t.Fatalf("non-allowed PreToolUse must not set TaskFile, got %q", stA.Session.TaskFile)
+	}
+
+	// 5. Successful write_file/edit_file on odd/tasks/demo.md sets TaskFile on convA ONLY (leaving convB empty).
+	// Use a symlinked alias path to verify canonical repoRoot / symlink handling (like macOS /var -> /private/var).
+	symlinkAlias := filepath.Join(t.TempDir(), "repo-link")
+	if err := os.Symlink(repo, symlinkAlias); err != nil {
+		t.Fatal(err)
+	}
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: symlinkAlias, ConversationID: convA},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": filepath.Join(symlinkAlias, "odd", "tasks", "demo.md")}},
+	})
+	stA, _ = telemetry.LoadSessionState(repo, convA)
+	if stA.Session.TaskFile != "odd/tasks/demo.md" {
+		t.Fatalf("convA TaskFile = %q, want %q", stA.Session.TaskFile, "odd/tasks/demo.md")
+	}
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: convB})
+	stB, _ := telemetry.LoadSessionState(repo, convB)
+	if stB.Session.TaskFile != "" {
+		t.Fatalf("convB TaskFile leaked from convA: %q", stB.Session.TaskFile)
+	}
+
+	// 6. edit_file / write_to_file / replace_file_content / multi_replace_file_content update TaskFile.
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: convA},
+		ToolCall:    ToolCallPayload{Name: "replace_file_content", Args: map[string]any{"TargetFile": "odd/tasks/second.md"}},
+	})
+	stA, _ = telemetry.LoadSessionState(repo, convA)
+	if stA.Session.TaskFile != "odd/tasks/second.md" {
+		t.Fatalf("convA TaskFile after replace_file_content = %q, want %q", stA.Session.TaskFile, "odd/tasks/second.md")
+	}
+}
+
+func TestChildHooksDoNotTouchSessionStateOrScopeBinding(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	scopeID := "scope-parent-protected"
+	parentConv := "conv-parent-11111111"
+	childConv := "conv-child-22222222"
+
+	if err := telemetry.InitScope(scopeID, repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := telemetry.BindScope(scopeID, repo, parentConv); err != nil {
+		t.Fatal(err)
+	}
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: parentConv})
+
+	// Headless child with GENTLE_ODD_CHILD=1 + scope env + parent/child convIDs.
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["odd/tasks/**"]`)
+	t.Setenv(telemetry.EnvSessionScope, scopeID)
+	t.Setenv(telemetry.EnvAntigravityConversationID, childConv)
+
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: childConv})
+	_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: childConv}})
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: childConv},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git status"}},
+	})
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: childConv},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": filepath.Join(repo, "odd", "tasks", "child.md")}},
+	})
+	_ = HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: childConv}})
+	clearChildEnv(t)
+
+	// Scope must still point to parentConv.
+	if got, found := telemetry.ResolveScopeConversation(scopeID, repo); !found || got != parentConv {
+		t.Fatalf("child hook rebound scope: got (%q, %v), want (%q, true)", got, found, parentConv)
+	}
+	// Child session file must not be created.
+	if _, err := os.Stat(telemetry.SessionStatePath(repo, childConv)); !os.IsNotExist(err) {
+		t.Fatalf("child hook created session state file %s (err=%v)", telemetry.SessionStatePath(repo, childConv), err)
+	}
+	// Parent session state must remain idle with empty TaskFile.
+	stP, err := telemetry.LoadSessionState(repo, parentConv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stP.Session.State != "idle" || stP.Session.TaskFile != "" {
+		t.Fatalf("child hook mutated parent session state: %+v", stP.Session)
+	}
 }

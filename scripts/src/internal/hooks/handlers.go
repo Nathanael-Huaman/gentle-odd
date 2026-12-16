@@ -34,6 +34,50 @@ var (
 	verificationCmdRe = regexp.MustCompile(`(?i)\b(go\s+test|go\s+vet|go\s+build|npm\s+(run\s+)?(test|lint|typecheck|check|build)|pnpm\s+(run\s+)?(test|lint|typecheck|check|build)|yarn\s+(test|lint|typecheck|build)|pytest|vitest|jest|cargo\s+(test|check|clippy)|ruff|eslint|tsc|mypy|shellcheck|node\s+--test|agy\s+plugin\s+validate)\b`)
 )
 
+func resolveHookSessionID(in CommonInput) string {
+	if id := strings.TrimSpace(in.ConversationID); id != "" {
+		return id
+	}
+	return telemetry.ActiveSessionIDFromEnv()
+}
+
+func bindHookScope(repoRoot, sessionID string) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	if scopeID := telemetry.ActiveScopeIDFromEnv(); scopeID != "" {
+		_ = telemetry.BindScope(scopeID, repoRoot, sessionID)
+	}
+}
+
+func resolveODDTaskRelPath(cwd, repoRoot, targetPath string) (string, bool) {
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
+		return "", false
+	}
+	canonRoot := telemetry.CanonicalRepoRoot(repoRoot)
+	if canonRoot == "" {
+		return "", false
+	}
+	resolved := resolveTargetAbs(cwd, trimmed)
+	rel, err := filepath.Rel(canonRoot, resolved)
+	if err != nil {
+		return "", false
+	}
+	slashed := filepath.ToSlash(filepath.Clean(rel))
+	if !strings.HasPrefix(slashed, "odd/tasks/") {
+		return "", false
+	}
+	file := strings.TrimPrefix(slashed, "odd/tasks/")
+	if file == "" || file == "." || file == ".." || strings.Contains(file, "/") {
+		return "", false
+	}
+	if !strings.HasSuffix(file, ".md") || len(file) <= len(".md") {
+		return "", false
+	}
+	return slashed, true
+}
+
 func isChildProcess() bool {
 	return os.Getenv(runner.EnvChild) == "1"
 }
@@ -295,16 +339,18 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 
 	if !isAnyChild(in) {
 		repoRoot := resolveTelemetryRepoRoot(cwd)
-		_ = telemetry.UpdateSession(repoRoot, func(s *telemetry.SessionInfo) {
+		sessionID := resolveHookSessionID(in)
+		bindHookScope(repoRoot, sessionID)
+		_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
 			s.State = "idle"
-			if strings.TrimSpace(in.ConversationID) != "" {
-				s.ConversationID = in.ConversationID
+			if sessionID != "" {
+				s.ConversationID = sessionID
 			}
 			if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
 				s.ActiveModel = strings.TrimSpace(in.ModelName)
 			}
 		})
-		_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
+		_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
 	}
 
 	return InjectStepsOutput{
@@ -620,34 +666,25 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 	out := handlePreToolUseCore(in, tool, cwd, child, role, isNativeChild, nativeSurfaces, anyChild)
 	if !anyChild {
 		repoRoot := resolveTelemetryRepoRoot(cwd)
-		_ = telemetry.UpdateSession(repoRoot, func(s *telemetry.SessionInfo) {
+		sessionID := resolveHookSessionID(in.CommonInput)
+		bindHookScope(repoRoot, sessionID)
+		_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
 			s.State = "working"
 			s.LastTool = in.ToolCall.Name
-			if strings.TrimSpace(in.ConversationID) != "" {
-				s.ConversationID = in.ConversationID
+			if sessionID != "" {
+				s.ConversationID = sessionID
 			}
 		})
-		_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
+		_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
 		if tool == "run_command" && out.Decision == "allow" {
 			cmdLine := extractCommandArg(in.ToolCall.Args)
 			if cmdLine != "" && !shouldSkipTelemetryJob(cmdLine) {
-				_ = telemetry.StartJob(repoRoot, telemetry.JobEntry{
-					Label:     extractJobLabel(in.ToolCall.Args, cmdLine),
-					Command:   cmdLine,
-					Status:    "running",
-					StartedAt: time.Now().UTC(),
-				})
+				_, _ = telemetry.StartJobForSession(repoRoot, sessionID, extractJobLabel(in.ToolCall.Args, cmdLine), cmdLine)
 			}
 		}
 		if tool == "invoke_subagent" && out.Decision == "allow" {
 			roleName, modelName := extractNativeAgentParams(in.ToolCall.Args)
-			_ = telemetry.StartAgent(repoRoot, telemetry.AgentEntry{
-				Role:      roleName,
-				Model:     modelName,
-				Effort:    "native",
-				Status:    "running",
-				StartedAt: time.Now().UTC(),
-			})
+			_, _ = telemetry.StartNativeAgentForSession(repoRoot, sessionID, roleName, modelName)
 		}
 	}
 	return out
@@ -948,24 +985,31 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 
 	if !anyChild {
 		repoRoot := resolveTelemetryRepoRoot(cwd)
-		_ = telemetry.UpdateSession(repoRoot, func(s *telemetry.SessionInfo) {
+		sessionID := resolveHookSessionID(in.CommonInput)
+		bindHookScope(repoRoot, sessionID)
+		_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
 			s.LastTool = in.ToolCall.Name
 			s.DiscoveryCalls = st.DiscoveryCalls
-			if strings.TrimSpace(in.ConversationID) != "" {
-				s.ConversationID = in.ConversationID
+			if sessionID != "" {
+				s.ConversationID = sessionID
 			}
 		})
-		_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
+		_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
+		if writeTools[tool] && !hasToolError(in.Error, extra) {
+			if relPath, ok := resolveODDTaskRelPath(cwd, repoRoot, targetPath); ok {
+				_ = telemetry.RecordSessionTaskFile(repoRoot, sessionID, relPath)
+			}
+		}
 		if tool == "run_command" {
 			cmdLine := extractCommandArg(in.ToolCall.Args)
 			if cmdLine != "" && !shouldSkipTelemetryJob(cmdLine) {
-				recordPostToolJob(repoRoot, cmdLine, in.Error, extra)
+				recordPostToolJob(repoRoot, sessionID, cmdLine, in.Error, extra)
 			}
 		}
 		if tool == "invoke_subagent" {
-			recordPostToolNativeAgent(repoRoot, in.ToolCall.Args, in.Error, extra)
+			recordPostToolNativeAgent(repoRoot, sessionID, in.ToolCall.Args, in.Error, extra)
 		}
-		_ = telemetry.SyncSessionTranscripts(repoRoot)
+		_ = telemetry.SyncSessionTranscriptsForSession(repoRoot, sessionID)
 	}
 
 	return map[string]any{}
@@ -1000,17 +1044,19 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 	if !isAnyChild(in.CommonInput) {
 		cwd := resolveWorkingDir(in.CommonInput)
 		repoRoot := resolveTelemetryRepoRoot(cwd)
-		_ = telemetry.UpdateSession(repoRoot, func(s *telemetry.SessionInfo) {
+		sessionID := resolveHookSessionID(in.CommonInput)
+		bindHookScope(repoRoot, sessionID)
+		_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
 			s.State = "working"
 			s.DiscoveryCalls = st.DiscoveryCalls
-			if strings.TrimSpace(in.ConversationID) != "" {
-				s.ConversationID = in.ConversationID
+			if sessionID != "" {
+				s.ConversationID = sessionID
 			}
 			if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
 				s.ActiveModel = strings.TrimSpace(in.ModelName)
 			}
 		})
-		_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
+		_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
 	}
 
 	if len(msgs) == 0 {
@@ -1031,10 +1077,12 @@ func HandleStop(in StopInput) StopOutput {
 	recordStopTelemetry := func() {
 		if !isAnyChild(in.CommonInput) {
 			repoRoot := resolveTelemetryRepoRoot(resolveWorkingDir(in.CommonInput))
-			_ = telemetry.RecordSessionTranscript(repoRoot, in.ConversationID, in.TranscriptPath)
+			sessionID := resolveHookSessionID(in.CommonInput)
+			bindHookScope(repoRoot, sessionID)
+			_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
 			if !in.ContinuationActive && (in.FullyIdle == nil || *in.FullyIdle) {
-				_ = telemetry.CompleteSessionStop(repoRoot, in.ConversationID)
-				_ = telemetry.SyncSessionTranscripts(repoRoot)
+				_ = telemetry.CompleteSessionStopForSession(repoRoot, sessionID)
+				_ = telemetry.SyncSessionTranscriptsForSession(repoRoot, sessionID)
 			}
 		}
 	}
@@ -1146,7 +1194,7 @@ func extractJobLabel(args map[string]any, cmdLine string) string {
 	return string(runes[:59]) + "…"
 }
 
-func recordPostToolJob(repoRoot, cmdLine, errStr string, extra postToolUseExtra) {
+func recordPostToolJob(repoRoot, sessionID, cmdLine, errStr string, extra postToolUseExtra) {
 	outText := extra.combinedText()
 	combined := strings.TrimSpace(outText + "\n" + errStr)
 	lower := strings.ToLower(combined)
@@ -1160,7 +1208,7 @@ func recordPostToolJob(repoRoot, cmdLine, errStr string, extra postToolUseExtra)
 		if m := bgLogPathRe.FindStringSubmatch(combined); len(m) > 1 {
 			logPath = strings.TrimSpace(m[1])
 		}
-		_ = telemetry.FinishJob(repoRoot, cmdLine, "bg", nil, taskID, logPath)
+		_ = telemetry.FinishJobForSession(repoRoot, sessionID, "", cmdLine, "bg", nil, taskID, logPath)
 		return
 	}
 
@@ -1188,7 +1236,7 @@ func recordPostToolJob(repoRoot, cmdLine, errStr string, extra postToolUseExtra)
 			code = 1
 		}
 	}
-	_ = telemetry.FinishJob(repoRoot, cmdLine, status, &code, "", "")
+	_ = telemetry.FinishJobForSession(repoRoot, sessionID, "", cmdLine, status, &code, "", "")
 }
 
 func extractStringArg(args map[string]any, keys ...string) string {
@@ -1214,11 +1262,13 @@ func extractNativeAgentParams(args map[string]any) (role, model string) {
 	return role, model
 }
 
-func recordPostToolNativeAgent(repoRoot string, args map[string]any, errStr string, extra postToolUseExtra) {
+func recordPostToolNativeAgent(repoRoot, sessionID string, args map[string]any, errStr string, extra postToolUseExtra) {
 	outText := extra.combinedText()
 	roleName, _ := extractNativeAgentParams(args)
-	if subConvID := telemetry.ExtractSubagentConversationID(outText); subConvID != "" {
-		_ = telemetry.AttachNativeAgentConversation(repoRoot, roleName, subConvID)
+	if strings.TrimSpace(sessionID) == "" {
+		if subConvID := telemetry.ExtractSubagentConversationID(outText); subConvID != "" {
+			_ = telemetry.AttachNativeAgentConversation(repoRoot, roleName, subConvID)
+		}
 	}
 
 	hasErr := strings.TrimSpace(errStr) != "" ||
@@ -1233,7 +1283,7 @@ func recordPostToolNativeAgent(repoRoot string, args map[string]any, errStr stri
 	if hasErr {
 		status = "failed"
 	}
-	_ = telemetry.FinishNativeAgent(repoRoot, roleName, status)
+	_ = telemetry.FinishNativeAgentForSession(repoRoot, sessionID, roleName, status)
 }
 
 const verifierReminderMessage = "ODD Verify check: rdd assess reported high_risk without an observed gentle-ai-verify run since the last change. Per ODD Trigger 3, run gentle-ai-verify in an isolated mktemp -d scratch copy (with --telemetry-cwd <repo>) before closing or acknowledging."
