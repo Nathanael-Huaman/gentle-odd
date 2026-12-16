@@ -436,14 +436,23 @@ func resolveTelemetryRepoRoot(cwd, telemetryCwd, repoRootEnv string) string {
 	return cwd
 }
 
-func stripEnvPrefix(environ []string, key string) []string {
-	prefix := key + "="
+func stripEnvPrefixes(environ []string, keys ...string) []string {
+	prefixes := make([]string, len(keys))
+	for i, k := range keys {
+		prefixes[i] = k + "="
+	}
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
-		if strings.HasPrefix(entry, prefix) {
-			continue
+		stripped := false
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(entry, prefix) {
+				stripped = true
+				break
+			}
 		}
-		out = append(out, entry)
+		if !stripped {
+			out = append(out, entry)
+		}
 	}
 	return out
 }
@@ -522,13 +531,29 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	if spec.Role == "gentle-ai-verify" {
 		repoRootEnv = resolveVerifierRepoRoot(cwd)
 	}
-	childEnv := append(stripEnvPrefix(os.Environ(), telemetry.EnvSessionScope),
+	childEnv := append(stripEnvPrefixes(os.Environ(),
+		telemetry.EnvSessionScope,
+		telemetry.EnvAntigravityConversationID,
+		"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+	),
 		EnvChild+"=1",
 		EnvRole+"="+spec.Role,
 		EnvRepoRoot+"="+repoRootEnv,
 		EnvAllowedSurfaces+"="+surfacesJSON,
 		EnvDepth+"="+strconv.Itoa(currentDepth()+1),
 	)
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return RunResult{
+			ID:             spec.ID,
+			Role:           spec.Role,
+			Model:          resolved.Model,
+			Effort:         resolved.Effort,
+			ExitCode:       1,
+			Error:          ctxErr.Error(),
+			AllowedSurface: validatedSurfaces,
+		}, ctxErr
+	}
 
 	telemetryRoot := resolveTelemetryRepoRoot(cwd, spec.TelemetryCwd, repoRootEnv)
 	sessionID := telemetry.ActiveSessionIDFromEnv()

@@ -27,6 +27,7 @@ func clearRunnerChildAndOutputEnv(t *testing.T) {
 	t.Setenv(EnvAllowedSurfaces, "")
 	t.Setenv(EnvDepth, "")
 	t.Setenv(telemetry.EnvAntigravityConversationID, "")
+	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "")
 	t.Setenv(telemetry.EnvSessionScope, "")
 	t.Setenv("GENTLE_ODD_OUTPUT", "")
 	t.Setenv("GENTLE_ODD_COLOR", "")
@@ -2041,11 +2042,13 @@ func TestRunnerSessionAttributionAndStrippedChildScopeEnv(t *testing.T) {
 	clearRunnerChildAndOutputEnv(t)
 
 	parentSessionID := "conv-runner-parent-1111"
+	rootSessionID := "conv-runner-root-0000"
 	scopeID := "scope-runner-parent-1"
 	if err := telemetry.InitScope(scopeID, dir); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(telemetry.EnvAntigravityConversationID, parentSessionID)
+	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", rootSessionID)
 	t.Setenv(telemetry.EnvSessionScope, scopeID)
 
 	stubDir := t.TempDir()
@@ -2073,14 +2076,20 @@ printf '{"status":"SUCCESS","response":"ok","usage":{"input_tokens":150,"output_
 		t.Fatalf("RunTask failed: %v res=%+v", err, res)
 	}
 
-	// Verify GENTLE_ODD_SESSION_SCOPE was completely stripped from child env.
+	// Verify GENTLE_ODD_SESSION_SCOPE, ANTIGRAVITY_CONVERSATION_ID, and ANTIGRAVITY_ROOT_CONVERSATION_ID were completely stripped from child env.
 	envData, err := os.ReadFile(envCaptureFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range strings.Split(string(envData), "\n") {
-		if strings.HasPrefix(line, telemetry.EnvSessionScope+"=") {
-			t.Fatalf("child agy -p env must NOT contain %s, found %q", telemetry.EnvSessionScope, line)
+		for _, strippedKey := range []string{
+			telemetry.EnvSessionScope,
+			telemetry.EnvAntigravityConversationID,
+			"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+		} {
+			if strings.HasPrefix(line, strippedKey+"=") {
+				t.Fatalf("child agy -p env must NOT contain %s, found %q", strippedKey, line)
+			}
 		}
 	}
 
@@ -2103,14 +2112,20 @@ printf '{"status":"SUCCESS","response":"ok","usage":{"input_tokens":150,"output_
 		t.Fatalf("RunParallel failed: err=%v results=%+v", err, results)
 	}
 
-	// Re-verify stripped scope env across RunParallel children too.
+	// Re-verify stripped env vars across RunParallel children too.
 	envDataAfter, err := os.ReadFile(envCaptureFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range strings.Split(string(envDataAfter), "\n") {
-		if strings.HasPrefix(line, telemetry.EnvSessionScope+"=") {
-			t.Fatalf("RunParallel child agy -p env must NOT contain %s, found %q", telemetry.EnvSessionScope, line)
+		for _, strippedKey := range []string{
+			telemetry.EnvSessionScope,
+			telemetry.EnvAntigravityConversationID,
+			"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+		} {
+			if strings.HasPrefix(line, strippedKey+"=") {
+				t.Fatalf("RunParallel child agy -p env must NOT contain %s, found %q", strippedKey, line)
+			}
 		}
 	}
 
@@ -2148,6 +2163,37 @@ printf '{"status":"SUCCESS","response":"ok","usage":{"input_tokens":150,"output_
 	}
 	if len(leg.Agents) != 1 || leg.Models["gemini-4-flash"].Runs != 1 {
 		t.Fatalf("legacy repo state missing fallback agent/model usage: agents=%+v models=%+v", leg.Agents, leg.Models)
+	}
+}
+
+func TestRunParallelPreCancelledSkipsTelemetryAndScopeBinding_RES003(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+	writeStubAgy(t)
+
+	sessionID := "conv-precancel-res003"
+	scopeID := "scope-precancel-res003"
+	if err := telemetry.InitScope(scopeID, dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(telemetry.EnvAntigravityConversationID, sessionID)
+	t.Setenv(telemetry.EnvSessionScope, scopeID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	results, err := RunParallel(ctx, []TaskSpec{
+		{ID: "p1", Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan 1"},
+		{ID: "p2", Role: "review-risk", Cwd: dir, Prompt: "audit"},
+	}, 2)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got err=%v results=%+v", err, results)
+	}
+	if _, statErr := os.Stat(telemetry.SessionStatePath(dir, sessionID)); !os.IsNotExist(statErr) {
+		t.Fatalf("pre-cancelled RunParallel must not create session state or record phantom agents (stat err=%v)", statErr)
+	}
+	if got, found := telemetry.ResolveScopeConversation(scopeID, dir); found && got != "" {
+		t.Fatalf("pre-cancelled RunParallel must not bind scope, got %q", got)
 	}
 }
 

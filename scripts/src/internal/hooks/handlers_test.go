@@ -28,6 +28,7 @@ func clearChildEnv(t *testing.T) {
 	t.Setenv(runner.EnvAllowedSurfaces, "")
 	t.Setenv(runner.EnvDepth, "")
 	t.Setenv(telemetry.EnvAntigravityConversationID, "")
+	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "")
 	t.Setenv(telemetry.EnvSessionScope, "")
 }
 
@@ -3426,13 +3427,35 @@ func TestPerSessionHookIsolationAndConcurrentStop(t *testing.T) {
 		}
 	}
 
-	// Stop convA only -> convA transitions to idle with done jobs/agents; convB stays working with running job/agent.
+	// Run HandleStop(convA) concurrently with active convB hook activity under -race.
 	idle := true
-	stopA := HandleStop(StopInput{
-		CommonInput:       CommonInput{Cwd: repo, ConversationID: convA},
-		TerminationReason: "NO_TOOL_CALL",
-		FullyIdle:         &idle,
-	})
+	startGate := make(chan struct{})
+	stopCh := make(chan StopOutput, 1)
+	convBActivityErrCh := make(chan error, 1)
+	go func() {
+		<-startGate
+		stopCh <- HandleStop(StopInput{
+			CommonInput:       CommonInput{Cwd: repo, ConversationID: convA},
+			TerminationReason: "NO_TOOL_CALL",
+			FullyIdle:         &idle,
+		})
+	}()
+	go func() {
+		<-startGate
+		for i := 0; i < 5; i++ {
+			_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: convB}})
+			_ = HandlePostToolUse(PostToolUseInput{
+				CommonInput: CommonInput{Cwd: repo, ConversationID: convB},
+				ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": filepath.Join(repo, "b.go")}},
+			})
+		}
+		convBActivityErrCh <- nil
+	}()
+	close(startGate)
+	stopA := <-stopCh
+	if err := <-convBActivityErrCh; err != nil {
+		t.Fatal(err)
+	}
 	if stopA.Decision != "stop" {
 		t.Fatalf("HandleStop(convA) = %+v, want stop", stopA)
 	}
@@ -3777,5 +3800,275 @@ func TestPostToolUseInvokeSubagentAttachesConversationPerSession(t *testing.T) {
 	stAAfter, _ := telemetry.LoadSessionState(repo, convA)
 	if _, leaked := stAAfter.TranscriptCursors[subLegacy]; leaked {
 		t.Fatalf("legacy subagent %s leaked into convA", subLegacy)
+	}
+}
+
+func TestNativeChildRootConversationEnvGuard_RISK001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	scopeID := "scope-risk001"
+	rootConv := "conv-root-11111111"
+	childConv := "conv-native-child-22222222"
+
+	if err := telemetry.InitScope(scopeID, repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := telemetry.BindScope(scopeID, repo, rootConv); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(telemetry.EnvSessionScope, scopeID)
+	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", rootConv)
+
+	if !isNativeChild(CommonInput{ConversationID: childConv}) {
+		t.Fatalf("expected isNativeChild=true when ANTIGRAVITY_ROOT_CONVERSATION_ID (%s) != ConversationID (%s)", rootConv, childConv)
+	}
+	if !isAnyChild(CommonInput{ConversationID: childConv}) {
+		t.Fatalf("expected isAnyChild=true when ANTIGRAVITY_ROOT_CONVERSATION_ID (%s) != ConversationID (%s)", rootConv, childConv)
+	}
+	if isNativeChild(CommonInput{ConversationID: rootConv}) {
+		t.Fatalf("expected isNativeChild=false when ConversationID equals ANTIGRAVITY_ROOT_CONVERSATION_ID (%s)", rootConv)
+	}
+
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: childConv})
+	_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: childConv}})
+	writeOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: childConv},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": filepath.Join(repo, "odd", "tasks", "hijack.md")}},
+	})
+	if writeOut.Decision != "deny" {
+		t.Fatalf("expected native child write_file without surfaces to be denied, got %+v", writeOut)
+	}
+	subOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: childConv},
+		ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: map[string]any{"TypeName": "research"}},
+	})
+	if subOut.Decision != "deny" {
+		t.Fatalf("expected native child nested invoke_subagent to be denied, got %+v", subOut)
+	}
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: childConv},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": filepath.Join(repo, "odd", "tasks", "hijack.md")}},
+	})
+	_ = HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: childConv}})
+
+	if got, found := telemetry.ResolveScopeConversation(scopeID, repo); !found || got != rootConv {
+		t.Fatalf("native child hijacked scope: got (%q, %v), want (%q, true)", got, found, rootConv)
+	}
+	if _, err := os.Stat(telemetry.SessionStatePath(repo, childConv)); !os.IsNotExist(err) {
+		t.Fatalf("native child created session state file %s (err=%v)", telemetry.SessionStatePath(repo, childConv), err)
+	}
+}
+
+func TestResolveODDTaskRelPathRejectsSymlinkEscapes_RISK002(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	outside := t.TempDir()
+	outsideSecret := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(outsideSecret, []byte("# secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# readme\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tasksDir := filepath.Join(repo, "odd", "tasks")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Symlink file inside odd/tasks pointing outside repo (existing target).
+	outsideLink := filepath.Join(tasksDir, "escape.md")
+	if err := os.Symlink(outsideSecret, outsideLink); err != nil {
+		t.Fatal(err)
+	}
+	if rel, ok := resolveODDTaskRelPath(repo, repo, outsideLink); ok {
+		t.Fatalf("expected symlink pointing outside repo to be rejected, got (%q, true)", rel)
+	}
+
+	// 2. Dangling symlink file inside odd/tasks pointing outside repo.
+	danglingLink := filepath.Join(tasksDir, "dangling.md")
+	if err := os.Symlink(filepath.Join(outside, "missing.md"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	if rel, ok := resolveODDTaskRelPath(repo, repo, danglingLink); ok {
+		t.Fatalf("expected dangling symlink pointing outside repo to be rejected, got (%q, true)", rel)
+	}
+
+	// 3. Symlink file inside odd/tasks pointing to non-tasks file inside repo.
+	insideEscape := filepath.Join(tasksDir, "readme-link.md")
+	if err := os.Symlink(filepath.Join(repo, "README.md"), insideEscape); err != nil {
+		t.Fatal(err)
+	}
+	if rel, ok := resolveODDTaskRelPath(repo, repo, insideEscape); ok {
+		t.Fatalf("expected symlink pointing outside odd/tasks to be rejected, got (%q, true)", rel)
+	}
+
+	// PostToolUse write on symlink escape must NOT record TaskFile.
+	conv := "conv-risk002-1111"
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall:    ToolCallPayload{Name: "write_file", Args: map[string]any{"Path": outsideLink}},
+	})
+	st, _ := telemetry.LoadSessionState(repo, conv)
+	if st.Session.TaskFile != "" {
+		t.Fatalf("symlink escape recorded TaskFile=%q, want empty", st.Session.TaskFile)
+	}
+
+	// 4. odd/tasks directory itself is a symlink pointing outside repo.
+	repo2 := initHookRepo(t)
+	outsideTasks := filepath.Join(t.TempDir(), "outside-tasks")
+	if err := os.MkdirAll(outsideTasks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo2, "odd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideTasks, filepath.Join(repo2, "odd", "tasks")); err != nil {
+		t.Fatal(err)
+	}
+	if rel, ok := resolveODDTaskRelPath(repo2, repo2, filepath.Join(repo2, "odd", "tasks", "evil.md")); ok {
+		t.Fatalf("expected symlinked odd/tasks dir pointing outside repo to be rejected, got (%q, true)", rel)
+	}
+
+	// 5. Legitimate non-existent or existing file directly under odd/tasks succeeds.
+	if rel, ok := resolveODDTaskRelPath(repo, repo, filepath.Join(tasksDir, "legit.md")); !ok || rel != "odd/tasks/legit.md" {
+		t.Fatalf("expected valid odd/tasks/legit.md to succeed, got (%q, %v)", rel, ok)
+	}
+}
+
+func TestErroredInvokeSubagentDoesNotAttachUUID_RISK003(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	conv := "conv-risk003-1111"
+	bogusUUID := "dddddddd-4444-4444-8444-444444444444"
+
+	pre := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			Name: "invoke_subagent",
+			Args: map[string]any{"TypeName": "gentle-ai-explore", "Model": "inherit"},
+		},
+	})
+	if pre.Decision != "allow" {
+		t.Fatalf("expected allow, got %+v", pre)
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"conversationId": conv,
+		"cwd":            repo,
+		"toolCall": map[string]any{
+			"name": "invoke_subagent",
+			"args": map[string]any{"TypeName": "gentle-ai-explore", "Model": "inherit"},
+		},
+		"error":        "invoke_subagent failed for conversationId: " + bogusUUID,
+		"toolResponse": "Error spawning conversationId: " + bogusUUID,
+		"exitCode":     1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(payload), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := telemetry.LoadSessionState(repo, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].Status != "failed" {
+		t.Fatalf("expected 1 failed agent, got %+v", st.Agents)
+	}
+	if st.Agents[0].ConversationID != "" {
+		t.Fatalf("errored invoke_subagent attached unrelated UUID %q", st.Agents[0].ConversationID)
+	}
+	if _, ok := st.TranscriptCursors[bogusUUID]; ok {
+		t.Fatalf("errored invoke_subagent attached transcript cursor for %s", bogusUUID)
+	}
+}
+
+func TestDelayedStopDoesNotRebindScope_REL003(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	scopeID := "scope-rel003"
+	t.Setenv(telemetry.EnvSessionScope, scopeID)
+	if err := telemetry.InitScope(scopeID, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	convOld := "conv-old-11111111"
+	convNew := "conv-new-22222222"
+
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: convOld})
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: convNew})
+	if got, found := telemetry.ResolveScopeConversation(scopeID, repo); !found || got != convNew {
+		t.Fatalf("scope after convNew SessionStart = (%q, %v), want (%q, true)", got, found, convNew)
+	}
+
+	// Delayed Stop from convOld must NOT rebind scope away from convNew.
+	idle := true
+	stopOut := HandleStop(StopInput{
+		CommonInput:       CommonInput{Cwd: repo, ConversationID: convOld},
+		TerminationReason: "NO_TOOL_CALL",
+		FullyIdle:         &idle,
+	})
+	if stopOut.Decision != "stop" {
+		t.Fatalf("HandleStop(convOld) = %+v, want stop", stopOut)
+	}
+	if got, found := telemetry.ResolveScopeConversation(scopeID, repo); !found || got != convNew {
+		t.Fatalf("delayed Stop rebound scope to %q (found=%v), want %q", got, found, convNew)
+	}
+}
+
+func TestHookSessionStateUsesEnvSessionIDFallback_REL001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	convA := "conv-env-aaaa1111"
+	convB := "conv-env-bbbb2222"
+
+	t.Setenv(telemetry.EnvAntigravityConversationID, convA)
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, "main.go")}},
+	})
+
+	if !loadSessionState(convA).MutatedFiles {
+		t.Fatalf("expected MutatedFiles=true under %s via ANTIGRAVITY_CONVERSATION_ID fallback", convA)
+	}
+	if loadSessionState("default").MutatedFiles {
+		t.Fatalf("expected default session state NOT to be mutated when ANTIGRAVITY_CONVERSATION_ID is set")
+	}
+
+	// Different env session must not inherit convA's MutatedFiles stop reminder.
+	t.Setenv(telemetry.EnvAntigravityConversationID, convB)
+	stopB := HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo}, TerminationReason: "NO_TOOL_CALL"})
+	if stopB.Decision != "stop" {
+		t.Fatalf("expected convB Stop decision=stop, got %+v", stopB)
+	}
+
+	// convA sees its own MutatedFiles via env fallback.
+	t.Setenv(telemetry.EnvAntigravityConversationID, convA)
+	stopA := HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo}, TerminationReason: "NO_TOOL_CALL"})
+	if stopA.Decision != "continue" {
+		t.Fatalf("expected convA Stop decision=continue once, got %+v", stopA)
 	}
 }

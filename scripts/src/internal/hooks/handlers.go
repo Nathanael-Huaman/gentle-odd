@@ -3,6 +3,7 @@ package hooks
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -59,23 +60,54 @@ func resolveODDTaskRelPath(cwd, repoRoot, targetPath string) (string, bool) {
 	if canonRoot == "" {
 		return "", false
 	}
-	resolved := resolveTargetAbs(cwd, trimmed)
-	rel, err := filepath.Rel(canonRoot, resolved)
+	if evalRoot, err := filepath.EvalSymlinks(canonRoot); err == nil {
+		canonRoot = filepath.Clean(evalRoot)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false
+	}
+
+	expectedTasksDir := filepath.Join(canonRoot, "odd", "tasks")
+	resolvedTasksDir := resolveTargetAbs("", expectedTasksDir)
+	if evalTasks, err := filepath.EvalSymlinks(expectedTasksDir); err == nil {
+		resolvedTasksDir = filepath.Clean(evalTasks)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false
+	}
+	if resolvedTasksDir != expectedTasksDir {
+		return "", false
+	}
+	if info, err := os.Lstat(expectedTasksDir); err == nil && !info.IsDir() {
+		return "", false
+	}
+
+	baseCwd := strings.TrimSpace(cwd)
+	if baseCwd == "" {
+		baseCwd = canonRoot
+	}
+	resolvedTarget := resolveTargetAbs(baseCwd, trimmed)
+	if evalTarget, err := filepath.EvalSymlinks(resolvedTarget); err == nil {
+		resolvedTarget = filepath.Clean(evalTarget)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false
+	} else if info, lerr := os.Lstat(resolvedTarget); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", false
+	}
+
+	rel, err := filepath.Rel(expectedTasksDir, resolvedTarget)
 	if err != nil {
 		return "", false
 	}
-	slashed := filepath.ToSlash(filepath.Clean(rel))
-	if !strings.HasPrefix(slashed, "odd/tasks/") {
-		return "", false
-	}
-	file := strings.TrimPrefix(slashed, "odd/tasks/")
+	file := filepath.ToSlash(filepath.Clean(rel))
 	if file == "" || file == "." || file == ".." || strings.Contains(file, "/") {
 		return "", false
 	}
 	if !strings.HasSuffix(file, ".md") || len(file) <= len(".md") {
 		return "", false
 	}
-	return slashed, true
+	if info, err := os.Lstat(resolvedTarget); err == nil && info.IsDir() {
+		return "", false
+	}
+	return "odd/tasks/" + file, true
 }
 
 func isChildProcess() bool {
@@ -656,14 +688,14 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 	cwd := resolveWorkingDir(in.CommonInput)
 	child := isChildProcess()
 	role := strings.TrimSpace(os.Getenv(runner.EnvRole))
-	isNativeChild := false
+	nativeChild := false
 	var nativeSurfaces []string
-	if !child && strings.TrimSpace(in.TranscriptPath) != "" {
-		isNativeChild, nativeSurfaces = parseNativeSubagentSurfaces(in.TranscriptPath)
+	if !child {
+		nativeChild, nativeSurfaces = detectNativeChild(in.CommonInput)
 	}
-	anyChild := child || isNativeChild
+	anyChild := child || nativeChild
 
-	out := handlePreToolUseCore(in, tool, cwd, child, role, isNativeChild, nativeSurfaces, anyChild)
+	out := handlePreToolUseCore(in, tool, cwd, child, role, nativeChild, nativeSurfaces, anyChild)
 	if !anyChild {
 		repoRoot := resolveTelemetryRepoRoot(cwd)
 		sessionID := resolveHookSessionID(in.CommonInput)
@@ -928,7 +960,8 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 	if isChildProcess() {
 		return map[string]any{}
 	}
-	st := loadSessionState(in.ConversationID)
+	sessionID := resolveHookSessionID(in.CommonInput)
+	st := loadSessionState(sessionID)
 	st.resetTurnIfNewUserInput(in.LastUserInput)
 
 	tool := strings.ToLower(strings.TrimSpace(in.ToolCall.Name))
@@ -981,11 +1014,10 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 		}
 	}
 
-	_ = saveSessionState(in.ConversationID, st)
+	_ = saveSessionState(sessionID, st)
 
 	if !anyChild {
 		repoRoot := resolveTelemetryRepoRoot(cwd)
-		sessionID := resolveHookSessionID(in.CommonInput)
 		bindHookScope(repoRoot, sessionID)
 		_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
 			s.LastTool = in.ToolCall.Name
@@ -1020,7 +1052,8 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 	if isChildProcess() {
 		return InjectStepsOutput{}
 	}
-	st := loadSessionState(in.ConversationID)
+	sessionID := resolveHookSessionID(in.CommonInput)
+	st := loadSessionState(sessionID)
 	changed := st.resetTurnIfNewUserInput(in.LastUserInput)
 
 	var msgs []string
@@ -1038,13 +1071,12 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 	}
 
 	if changed {
-		_ = saveSessionState(in.ConversationID, st)
+		_ = saveSessionState(sessionID, st)
 	}
 
 	if !isAnyChild(in.CommonInput) {
 		cwd := resolveWorkingDir(in.CommonInput)
 		repoRoot := resolveTelemetryRepoRoot(cwd)
-		sessionID := resolveHookSessionID(in.CommonInput)
 		bindHookScope(repoRoot, sessionID)
 		_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
 			s.State = "working"
@@ -1074,11 +1106,10 @@ func HandleStop(in StopInput) StopOutput {
 	if isChildProcess() {
 		return StopOutput{Decision: "stop"}
 	}
+	sessionID := resolveHookSessionID(in.CommonInput)
 	recordStopTelemetry := func() {
 		if !isAnyChild(in.CommonInput) {
 			repoRoot := resolveTelemetryRepoRoot(resolveWorkingDir(in.CommonInput))
-			sessionID := resolveHookSessionID(in.CommonInput)
-			bindHookScope(repoRoot, sessionID)
 			_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
 			if !in.ContinuationActive && (in.FullyIdle == nil || *in.FullyIdle) {
 				_ = telemetry.CompleteSessionStopForSession(repoRoot, sessionID)
@@ -1095,10 +1126,10 @@ func HandleStop(in StopInput) StopOutput {
 		recordStopTelemetry()
 		return StopOutput{Decision: "stop"}
 	}
-	st := loadSessionState(in.ConversationID)
+	st := loadSessionState(sessionID)
 	if st.MutatedFiles && !st.RanVerification && !st.StopChecked {
 		st.StopChecked = true
-		_ = saveSessionState(in.ConversationID, st)
+		_ = saveSessionState(sessionID, st)
 		return StopOutput{
 			Decision: "continue",
 			Reason:   "ODD Close check: files were modified in this turn without an observed verification command. Run focused checks (or state explicitly why runnable tests do not apply) and include the mandatory `Risk: item N (<reason>)` or `Risk: none` line before closing.",
@@ -1153,15 +1184,32 @@ func collectStrings(v any, out *[]string) {
 	}
 }
 
+const envAntigravityRootConversationID = "ANTIGRAVITY_ROOT_CONVERSATION_ID"
+
+func detectNativeChild(in CommonInput) (bool, []string) {
+	if strings.TrimSpace(in.TranscriptPath) != "" {
+		if ok, surfaces := parseNativeSubagentSurfaces(in.TranscriptPath); ok {
+			return true, surfaces
+		}
+	}
+	rootID := strings.TrimSpace(os.Getenv(envAntigravityRootConversationID))
+	convID := strings.TrimSpace(in.ConversationID)
+	if rootID != "" && convID != "" && convID != rootID {
+		return true, nil
+	}
+	return false, nil
+}
+
+func isNativeChild(in CommonInput) bool {
+	ok, _ := detectNativeChild(in)
+	return ok
+}
+
 func isAnyChild(common CommonInput) bool {
 	if isChildProcess() {
 		return true
 	}
-	if strings.TrimSpace(common.TranscriptPath) != "" {
-		isNativeChild, _ := parseNativeSubagentSurfaces(common.TranscriptPath)
-		return isNativeChild
-	}
-	return false
+	return isNativeChild(common)
 }
 
 func resolveTelemetryRepoRoot(cwd string) string {
@@ -1265,16 +1313,14 @@ func extractNativeAgentParams(args map[string]any) (role, model string) {
 func recordPostToolNativeAgent(repoRoot, sessionID string, args map[string]any, errStr string, extra postToolUseExtra) {
 	outText := extra.combinedText()
 	roleName, _ := extractNativeAgentParams(args)
-	if subConvID := telemetry.ExtractSubagentConversationID(outText); subConvID != "" {
-		_ = telemetry.AttachNativeAgentConversationForSession(repoRoot, sessionID, roleName, subConvID)
-	}
-
-	hasErr := strings.TrimSpace(errStr) != "" ||
-		(extra.ExitCode != nil && *extra.ExitCode != 0) ||
-		(extra.ExitCodeSnake != nil && *extra.ExitCodeSnake != 0)
-
-	if !hasErr && strings.Contains(strings.ToLower(outText), "created the following subagent") {
-		return
+	hasErr := hasToolError(errStr, extra)
+	if !hasErr {
+		if subConvID := telemetry.ExtractSubagentConversationID(outText); subConvID != "" {
+			_ = telemetry.AttachNativeAgentConversationForSession(repoRoot, sessionID, roleName, subConvID)
+		}
+		if strings.Contains(strings.ToLower(outText), "created the following subagent") {
+			return
+		}
 	}
 
 	status := "done"
