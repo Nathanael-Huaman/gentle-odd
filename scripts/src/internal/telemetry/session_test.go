@@ -1467,3 +1467,218 @@ func TestLoadProjectAggregateStateIncludesLegacyWithEmptyConversationID(t *testi
 		t.Fatalf("expected newest session conv-1 in agg.Session, got %+v", agg.Session)
 	}
 }
+
+func TestSweepStaleTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	now := time.Now().UTC()
+
+	if staleTempFileTTL != 10*time.Minute {
+		t.Fatalf("staleTempFileTTL = %v, want 10m", staleTempFileTTL)
+	}
+
+	writeWithAge := func(p string, age time.Duration) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte("tmp"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	staleTmp1 := filepath.Join(dir, "repo-1234.json.tmp.111")
+	staleTmp2 := filepath.Join(dir, "quota.json.tmp.222")
+	freshTmp := filepath.Join(dir, "repo-1234.json.tmp.fresh")
+	boundaryTmp := filepath.Join(dir, "repo-1234.json.tmp.boundary")
+	oldJSON := filepath.Join(dir, "repo-1234.json")
+	oldLock := filepath.Join(dir, "repo-1234.json.lock")
+	subDirTmp := filepath.Join(dir, "subdir.tmp.dir")
+
+	writeWithAge(staleTmp1, staleTempFileTTL+time.Minute)
+	writeWithAge(staleTmp2, 24*time.Hour)
+	writeWithAge(freshTmp, staleTempFileTTL-time.Minute)
+	writeWithAge(boundaryTmp, staleTempFileTTL)
+	writeWithAge(oldJSON, 48*time.Hour)
+	writeWithAge(oldLock, 48*time.Hour)
+	if err := os.MkdirAll(subDirTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldTS := now.Add(-time.Hour)
+	_ = os.Chtimes(subDirTmp, oldTS, oldTS)
+
+	outsideTarget := filepath.Join(outside, "target.json")
+	writeWithAge(outsideTarget, 2*time.Hour)
+	symlinkTmp := filepath.Join(dir, "escape.json.tmp.sym")
+	if err := os.Symlink(outsideTarget, symlinkTmp); err != nil {
+		t.Fatal(err)
+	}
+
+	outsideDir := filepath.Join(outside, "dir")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dirSymlinkTmp := filepath.Join(dir, "dirlink.tmp.sym")
+	if err := os.Symlink(outsideDir, dirSymlinkTmp); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing directory must be a safe no-op.
+	sweepStaleTempFiles(filepath.Join(dir, "does-not-exist"), now, staleTempFileTTL)
+
+	// Zero grace falls back to staleTempFileTTL.
+	sweepStaleTempFiles(dir, now, 0)
+
+	for _, removed := range []string{staleTmp1, staleTmp2} {
+		if _, err := os.Lstat(removed); !os.IsNotExist(err) {
+			t.Errorf("expected stale temp file %q to be removed, lstat err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{freshTmp, boundaryTmp, oldJSON, oldLock, subDirTmp, symlinkTmp, dirSymlinkTmp, outsideTarget} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("expected %q to be preserved, lstat err=%v", kept, err)
+		}
+	}
+}
+
+func TestStaleTempFileSweepWiredIntoScopesSessionsAndLiveDir(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	outside := t.TempDir()
+	now := time.Now().UTC()
+
+	seedTempArtifacts := func(dir, prefix string) (stalePath, freshPath, keepJSON, keepLock, symPath, outsideFile string) {
+		t.Helper()
+		if err := ensureLiveDir(dir); err != nil {
+			t.Fatal(err)
+		}
+		setAge := func(p string, content string, age time.Duration) {
+			t.Helper()
+			if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ts := now.Add(-age)
+			if err := os.Chtimes(p, ts, ts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stalePath = filepath.Join(dir, prefix+".json.tmp.stale")
+		freshPath = filepath.Join(dir, prefix+".json.tmp.fresh")
+		keepJSON = filepath.Join(dir, prefix+"-keep.json")
+		keepLock = filepath.Join(dir, prefix+"-keep.json.lock")
+		outsideFile = filepath.Join(outside, prefix+"-outside.txt")
+		symPath = filepath.Join(dir, prefix+".json.tmp.sym")
+
+		setAge(stalePath, "stale", staleTempFileTTL+2*time.Minute)
+		setAge(freshPath, "fresh", 30*time.Second)
+		setAge(keepJSON, "{}", 2*time.Hour)
+		setAge(keepLock, "", 2*time.Hour)
+		setAge(outsideFile, "secret", 2*time.Hour)
+		if err := os.Symlink(outsideFile, symPath); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	// 1. ScopesDir via BindScope -> pruneStaleScopes.
+	scopeStale, scopeFresh, scopeJSON, scopeLock, scopeSym, scopeOutside := seedTempArtifacts(ScopesDir(), "scope-orphan")
+	if err := BindScope("scope-active", repo, "conv-active"); err != nil {
+		t.Fatalf("BindScope failed: %v", err)
+	}
+	if _, err := os.Lstat(scopeStale); !os.IsNotExist(err) {
+		t.Errorf("ScopesDir stale temp %q not removed: %v", scopeStale, err)
+	}
+	for _, kept := range []string{scopeFresh, scopeJSON, scopeLock, scopeSym, scopeOutside} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("ScopesDir preserved file %q missing: %v", kept, err)
+		}
+	}
+
+	// 2a. SessionsDir with zero valid .json files via ListRepoSessions -> listAndPruneRepoSessionFiles.
+	sessStaleEmpty, sessFreshEmpty, _, _, _, _ := seedTempArtifacts(SessionsDir(repo), "sess-empty")
+	sessions, err := ListRepoSessions(repo)
+	if err != nil {
+		t.Fatalf("ListRepoSessions failed: %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("expected 0 sessions, got %+v", sessions)
+	}
+	if _, err := os.Lstat(sessStaleEmpty); !os.IsNotExist(err) {
+		t.Errorf("SessionsDir (empty) stale temp %q not removed: %v", sessStaleEmpty, err)
+	}
+	if _, err := os.Lstat(sessFreshEmpty); err != nil {
+		t.Errorf("SessionsDir (empty) fresh temp %q missing: %v", sessFreshEmpty, err)
+	}
+
+	// 2b. SessionsDir with an active session file via ListRepoSessions.
+	if err := UpdateSessionForSession(repo, "sess-active-1", func(s *SessionInfo, _ time.Time) {
+		s.State = "working"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sessStale, sessFresh, sessJSON, sessLock, sessSym, sessOutside := seedTempArtifacts(SessionsDir(repo), "sess-orphan")
+	sessions, err = ListRepoSessions(repo)
+	if err != nil {
+		t.Fatalf("ListRepoSessions with active session failed: %v", err)
+	}
+	if len(sessions) != 1 || sessions[0].ConversationID != "sess-active-1" {
+		t.Fatalf("unexpected sessions: %+v", sessions)
+	}
+	if _, err := os.Lstat(sessStale); !os.IsNotExist(err) {
+		t.Errorf("SessionsDir stale temp %q not removed: %v", sessStale, err)
+	}
+	for _, kept := range []string{sessFresh, sessJSON, sessLock, sessSym, sessOutside, SessionStatePath(repo, "sess-active-1")} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("SessionsDir preserved file %q missing: %v", kept, err)
+		}
+	}
+
+	// 3a. LiveDir via UpdateSession -> updateStateAtPath.
+	liveStale1, liveFresh1, liveJSON1, liveLock1, liveSym1, liveOutside1 := seedTempArtifacts(LiveDir(), "repo-orphan-1")
+	if err := UpdateSession(repo, func(s *SessionInfo) {
+		s.State = "working"
+	}); err != nil {
+		t.Fatalf("UpdateSession failed: %v", err)
+	}
+	if _, err := os.Lstat(liveStale1); !os.IsNotExist(err) {
+		t.Errorf("LiveDir stale temp %q not removed by UpdateSession: %v", liveStale1, err)
+	}
+	for _, kept := range []string{liveFresh1, liveJSON1, liveLock1, liveSym1, liveOutside1} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("LiveDir preserved file %q missing after UpdateSession: %v", kept, err)
+		}
+	}
+
+	// 3b. LiveDir via UpdateSessionForSession -> updateStateAtPath (even though target is in SessionsDir).
+	liveStale2 := filepath.Join(LiveDir(), "repo-orphan-2.json.tmp.stale")
+	if err := os.WriteFile(liveStale2, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTS := now.Add(-staleTempFileTTL - time.Minute)
+	if err := os.Chtimes(liveStale2, oldTS, oldTS); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSessionForSession(repo, "sess-active-2", func(s *SessionInfo, _ time.Time) {
+		s.State = "working"
+	}); err != nil {
+		t.Fatalf("UpdateSessionForSession failed: %v", err)
+	}
+	if _, err := os.Lstat(liveStale2); !os.IsNotExist(err) {
+		t.Errorf("LiveDir stale temp %q not removed by UpdateSessionForSession: %v", liveStale2, err)
+	}
+
+	// 3c. LiveDir via SaveQuotaCache.
+	quotaStale, quotaFresh, quotaKeepJSON, quotaKeepLock, quotaSym, quotaOutside := seedTempArtifacts(LiveDir(), "quota-orphan")
+	if err := SaveQuotaCache(&QuotaSnapshot{FetchedAt: now, Groups: []QuotaGroup{}}); err != nil {
+		t.Fatalf("SaveQuotaCache failed: %v", err)
+	}
+	if _, err := os.Lstat(quotaStale); !os.IsNotExist(err) {
+		t.Errorf("LiveDir stale temp %q not removed by SaveQuotaCache: %v", quotaStale, err)
+	}
+	for _, kept := range []string{quotaFresh, quotaKeepJSON, quotaKeepLock, quotaSym, quotaOutside, QuotaCachePath()} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("LiveDir preserved file %q missing after SaveQuotaCache: %v", kept, err)
+		}
+	}
+}

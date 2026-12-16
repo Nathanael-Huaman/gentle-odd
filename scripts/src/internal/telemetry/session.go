@@ -44,6 +44,7 @@ func isScopeFileStale(path string, now time.Time) (bool, bool) {
 
 func pruneStaleScopes(now time.Time, skipPath string) {
 	dir := ScopesDir()
+	sweepStaleTempFiles(dir, now, staleTempFileTTL)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -293,11 +294,11 @@ func listAndPruneRepoSessionFiles(canon string) ([]loadedSessionFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now().UTC()
+	sweepStaleTempFiles(SessionsDir(canon), now, staleTempFileTTL)
 	if len(loaded) == 0 {
 		return nil, nil
 	}
-
-	now := time.Now().UTC()
 	sort.Slice(loaded, func(i, j int) bool {
 		if !loaded[i].updatedAt.Equal(loaded[j].updatedAt) {
 			return loaded[i].updatedAt.After(loaded[j].updatedAt)

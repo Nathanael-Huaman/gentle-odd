@@ -37,6 +37,7 @@ const (
 
 	staleScopeTTL        = 24 * time.Hour
 	staleSessionTTL      = 7 * 24 * time.Hour
+	staleTempFileTTL     = 10 * time.Minute
 	maxRetainedSessions  = 50
 	maxSyncSessions      = 16
 	syncSessionTTL       = 24 * time.Hour
@@ -583,6 +584,41 @@ func writeJSONAtomic(targetPath string, v any) error {
 	return nil
 }
 
+// sweepStaleTempFiles removes orphaned regular *.tmp.* files in dir older than grace.
+// Symlinks, directories, non-regular files, and normal .json/.lock files are never touched.
+func sweepStaleTempFiles(dir string, now time.Time, grace time.Duration) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if grace <= 0 {
+		grace = staleTempFileTTL
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.Contains(name, ".tmp.") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		info, err := os.Lstat(full)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) > grace {
+			_ = os.Remove(full)
+		}
+	}
+}
+
 func containsASCIIControl(s string) bool {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
@@ -682,7 +718,7 @@ func updateStateForSession(repoRoot, sessionID string, fn func(st *RepoLiveState
 
 func updateStateAtPath(canonRoot, targetPath, fallbackSessionID string, fn func(st *RepoLiveState, now time.Time)) error {
 	sid := strings.TrimSpace(fallbackSessionID)
-	return withFileLock(targetPath, func() error {
+	err := withFileLock(targetPath, func() error {
 		st, err := readRepoStateUnlocked(targetPath, canonRoot)
 		if err != nil {
 			// Recover cleanly from corrupt JSON by starting fresh rather than failing future writes.
@@ -700,6 +736,15 @@ func updateStateAtPath(canonRoot, targetPath, fallbackSessionID string, fn func(
 		st.UpdatedAt = now
 		return writeJSONAtomic(targetPath, st)
 	})
+	if err == nil {
+		now := time.Now().UTC()
+		liveDir := LiveDir()
+		sweepStaleTempFiles(liveDir, now, staleTempFileTTL)
+		if dir := filepath.Dir(targetPath); dir != liveDir {
+			sweepStaleTempFiles(dir, now, staleTempFileTTL)
+		}
+	}
+	return err
 }
 
 // UpdateSession atomically updates Session fields for repoRoot.
@@ -1175,9 +1220,13 @@ func SaveQuotaCache(q *QuotaSnapshot) error {
 		return fmt.Errorf("quota snapshot is nil")
 	}
 	path := QuotaCachePath()
-	return withFileLock(path, func() error {
+	err := withFileLock(path, func() error {
 		return writeJSONAtomic(path, q)
 	})
+	if err == nil {
+		sweepStaleTempFiles(LiveDir(), time.Now().UTC(), staleTempFileTTL)
+	}
+	return err
 }
 
 // RefreshQuota returns a fresh cached quota snapshot if within ttl, or runs `agy usage --json`
