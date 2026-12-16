@@ -2110,7 +2110,7 @@ func detectDatabaseDestructionText(head string, idx int, full string) (Destructi
 // heredocs, here-strings, process substitutions, background execution, function declarations,
 // arbitrary interpreters, dangerous env overrides, or mutating commands/flags.
 func CheckChildShellMutation(command, repoRoot string, readOnly bool, allowedSurfaces []string) (string, bool) {
-	return CheckChildShellMutationForRole(command, repoRoot, readOnly, allowedSurfaces, "", "")
+	return CheckChildShellMutationForRole(command, repoRoot, readOnly, allowedSurfaces, "", repoRoot)
 }
 
 // CheckChildShellMutationForRole applies the child policy with verifier scratch context.
@@ -2349,7 +2349,7 @@ func checkChildCallExpr(call *syntax.CallExpr, role, cwd, repoRoot string) (stri
 	case "pytest", "jest", "vitest", "mocha", "rspec", "phpunit":
 		return checkChildTestRunnerCommand(head, args)
 	case "tsc":
-		return checkChildTscCommand(args)
+		return checkChildTscCommand(args, cwd, cwd, repoRoot)
 	case "agy":
 		return checkChildAgyCommand(args)
 	default:
@@ -3715,35 +3715,51 @@ func parsePkgMgrLeadingDirFlag(head string, args []parsedWord, idx int) (dirVal 
 	return args[idx+1].value, args[idx+1], idx + 2, true, ""
 }
 
-func isSafePkgMgrDir(dirWord parsedWord, rawVal, cwd, repoRoot string) bool {
-	if dirWord.hasDynamic || dirWord.hasDollarQuote || dirWord.hasGlob || dirWord.hasTilde || dirWord.hasBrace {
+func hasSafeLiteralChildPathSyntax(w parsedWord, val string) bool {
+	if w.hasDynamic || w.hasDollarQuote || w.hasGlob || w.hasTilde || w.hasBrace || strings.ContainsAny(w.raw, "{}") {
 		return false
 	}
-	if strings.TrimSpace(rawVal) == "" || strings.HasPrefix(rawVal, "-") || strings.HasPrefix(rawVal, "~") || strings.IndexByte(rawVal, 0) >= 0 {
+	if strings.TrimSpace(val) == "" || strings.HasPrefix(val, "-") || strings.HasPrefix(val, "~") || strings.IndexByte(val, 0) >= 0 {
 		return false
 	}
-	if strings.ContainsAny(rawVal, "$`*?[{}\r\n") || strings.ContainsAny(dirWord.raw, "{}") {
+	if strings.ContainsAny(val, "$`*?[{}\r\n") {
 		return false
 	}
-	normVal := strings.ReplaceAll(rawVal, `\`, "/")
-	for _, part := range strings.Split(normVal, "/") {
+	norm := strings.ReplaceAll(val, `\`, "/")
+	for _, part := range strings.Split(norm, "/") {
 		if part == ".." {
 			return false
 		}
 	}
+	return true
+}
 
+func isContainedChildPath(baseDir, rawVal, cwd, repoRoot string, allowAbs bool) bool {
 	hasValidRepo := strings.TrimSpace(repoRoot) != "" && filepath.IsAbs(repoRoot)
 	trimCwd := strings.TrimSpace(cwd)
-	hasValidCwd := trimCwd != "" && filepath.IsAbs(trimCwd)
+	if trimCwd == "" || !filepath.IsAbs(trimCwd) {
+		return false
+	}
+	trimBase := strings.TrimSpace(baseDir)
+	if trimBase == "" {
+		trimBase = trimCwd
+	}
+	if !filepath.IsAbs(trimBase) {
+		return false
+	}
 
 	isDisjointScratchCwd := false
-	if hasValidCwd && tempDescendant(trimCwd) {
+	if tempDescendant(trimCwd) {
 		if !hasValidRepo || !pathsOverlap(resolveAbsForOverlap(repoRoot), resolveAbsForOverlap(trimCwd)) {
 			isDisjointScratchCwd = true
 		}
 	}
 
-	if filepath.IsAbs(rawVal) {
+	normVal := strings.ReplaceAll(rawVal, `\`, "/")
+	if filepath.IsAbs(rawVal) || filepath.IsAbs(normVal) || strings.HasPrefix(normVal, "/") {
+		if !allowAbs {
+			return false
+		}
 		if hasValidRepo {
 			if _, err := ResolveRepoRelative(repoRoot, rawVal); err == nil {
 				return true
@@ -3757,31 +3773,36 @@ func isSafePkgMgrDir(dirWord parsedWord, rawVal, cwd, repoRoot string) bool {
 		return false
 	}
 
-	if trimCwd == "" {
-		if !hasValidRepo {
-			return false
-		}
-		_, err := ResolveRepoRelative(repoRoot, rawVal)
-		return err == nil
-	}
-	if !hasValidCwd {
-		return false
-	}
+	relVal := filepath.FromSlash(normVal)
 	if hasValidRepo {
-		if _, err := ResolveRepoRelative(repoRoot, trimCwd); err == nil {
-			resolvedCwd, rerr := resolveDeepestSymlink(trimCwd)
+		if _, err := ResolveRepoRelative(repoRoot, trimBase); err == nil {
+			resolvedBase, rerr := resolveDeepestSymlink(trimBase)
 			if rerr != nil {
 				return false
 			}
-			_, err := ResolveRepoRelative(repoRoot, filepath.Join(resolvedCwd, rawVal))
+			_, err := ResolveRepoRelative(repoRoot, filepath.Join(resolvedBase, relVal))
 			return err == nil
 		}
 	}
 	if isDisjointScratchCwd {
-		_, err := ResolveRepoRelative(trimCwd, rawVal)
+		if _, err := ResolveRepoRelative(trimCwd, trimBase); err != nil {
+			return false
+		}
+		resolvedBase, rerr := resolveDeepestSymlink(trimBase)
+		if rerr != nil {
+			return false
+		}
+		_, err := ResolveRepoRelative(trimCwd, filepath.Join(resolvedBase, relVal))
 		return err == nil
 	}
 	return false
+}
+
+func isSafePkgMgrDir(dirWord parsedWord, rawVal, cwd, repoRoot string) bool {
+	if !hasSafeLiteralChildPathSyntax(dirWord, rawVal) {
+		return false
+	}
+	return isContainedChildPath(cwd, rawVal, cwd, repoRoot, true)
 }
 
 func checkChildPkgMgrCommand(head string, args []parsedWord, cwd, repoRoot string) (string, bool) {
@@ -3796,6 +3817,7 @@ func checkChildPkgMgrCommand(head string, args []parsedWord, cwd, repoRoot strin
 
 	idx := 0
 	seenDirFlag := false
+	effectiveDir := strings.TrimSpace(cwd)
 	for idx < len(args) {
 		v := args[idx].value
 		if !strings.HasPrefix(v, "-") || v == "--" || v == "--version" || v == "-v" {
@@ -3816,6 +3838,16 @@ func checkChildPkgMgrCommand(head string, args []parsedWord, cwd, repoRoot strin
 		}
 		seenDirFlag = true
 		idx = nextIdx
+		normDir := strings.ReplaceAll(dirVal, `\`, "/")
+		if filepath.IsAbs(dirVal) || filepath.IsAbs(normDir) || strings.HasPrefix(normDir, "/") {
+			effectiveDir = filepath.Clean(dirVal)
+		} else {
+			resolvedCwd, rerr := resolveDeepestSymlink(effectiveDir)
+			if rerr != nil {
+				return fmt.Sprintf("Gentle ODD child safety blocked unsafe or escaping %s directory %q.", head, dirVal), true
+			}
+			effectiveDir = filepath.Join(resolvedCwd, filepath.FromSlash(normDir))
+		}
 	}
 
 	subArgs := args[idx:]
@@ -3883,13 +3915,16 @@ func checkChildPkgMgrCommand(head string, args []parsedWord, cwd, repoRoot strin
 		}
 		return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s run script (only test/test:unit/test:e2e/lint/typecheck/check allowed).", head), true
 	case "exec":
-		return checkChildPkgMgrExec(head, subArgs[1:])
+		if head != "npm" && head != "pnpm" && head != "yarn" {
+			return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s subcommand %q.", head, sub), true
+		}
+		return checkChildPkgMgrExec(head, subArgs[1:], effectiveDir, cwd, repoRoot)
 	default:
 		return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s subcommand %q.", head, sub), true
 	}
 }
 
-func checkChildPkgMgrExec(head string, args []parsedWord) (string, bool) {
+func checkChildPkgMgrExec(head string, args []parsedWord, baseDir, cwd, repoRoot string) (string, bool) {
 	if len(args) > 0 && args[0].value == "--" {
 		args = args[1:]
 	}
@@ -3904,7 +3939,7 @@ func checkChildPkgMgrExec(head string, args []parsedWord) (string, bool) {
 	rest := args[1:]
 	switch tool {
 	case "tsc":
-		return checkChildTscCommand(rest)
+		return checkChildTscCommand(rest, baseDir, cwd, repoRoot)
 	case "vitest", "jest":
 		return checkChildTestRunnerCommand(tool, rest)
 	case "eslint":
@@ -4192,13 +4227,13 @@ func checkChildTestRunnerFlags(head string, args []parsedWord) (string, bool) {
 	afterDash := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic %s argument %q.", head, a.raw), true
+		}
 		v := a.value
 		if !afterDash && v == "--" {
 			afterDash = true
 			continue
-		}
-		if !afterDash && (a.hasDynamic || a.hasDollarQuote) {
-			return fmt.Sprintf("Gentle ODD child safety blocked dynamic %s argument %q.", head, a.raw), true
 		}
 		if !strings.HasPrefix(v, "-") {
 			if head == "vitest" && (v == "init" || v == "dev" || v == "watch") {
@@ -4239,28 +4274,13 @@ func checkChildTestRunnerCommand(head string, args []parsedWord) (string, bool) 
 	return checkChildTestRunnerFlags(head, args)
 }
 
-func checkChildTscCommand(args []parsedWord) (string, bool) {
+func checkChildTscCommand(args []parsedWord, baseDir, cwd, repoRoot string) (string, bool) {
 	hasNoEmit := false
 	isValidTscProjectPath := func(w parsedWord, val string) bool {
-		if w.hasDynamic || w.hasDollarQuote || w.hasGlob || w.hasTilde || w.hasBrace || strings.ContainsAny(w.raw, "{}") {
+		if !hasSafeLiteralChildPathSyntax(w, val) {
 			return false
 		}
-		if strings.TrimSpace(val) == "" || strings.HasPrefix(val, "-") || strings.HasPrefix(val, "~") || strings.IndexByte(val, 0) >= 0 {
-			return false
-		}
-		if strings.ContainsAny(val, "$`*?[{}\r\n") {
-			return false
-		}
-		norm := strings.ReplaceAll(val, `\`, "/")
-		if filepath.IsAbs(val) || filepath.IsAbs(norm) || strings.HasPrefix(norm, "/") {
-			return false
-		}
-		for _, part := range strings.Split(norm, "/") {
-			if part == ".." {
-				return false
-			}
-		}
-		return true
+		return isContainedChildPath(baseDir, val, cwd, repoRoot, false)
 	}
 
 	for i := 0; i < len(args); i++ {

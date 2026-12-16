@@ -2186,6 +2186,7 @@ func TestChildPkgMgrDirFlagsAndExecAllowlist_S1(t *testing.T) {
 		"yarn --cwd=apps/web check",
 		"bun --cwd apps/web test",
 		"bun --cwd=apps/web run test:unit",
+		"bun --cwd apps/web run test:e2e",
 		"pnpm -C " + filepath.Join(repo, "apps", "web") + " test",
 		"pnpm exec tsc --noEmit",
 		"pnpm -C apps/web exec tsc --noEmit --incremental false --pretty --skipLibCheck",
@@ -2203,7 +2204,6 @@ func TestChildPkgMgrDirFlagsAndExecAllowlist_S1(t *testing.T) {
 		"npm exec -- eslint --ext .ts,.tsx src/",
 		"pnpm exec playwright test",
 		"pnpm -C apps/web exec playwright test tests/e2e/auth.spec.ts --project=chromium --grep login --list",
-		"bun exec playwright test --reporter=list --workers=2",
 	}
 	for _, cmd := range allowedRepo {
 		if reason, blocked := CheckChildShellMutation(cmd, repo, true, nil); blocked {
@@ -2364,6 +2364,7 @@ func TestChildPkgMgrDirFlagsAndExecAllowlist_S1(t *testing.T) {
 		"npm run dev",
 		"yarn add foo",
 		"bun install",
+		"bun exec playwright test --reporter=list --workers=2",
 		`pnpm -C apps/web exec node -e "1"`,
 		`pnpm -C apps/web exec sh -c "echo hi"`,
 		`pnpm -C apps/web test -- --eval "1"`,
@@ -2500,6 +2501,180 @@ func TestChildPkgMgrSecurityHardening_T5b(t *testing.T) {
 		}
 		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
 			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+}
+
+func TestChildGuardT7Corrections_RISK001_002_003_REL001(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	scratch := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "frontend"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(scratch, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-outside-dir", filepath.Join(repo, "dangling-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "apps", "web", "escape-sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(scratch, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repo, filepath.Join(scratch, "repo-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	surfaces := []string{"apps/web/**"}
+
+	// 1. RISK-001: empty cwd (e.g., HandlePreToolUse cmdCwdConflict) must fail closed in isSafePkgMgrDir and isValidTscProjectPath.
+	emptyCwdBlocked := []string{
+		"pnpm -C apps/web test",
+		"pnpm --dir=apps/web test",
+		"npm --prefix apps/web test",
+		"yarn --cwd apps/web test",
+		"bun --cwd apps/web test",
+		"pnpm -C " + filepath.Join(repo, "apps", "web") + " test",
+		"tsc --noEmit -p tsconfig.json",
+		"pnpm exec tsc --noEmit -p tsconfig.json",
+	}
+	for _, cmd := range emptyCwdBlocked {
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-worker", ""); !blocked {
+			t.Errorf("RISK-001 read-only empty cwd should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, false, surfaces, "gentle-ai-worker", ""); !blocked {
+			t.Errorf("RISK-001 writer empty cwd should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "", ""); !blocked {
+			t.Errorf("RISK-001 empty role+cwd should block %q", cmd)
+		}
+	}
+	if _, blocked := CheckChildShellMutation("pnpm -C apps/web test", "", true, nil); !blocked {
+		t.Errorf("RISK-001 empty repoRoot in CheckChildShellMutation should block relative -C")
+	}
+
+	// 2. RISK-002: symlink-aware containment in isValidTscProjectPath (repo & scratch, direct tsc & pkg-mgr exec tsc).
+	tscSymlinkBlocked := []string{
+		"pnpm exec tsc --noEmit -p escape-dir/tsconfig.json",
+		"pnpm exec tsc --noEmit --project=escape-dir/tsconfig.json",
+		"pnpm exec tsc --noEmit -p dangling-dir/tsconfig.json",
+		"tsc --noEmit -p escape-dir/tsconfig.json",
+		"tsc --noEmit --project=escape-dir/tsconfig.json",
+		"pnpm -C apps/web exec tsc --noEmit -p escape-sub/tsconfig.json",
+		"npm exec -- tsc --noEmit -p escape-dir/tsconfig.json",
+		"yarn exec tsc --noEmit --project=escape-dir/tsconfig.json",
+	}
+	for _, cmd := range tscSymlinkBlocked {
+		if _, blocked := CheckChildShellMutation(cmd, repo, true, nil); !blocked {
+			t.Errorf("RISK-002 read-only child should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); !blocked {
+			t.Errorf("RISK-002 writer child should block %q", cmd)
+		}
+	}
+
+	tscScratchBlocked := []string{
+		"pnpm exec tsc --noEmit -p escape-dir/tsconfig.json",
+		"pnpm exec tsc --noEmit -p repo-link/tsconfig.json",
+		"tsc --noEmit -p escape-dir/tsconfig.json",
+		"tsc --noEmit --project=repo-link/tsconfig.json",
+	}
+	for _, cmd := range tscScratchBlocked {
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); !blocked {
+			t.Errorf("RISK-002 scratch verifier should block %q", cmd)
+		}
+	}
+
+	tscAllowed := []string{
+		"pnpm exec tsc --noEmit -p apps/web/tsconfig.json",
+		"pnpm -C apps/web exec tsc --noEmit -p tsconfig.json",
+		"tsc --noEmit -p apps/web/tsconfig.json",
+	}
+	for _, cmd := range tscAllowed {
+		if reason, blocked := CheckChildShellMutation(cmd, repo, true, nil); blocked {
+			t.Errorf("RISK-002 read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); blocked {
+			t.Errorf("RISK-002 scratch verifier should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+	if reason, blocked := CheckChildShellMutationForRole("pnpm -C . exec tsc --noEmit -p tsconfig.json", repo, true, nil, "gentle-ai-worker", filepath.Join(repo, "apps", "api")); blocked {
+		t.Errorf("RISK-002 subdir cwd should allow repo-contained tsc -p, blocked: %s", reason)
+	}
+
+	// 3. RISK-003: bun exec blocked, while bun --cwd frontend test / run test:e2e remain allowed.
+	bunBlocked := []string{
+		"bun exec playwright test --reporter=list --workers=2",
+		"bun exec vitest run",
+		"bun exec tsc --noEmit",
+		"bun exec eslint .",
+		"bun --cwd frontend exec tsc --noEmit",
+		"bun --cwd=frontend exec vitest run",
+	}
+	for _, cmd := range bunBlocked {
+		if _, blocked := CheckChildShellMutation(cmd, repo, true, nil); !blocked {
+			t.Errorf("RISK-003 read-only child should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); !blocked {
+			t.Errorf("RISK-003 writer child should block %q", cmd)
+		}
+	}
+
+	bunAllowed := []string{
+		"bun --cwd frontend test",
+		"bun --cwd frontend run test:e2e",
+		"bun --cwd=frontend run test:unit",
+	}
+	for _, cmd := range bunAllowed {
+		if reason, blocked := CheckChildShellMutation(cmd, repo, true, nil); blocked {
+			t.Errorf("RISK-003 read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); blocked {
+			t.Errorf("RISK-003 writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+
+	// 4. REL-001: checkChildTestRunnerFlags rejects dynamic / dollar-quoted args after --.
+	testRunnerBlocked := []string{
+		"vitest run -- $X",
+		"vitest run -- $'a'",
+		"jest -- $X",
+		"jest -- $'a'",
+		"pytest -- $X",
+		"mocha -- $X",
+	}
+	for _, cmd := range testRunnerBlocked {
+		if _, blocked := CheckChildShellMutation(cmd, repo, true, nil); !blocked {
+			t.Errorf("REL-001 read-only child should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); !blocked {
+			t.Errorf("REL-001 writer child should block %q", cmd)
+		}
+	}
+
+	testRunnerAllowed := []string{
+		"vitest run -- src/auth.test.ts",
+		"jest -- src/auth.test.ts",
+	}
+	for _, cmd := range testRunnerAllowed {
+		if reason, blocked := CheckChildShellMutation(cmd, repo, true, nil); blocked {
+			t.Errorf("REL-001 read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); blocked {
+			t.Errorf("REL-001 writer child should allow %q, blocked: %s", cmd, reason)
 		}
 	}
 }

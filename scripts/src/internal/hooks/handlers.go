@@ -794,6 +794,12 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 			return attachAdvisory(out, advisory)
 		}
 		if anyChild {
+			if cmdCwdConflict {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   "Gentle ODD child safety: conflicting working directory arguments in run_command.",
+				}
+			}
 			repoRoot := cwd
 			readOnly := true
 			var allowedSurfaces []string
@@ -1112,7 +1118,7 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 		if isAgentDelegationCommand(cmdLine) {
 			resetDiscoveryState(st)
 		}
-		if verificationCmdRe.MatchString(cmdLine) && !hasToolError(in.Error, extra) {
+		if verificationCmdRe.MatchString(cmdLine) && commandSucceeded(in.Error, extra) {
 			st.RanVerification = true
 		}
 		handleCommitSliceNotice(st, cmdLine, cwd, in.Error, extra)
@@ -1447,12 +1453,12 @@ var (
 	gitCommitFailMarkerRe = regexp.MustCompile(`(?mi)(?:^|\bstderr:\s*)(?:fatal:|error:|aborting commit\b|nothing to commit\b|nothing added to commit\b|no changes added to commit\b|unable to create '[^']*index\.lock')`)
 )
 
-func gitCommitSucceeded(errStr string, extra postToolUseExtra) bool {
-	if hasToolError(errStr, extra) {
+func commandSucceeded(errText string, extra postToolUseExtra) bool {
+	if hasToolError(errText, extra) {
 		return false
 	}
-	combined := extra.combinedText()
 	if extra.ExitCode == nil && extra.ExitCodeSnake == nil {
+		combined := extra.combinedText()
 		for _, re := range []*regexp.Regexp{exitedWithCodeRe, exitStatusTextRe} {
 			if matches := re.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
 				last := matches[len(matches)-1]
@@ -1464,7 +1470,14 @@ func gitCommitSucceeded(errStr string, extra postToolUseExtra) bool {
 			}
 		}
 	}
-	if gitCommitFailMarkerRe.MatchString(combined) {
+	return true
+}
+
+func gitCommitSucceeded(errStr string, extra postToolUseExtra) bool {
+	if !commandSucceeded(errStr, extra) {
+		return false
+	}
+	if gitCommitFailMarkerRe.MatchString(extra.combinedText()) {
 		return false
 	}
 	return true

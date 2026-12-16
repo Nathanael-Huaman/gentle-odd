@@ -4541,3 +4541,184 @@ func TestODDMappingTriggerRefinement_S5(t *testing.T) {
 		t.Fatalf("expected repo-root odd/tasks, skills, rules, and .gemini reads to stay excluded in %s, got %d (%+v)", skillsRepo, st.DiscoveryCalls, st)
 	}
 }
+
+func TestVerificationExitCodeTextCheckAndStop_REL002(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+
+	runPostToolCLI := func(t *testing.T, conv, toolName string, args map[string]any, extra map[string]any) {
+		t.Helper()
+		payload := map[string]any{
+			"conversationId": conv,
+			"cwd":            repo,
+			"lastUserInput":  "fix bug",
+			"toolCall": map[string]any{
+				"name": toolName,
+				"args": args,
+			},
+		}
+		for k, v := range extra {
+			payload[k] = v
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(raw), &out); err != nil {
+			t.Fatalf("RunCLI post-tool-use: %v", err)
+		}
+	}
+
+	failCases := []struct {
+		name  string
+		extra map[string]any
+	}{
+		{
+			name:  "toolResponse_command_exited_with_code_1",
+			extra: map[string]any{"toolResponse": "FAIL\tpkg\nCommand exited with code 1"},
+		},
+		{
+			name:  "stderr_exit_status_2",
+			extra: map[string]any{"stderr": "exit status 2"},
+		},
+		{
+			name:  "multiline_last_exit_code_nonzero",
+			extra: map[string]any{"toolResponse": "Command exited with code 0\nCommand exited with code 1"},
+		},
+		{
+			name:  "structured_exitCode_1",
+			extra: map[string]any{"exitCode": 1},
+		},
+		{
+			name:  "error_string",
+			extra: map[string]any{"error": "exit status 1"},
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run("fail_"+tc.name, func(t *testing.T) {
+			conv := "conv-rel002-fail-" + tc.name
+			runPostToolCLI(t, conv, "edit_file", map[string]any{"Path": filepath.Join(repo, "scripts", "src", "main.go")}, nil)
+			runPostToolCLI(t, conv, "run_command", map[string]any{"CommandLine": "go test ./..."}, tc.extra)
+
+			st := loadSessionState(conv)
+			if !st.MutatedFiles {
+				t.Fatalf("expected MutatedFiles=true, got %+v", st)
+			}
+			if st.RanVerification {
+				t.Fatalf("failing verification (%s) must NOT set RanVerification=true, got %+v", tc.name, st)
+			}
+			stopOut := HandleStop(StopInput{
+				CommonInput:       CommonInput{Cwd: repo, ConversationID: conv},
+				TerminationReason: "NO_TOOL_CALL",
+			})
+			if stopOut.Decision != "continue" {
+				t.Fatalf("expected HandleStop to return continue after failed verification (%s), got %+v", tc.name, stopOut)
+			}
+		})
+	}
+
+	passCases := []struct {
+		name  string
+		extra map[string]any
+	}{
+		{
+			name:  "toolResponse_command_exited_with_code_0",
+			extra: map[string]any{"toolResponse": "ok\tpkg\nCommand exited with code 0"},
+		},
+		{
+			name:  "multiline_last_exit_code_0",
+			extra: map[string]any{"toolResponse": "subtest exited with code 1\nCommand exited with code 0"},
+		},
+		{
+			name:  "structured_exitCode_0_overrides_text",
+			extra: map[string]any{"exitCode": 0, "toolResponse": "log mentions Command exited with code 1"},
+		},
+		{
+			name:  "empty_response_succeeds",
+			extra: nil,
+		},
+	}
+
+	for _, tc := range passCases {
+		t.Run("pass_"+tc.name, func(t *testing.T) {
+			conv := "conv-rel002-pass-" + tc.name
+			runPostToolCLI(t, conv, "edit_file", map[string]any{"Path": filepath.Join(repo, "scripts", "src", "main.go")}, nil)
+			runPostToolCLI(t, conv, "run_command", map[string]any{"CommandLine": "go test ./..."}, tc.extra)
+
+			st := loadSessionState(conv)
+			if !st.RanVerification {
+				t.Fatalf("passing verification (%s) must set RanVerification=true, got %+v", tc.name, st)
+			}
+			stopOut := HandleStop(StopInput{
+				CommonInput:       CommonInput{Cwd: repo, ConversationID: conv},
+				TerminationReason: "NO_TOOL_CALL",
+			})
+			if stopOut.Decision != "stop" {
+				t.Fatalf("expected HandleStop to return stop after passing verification (%s), got %+v", tc.name, stopOut)
+			}
+		})
+	}
+}
+
+func TestChildCmdCwdConflictFailClosed_RISK001(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	otherDir := t.TempDir()
+
+	// 1. GENTLE_ODD_CHILD=1 (worker and verifier) must fail closed on conflicting cwd alias keys
+	// even for allowlisted commands like "go test ./..." and "git status".
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["src/**"]`)
+
+	for _, role := range []string{"gentle-ai-worker", "gentle-ai-verify"} {
+		t.Setenv(runner.EnvRole, role)
+		for _, cmd := range []string{"go test ./...", "git status"} {
+			out := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: repo},
+				ToolCall: ToolCallPayload{
+					Name: "run_command",
+					Args: map[string]any{
+						"CommandLine":      cmd,
+						"Cwd":              repo,
+						"WorkingDirectory": otherDir,
+					},
+				},
+			})
+			if out.Decision != "deny" {
+				t.Fatalf("role=%s cmd=%q with conflicting Cwd/WorkingDirectory = %+v, want deny", role, cmd, out)
+			}
+		}
+	}
+
+	// 2. Native child (TranscriptPath) must also fail closed on conflicting cwd alias keys.
+	clearChildEnv(t)
+	nativeTranscript := filepath.Join(t.TempDir(), "native-child.jsonl")
+	nativeLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=parent-1 content=Work\n\n## Allowed edit surfaces\n- src/**\n"}` + "\n"
+	if err := os.WriteFile(nativeTranscript, []byte(nativeLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nativeOut := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: nativeTranscript},
+		ToolCall: ToolCallPayload{
+			Name: "run_command",
+			Args: map[string]any{
+				"CommandLine": "git status",
+				"Cwd":         repo,
+				"cwd":         repo,
+			},
+		},
+	})
+	if nativeOut.Decision != "deny" {
+		t.Fatalf("native child with conflicting Cwd/cwd = %+v, want deny", nativeOut)
+	}
+}
