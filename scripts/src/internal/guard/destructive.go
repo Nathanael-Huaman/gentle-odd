@@ -3757,7 +3757,8 @@ func isContainedChildPath(baseDir, rawVal, cwd, repoRoot string, allowAbs bool) 
 
 	normVal := strings.ReplaceAll(rawVal, `\`, "/")
 	if filepath.IsAbs(rawVal) || filepath.IsAbs(normVal) || strings.HasPrefix(normVal, "/") {
-		if !allowAbs {
+		// Fail closed on non-absolute paths (e.g. leading backslash `\escape` on POSIX) so ResolveRepoRelative cannot reinterpret them as repoRoot-relative.
+		if !allowAbs || !filepath.IsAbs(rawVal) {
 			return false
 		}
 		if hasValidRepo {

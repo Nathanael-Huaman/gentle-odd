@@ -2678,3 +2678,70 @@ func TestChildGuardT7Corrections_RISK001_002_003_REL001(t *testing.T) {
 		}
 	}
 }
+
+func TestChildGuardT8_RISK005(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	scratch := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "frontend"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Real \escape entry in repoRoot so ResolveRepoRelative(repoRoot, `\escape`) succeeds if reached.
+	if err := os.MkdirAll(filepath.Join(repo, `\escape`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(scratch, "frontend"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(scratch, `\escape`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "apps", "web", `\escape`)); err != nil {
+		t.Fatal(err)
+	}
+
+	surfaces := []string{"apps/web/**"}
+
+	blocked := []string{
+		`pnpm -C "\escape" test`,
+		`pnpm -C '\escape' test`,
+		`pnpm --dir="\escape" test`,
+		`npm --prefix "\escape" test`,
+		`yarn --cwd "\escape" test`,
+		`bun --cwd "\escape" test`,
+	}
+	for _, cmd := range blocked {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("RISK-005 read-only repo child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
+			t.Errorf("RISK-005 writer repo child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); !isBlocked {
+			t.Errorf("RISK-005 disjoint scratch verifier should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-worker", filepath.Join(repo, "apps", "web")); !isBlocked {
+			t.Errorf("RISK-005 subdir cwd child should block %q", cmd)
+		}
+	}
+
+	allowedRepo := []string{
+		"pnpm -C " + filepath.Join(repo, "apps", "web") + " test",
+		"pnpm -C frontend test",
+	}
+	for _, cmd := range allowedRepo {
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); isBlocked {
+			t.Errorf("RISK-005 read-only repo child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("RISK-005 writer repo child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+	if reason, isBlocked := CheckChildShellMutationForRole("pnpm -C frontend test", repo, true, nil, "gentle-ai-verify", scratch); isBlocked {
+		t.Errorf("RISK-005 disjoint scratch verifier should allow relative frontend dir, blocked: %s", reason)
+	}
+}
