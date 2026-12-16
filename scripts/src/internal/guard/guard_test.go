@@ -2128,3 +2128,247 @@ func TestParseAllowedEditSurfacesCRLF_S7(t *testing.T) {
 		t.Errorf("IsMarkdownHeadingLine(%q) = true, want false (4-space indent)", "    ## Next")
 	}
 }
+
+func TestChildPkgMgrDirFlagsAndExecAllowlist_S1(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	scratch := t.TempDir()
+
+	repoSub := filepath.Join(repo, "apps", "api")
+	if err := os.MkdirAll(repoSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(scratch, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-outside-dir", filepath.Join(repo, "dangling-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(scratch, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-outside-dir", filepath.Join(scratch, "dangling-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repo, filepath.Join(scratch, "repo-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	surfaces := []string{"apps/web/**"}
+
+	allowedRepo := []string{
+		"pnpm -C apps/web test",
+		"pnpm -C=apps/web lint",
+		"pnpm --dir apps/web typecheck",
+		"pnpm --dir=apps/web check",
+		"pnpm -C apps/web test:unit",
+		"pnpm -C apps/web test:e2e",
+		"pnpm -C apps/web run test",
+		"pnpm -C apps/web run test:unit",
+		"pnpm -C apps/web run test:e2e",
+		"pnpm -C apps/web run lint",
+		"pnpm -C apps/web run typecheck",
+		"pnpm -C apps/web run check",
+		"pnpm -C apps/web --version",
+		"pnpm -C apps/web ls",
+		"pnpm -C apps/web list",
+		"npm --prefix apps/web test",
+		"npm --prefix=apps/web run typecheck",
+		"npm -C apps/web run test:e2e",
+		"npm -C=apps/web run lint",
+		"yarn --cwd apps/web test",
+		"yarn --cwd=apps/web check",
+		"bun --cwd apps/web test",
+		"bun --cwd=apps/web run test:unit",
+		"pnpm -C " + filepath.Join(repo, "apps", "web") + " test",
+		"pnpm exec tsc --noEmit",
+		"pnpm -C apps/web exec tsc --noEmit --incremental false --pretty --skipLibCheck",
+		"pnpm exec tsc --noEmit --incremental=false --pretty=false --skipLibCheck=true",
+		"pnpm exec tsc -p tsconfig.app.json --noEmit",
+		"pnpm exec tsc --project=tsconfig.json --noEmit",
+		"tsc --noEmit --incremental false --pretty --skipLibCheck",
+		"npm exec -- tsc --noEmit",
+		"pnpm exec vitest run",
+		"pnpm exec vitest run src/auth.test.ts --bail",
+		"pnpm exec jest src/auth.test.ts --no-coverage",
+		"yarn exec vitest --run --grep auth",
+		"pnpm exec eslint .",
+		"pnpm -C apps/web exec eslint src/ --quiet --max-warnings=0 --format stylish",
+		"npm exec -- eslint --ext .ts,.tsx src/",
+		"pnpm exec playwright test",
+		"pnpm -C apps/web exec playwright test tests/e2e/auth.spec.ts --project=chromium --grep login --list",
+		"bun exec playwright test --reporter=list --workers=2",
+	}
+	for _, cmd := range allowedRepo {
+		if reason, blocked := CheckChildShellMutation(cmd, repo, true, nil); blocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); blocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+
+	if reason, blocked := CheckChildShellMutationForRole("pnpm -C ../web test", repo, true, nil, "gentle-ai-worker", repoSub); blocked {
+		t.Errorf("subdir cwd inside repo should allow ../web inside repoRoot, blocked: %s", reason)
+	}
+	if _, blocked := CheckChildShellMutationForRole("pnpm -C ../../../outside test", repo, true, nil, "gentle-ai-worker", repoSub); !blocked {
+		t.Errorf("subdir cwd inside repo must block ../../../outside escaping repoRoot")
+	}
+
+	allowedScratch := []string{
+		"pnpm -C apps/web test",
+		"pnpm --dir=./apps/web typecheck",
+		"npm --prefix apps/web run lint",
+		"yarn --cwd apps/web test:e2e",
+		"bun --cwd=apps/web check",
+		"pnpm -C " + filepath.Join(scratch, "apps", "web") + " test",
+		"pnpm -C " + filepath.Join(repo, "apps", "web") + " test",
+	}
+	for _, cmd := range allowedScratch {
+		if reason, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); blocked {
+			t.Errorf("scratch verifier should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+
+	blockedScratch := []string{
+		"pnpm -C ../other test",
+		"pnpm -C " + filepath.Join(outside, "sub") + " test",
+		"pnpm -C ./escape-dir test",
+		"pnpm -C ./dangling-dir test",
+		"pnpm -C ./repo-link test",
+	}
+	for _, cmd := range blockedScratch {
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); !blocked {
+			t.Errorf("scratch verifier should block %q", cmd)
+		}
+	}
+	if _, blocked := CheckChildShellMutationForRole("pnpm -C sub test", repo, true, nil, "gentle-ai-verify", os.TempDir()); !blocked {
+		t.Errorf("temp root cwd should block relative -C")
+	}
+
+	blockedRepo := []string{
+		// Path containment failures
+		"pnpm -C ../outside test",
+		"pnpm --dir=apps/../../outside test",
+		"npm --prefix ../outside test",
+		"yarn --cwd ../outside test",
+		"bun --cwd=../../outside test",
+		"pnpm -C " + outside + " test",
+		"npm --prefix=/etc test",
+		"pnpm -C ./escape-dir test",
+		"pnpm -C ./dangling-dir test",
+		// Empty / missing / flag-like dir values
+		"pnpm -C",
+		`pnpm -C "" test`,
+		"pnpm -C= test",
+		"pnpm --dir= test",
+		`npm --prefix "" test`,
+		"yarn --cwd= test",
+		"pnpm -C -v test",
+		// Dynamic / dollar-quote / tilde / glob / brace dir values
+		"pnpm -C $DIR test",
+		"pnpm -C=$DIR test",
+		"pnpm -C $'apps' test",
+		"pnpm -C ~/apps test",
+		"pnpm --dir=~/apps test",
+		"pnpm -C 'apps/*' test",
+		"pnpm --dir='apps/*' test",
+		"pnpm -C {a,b} test",
+		// Unknown / conflicting leading flags
+		"pnpm --cwd apps/web test",
+		"pnpm --prefix apps/web test",
+		"npm --dir apps/web test",
+		"npm --cwd apps/web test",
+		"yarn -C apps/web test",
+		"yarn --prefix apps/web test",
+		"bun -C apps/web test",
+		"bun --dir apps/web test",
+		"pnpm -C apps/web --dir apps/api test",
+		"pnpm -C apps/web -C apps/api test",
+		"pnpm --filter apps/web test",
+		"npm --script-shell=/bin/sh test",
+		// Blocked exec tsc forms
+		"pnpm exec tsc",
+		"pnpm exec tsc --noEmit false",
+		"pnpm exec tsc --noEmit=false",
+		"pnpm exec tsc --noEmit -b",
+		"pnpm exec tsc --noEmit --build",
+		"pnpm exec tsc --noEmit -w",
+		"pnpm exec tsc --noEmit --watch",
+		"pnpm exec tsc --noEmit --outDir dist",
+		"pnpm exec tsc --noEmit --outFile out.js",
+		"pnpm exec tsc --init",
+		"pnpm exec tsc --noEmit --emitDeclarationOnly",
+		"pnpm exec tsc --noEmit -p ../outside/tsconfig.json",
+		"pnpm exec tsc --noEmit --project=/etc/tsconfig.json",
+		"pnpm exec tsc --noEmit --incremental evil",
+		// Blocked exec vitest / jest forms
+		"pnpm exec vitest init",
+		"pnpm exec vitest dev",
+		"pnpm exec vitest watch",
+		"pnpm exec vitest --watch",
+		"pnpm exec vitest -u",
+		"pnpm exec vitest --updateSnapshot",
+		"pnpm exec jest --outputFile=out.json",
+		"pnpm exec jest --config=evil.js",
+		// Blocked exec eslint forms
+		"pnpm exec eslint --fix .",
+		"pnpm exec eslint --fix-dry-run .",
+		"pnpm exec eslint --fix-type suggestion .",
+		"pnpm exec eslint --fix-type=suggestion .",
+		"pnpm exec eslint -o out.txt .",
+		"pnpm exec eslint -oout.txt .",
+		"pnpm exec eslint --output-file out.txt .",
+		"pnpm exec eslint --output-file=out.txt .",
+		"pnpm exec eslint --cache .",
+		"pnpm exec eslint --config evil.js .",
+		"pnpm exec eslint -f ./evil.js .",
+		"pnpm exec eslint --init",
+		// Blocked exec playwright forms
+		"pnpm exec playwright install",
+		"pnpm exec playwright install-deps",
+		"pnpm exec playwright codegen",
+		"pnpm exec playwright show-report",
+		"pnpm exec playwright test -u",
+		"pnpm exec playwright test --update-snapshots",
+		"pnpm exec playwright test -c evil.config.ts",
+		"pnpm exec playwright test --output=out",
+		"pnpm exec playwright test --reporter=./evil.js",
+		"pnpm exec playwright test --reporter=html",
+		"pnpm exec playwright",
+		// Blocked exec shells / mutating package manager subcommands / dynamic args
+		"pnpm exec sh -c id",
+		"pnpm exec bash",
+		`pnpm exec node -e "process.exit(1)"`,
+		"npm exec -- node script.js",
+		"pnpm exec rm -rf .",
+		"pnpm dlx cowsay",
+		"pnpm add lodash",
+		"pnpm install",
+		"pnpm remove lodash",
+		"pnpm publish",
+		"pnpm build",
+		"pnpm run build",
+		"npm run dev",
+		"yarn add foo",
+		"bun install",
+		`pnpm -C apps/web exec node -e "1"`,
+		`pnpm -C apps/web exec sh -c "echo hi"`,
+		`pnpm -C apps/web test -- --eval "1"`,
+		`pnpm -C apps/web exec eslint "$TARGET"`,
+	}
+	for _, cmd := range blockedRepo {
+		if _, blocked := CheckChildShellMutation(cmd, repo, true, nil); !blocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); !blocked {
+			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+}
