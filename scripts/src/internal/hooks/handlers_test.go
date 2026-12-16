@@ -4162,6 +4162,9 @@ func TestPostToolUseCommitSliceGuardsAndDedup_S3(t *testing.T) {
 		{name: "exited_with_code_text", extra: map[string]any{"toolResponse": "Command exited with code 128\nfatal: Unable to create '/repo/.git/index.lock': File exists."}},
 		{name: "stderr_fatal_index_lock", extra: map[string]any{"stderr": "fatal: Unable to create '/repo/.git/index.lock': File exists."}},
 		{name: "nothing_to_commit", extra: map[string]any{"toolResponse": "On branch feat/s3-slice\nnothing to commit, working tree clean"}},
+		{name: "nothing_added_to_commit", extra: map[string]any{"toolResponse": "On branch feat/s3-slice\nUntracked files:\n  foo.txt\nnothing added to commit but untracked files present"}},
+		{name: "multiline_last_exit_code_nonzero", extra: map[string]any{"toolResponse": "pre-commit hook exited with code 0\nRunning commit...\nCommand exited with code 1"}},
+		{name: "multiline_last_exit_status_nonzero", extra: map[string]any{"toolResponse": "hook exit status 0\nfinal exit status 128"}},
 	}
 	for _, tc := range failCases {
 		t.Run("failed_"+tc.name, func(t *testing.T) {
@@ -4269,6 +4272,12 @@ func TestStopHookDocsOnlyAndFailedWriteExemption_S4(t *testing.T) {
 		{name: "docs_markdown", tool: "edit_file", path: filepath.Join(repo, "docs", "guide.md")},
 		{name: "docs_text", tool: "write_to_file", path: filepath.Join(repo, "docs", "notes.txt")},
 		{name: "license", tool: "write_file", path: filepath.Join(repo, "LICENSE")},
+		{name: "notice", tool: "write_file", path: filepath.Join(repo, "NOTICE")},
+		{name: "authors", tool: "write_file", path: filepath.Join(repo, "AUTHORS")},
+		{name: "changelog_noext", tool: "write_file", path: filepath.Join(repo, "CHANGELOG")},
+		{name: "license_txt", tool: "write_file", path: filepath.Join(repo, "LICENSE.txt")},
+		{name: "notice_txt", tool: "write_file", path: filepath.Join(repo, "NOTICE.txt")},
+		{name: "readme_txt", tool: "write_file", path: filepath.Join(repo, "README.txt")},
 	}
 	for _, tc := range docsCases {
 		t.Run("docs_"+tc.name, func(t *testing.T) {
@@ -4336,14 +4345,17 @@ func TestStopHookDocsOnlyAndFailedWriteExemption_S4(t *testing.T) {
 		})
 	}
 
-	// 3. Successful code/script/non-md edits STILL block Stop once until verified.
-	for _, rel := range []string{"scripts/src/main.go", "docs/demo.js", "hooks.json"} {
+	// 3. Successful code/script/non-md edits (including build/dependency .txt files) STILL block Stop once until verified.
+	for _, rel := range []string{"scripts/src/main.go", "docs/demo.js", "hooks.json", "requirements.txt", "CMakeLists.txt", "backend/requirements.txt"} {
 		t.Run("code_edit_"+rel, func(t *testing.T) {
 			conv := "conv-s4-code-" + strings.ReplaceAll(rel, "/", "_")
 			_ = HandlePostToolUse(PostToolUseInput{
 				CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
 				ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, filepath.FromSlash(rel))}},
 			})
+			if st := loadSessionState(conv); !st.MutatedFiles {
+				t.Fatalf("expected non-docs edit %q to set MutatedFiles=true", rel)
+			}
 			stop1 := HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv}, TerminationReason: "NO_TOOL_CALL"})
 			if stop1.Decision != "continue" {
 				t.Fatalf("expected code edit %q to block Stop once, got %+v", rel, stop1)
@@ -4475,5 +4487,57 @@ func TestODDMappingTriggerRefinement_S5(t *testing.T) {
 	})
 	if st := loadSessionState(convTrigger); st.DiscoveryCalls != 1 || len(st.SeenDiscoveryPaths) != 1 || st.BudgetWarned {
 		t.Fatalf("expected new user turn reset + list_dir/grep_search dedup to 1 call, got %+v", st)
+	}
+
+	// 5. Repo located under /tmp/.../skills/my-app/ with nested src/rules/auth.go and pkg/skills/match.ts
+	// must NOT be excluded from DiscoveryCalls, while repo-root odd/tasks/, skills/, rules/, and /.gemini/ ARE excluded.
+	skillsRepo := filepath.Join(t.TempDir(), "skills", "my-app")
+	if err := os.MkdirAll(skillsRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initCmd := exec.Command("git", "init", "-b", "main")
+	initCmd.Dir = skillsRepo
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init skillsRepo: %v %s", err, string(out))
+	}
+
+	convNested := "conv-s5-nested-skills-repo"
+	for _, p := range []string{
+		filepath.Join(skillsRepo, "src", "rules", "auth.go"),
+		"pkg/skills/match.ts",
+		filepath.Join(skillsRepo, "pkg", "skills", "match.ts"), // deduplicates with pkg/skills/match.ts
+		filepath.Join(skillsRepo, "src", "other.go"),
+		filepath.Join(skillsRepo, "src", "more.go"),
+	} {
+		_ = HandlePostToolUse(PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: convNested, Cwd: skillsRepo, LastUserInput: "inspect app"},
+			ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": p}},
+		})
+	}
+	if st := loadSessionState(convNested); st.DiscoveryCalls != 4 {
+		t.Fatalf("expected 4 source discovery calls inside %s (nested rules/skills must count), got %d (%+v)", skillsRepo, st.DiscoveryCalls, st)
+	}
+	preNested := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{ConversationID: convNested, Cwd: skillsRepo, LastUserInput: "inspect app"}})
+	if len(preNested.InjectSteps) != 1 || !strings.Contains(preNested.InjectSteps[0].SystemMessage.SystemMessage, "ODD Mapping trigger") {
+		t.Fatalf("expected ODD Mapping trigger for >3 unique source reads in %s, got %+v", skillsRepo, preNested)
+	}
+
+	convNestedMeta := "conv-s5-nested-skills-meta"
+	for _, p := range []string{
+		"odd/tasks/foo.md",
+		filepath.Join(skillsRepo, "odd", "tasks", "foo.md"),
+		"skills/foo/SKILL.md",
+		filepath.Join(skillsRepo, "skills", "foo", "SKILL.md"),
+		"rules/AGENTS.md",
+		filepath.Join(skillsRepo, "rules", "AGENTS.md"),
+		"/Users/alice/.gemini/antigravity-cli/mcp/engram.json",
+	} {
+		_ = HandlePostToolUse(PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: convNestedMeta, Cwd: skillsRepo, LastUserInput: "inspect meta"},
+			ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": p}},
+		})
+	}
+	if st := loadSessionState(convNestedMeta); st.DiscoveryCalls != 0 {
+		t.Fatalf("expected repo-root odd/tasks, skills, rules, and .gemini reads to stay excluded in %s, got %d (%+v)", skillsRepo, st.DiscoveryCalls, st)
 	}
 }

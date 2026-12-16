@@ -944,20 +944,39 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 	return PreToolUseOutput{Decision: "allow"}
 }
 
-func isInternalMetadataPath(p string) bool {
-	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
+func isInternalMetadataPath(cwd, targetPath string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(targetPath), `\`, "/"))
 	if norm == "" {
 		return false
 	}
-	for strings.HasPrefix(norm, "./") {
-		norm = strings.TrimPrefix(norm, "./")
+	trimmed := strings.TrimSuffix(norm, "/")
+	cleanedNoDot := trimmed
+	for strings.HasPrefix(cleanedNoDot, "./") {
+		cleanedNoDot = strings.TrimPrefix(cleanedNoDot, "./")
 	}
-	normTrimmed := strings.TrimSuffix(norm, "/")
-	for _, prefix := range []string{".gemini", "odd/tasks", "skills", "rules"} {
-		if normTrimmed == prefix ||
-			strings.HasPrefix(norm, prefix+"/") ||
-			strings.Contains(norm, "/"+prefix+"/") ||
-			strings.HasSuffix(normTrimmed, "/"+prefix) {
+	if cleanedNoDot == ".gemini" ||
+		strings.HasPrefix(cleanedNoDot, ".gemini/") ||
+		strings.Contains(norm, "/.gemini/") ||
+		strings.HasSuffix(trimmed, "/.gemini") {
+		return true
+	}
+
+	var rel string
+	if strings.TrimSpace(cwd) != "" {
+		resolvedRel, err := guard.ResolveRepoRelative(cwd, targetPath)
+		if err != nil {
+			return false
+		}
+		rel = strings.ToLower(strings.TrimSuffix(filepath.ToSlash(resolvedRel), "/"))
+	} else {
+		if strings.HasPrefix(norm, "/") || (len(norm) >= 2 && norm[1] == ':') {
+			return false
+		}
+		rel = path.Clean(cleanedNoDot)
+	}
+
+	for _, prefix := range []string{"odd/tasks", "skills", "rules"} {
+		if rel == prefix || strings.HasPrefix(rel, prefix+"/") {
 			return true
 		}
 	}
@@ -983,11 +1002,11 @@ func normalizeDiscoveryPath(cwd, targetPath string) string {
 }
 
 func recordDiscoveryCall(st *SessionState, cwd, targetPath string) {
-	if isInternalMetadataPath(targetPath) {
+	if isInternalMetadataPath(cwd, targetPath) {
 		return
 	}
 	normPath := normalizeDiscoveryPath(cwd, targetPath)
-	if normPath != "" && isInternalMetadataPath(normPath) {
+	if normPath != "" && isInternalMetadataPath(cwd, normPath) {
 		return
 	}
 	if normPath == "" {
@@ -1011,13 +1030,19 @@ func resetDiscoveryState(st *SessionState) {
 
 func isDocsOnlyRepoPath(rel string) bool {
 	norm := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(rel, `\`, "/")))
+	norm = path.Clean(strings.TrimPrefix(norm, "./"))
 	if norm == "" || norm == "." {
 		return false
 	}
-	if strings.HasSuffix(norm, ".md") || strings.HasSuffix(norm, ".markdown") || strings.HasSuffix(norm, ".txt") {
+	if strings.HasSuffix(norm, ".md") || strings.HasSuffix(norm, ".markdown") {
 		return true
 	}
-	return path.Base(norm) == "license"
+	switch path.Base(norm) {
+	case "license", "notice", "authors", "changelog",
+		"license.txt", "notice.txt", "readme.txt":
+		return true
+	}
+	return strings.HasPrefix(norm, "docs/") && strings.HasSuffix(norm, ".txt")
 }
 
 func isAgentDelegationCommand(cmdLine string) bool {
@@ -1419,7 +1444,7 @@ var (
 	rddHighRiskTierRe     = regexp.MustCompile(`"tier"\s*:\s*"high_risk"`)
 	rddReviewDueTrueRe    = regexp.MustCompile(`"review_due"\s*:\s*true\b`)
 	exitStatusTextRe      = regexp.MustCompile(`(?i)\bexit(?:ed)?(?:\s+with)?\s+(?:code|status)\s+(\d+)\b`)
-	gitCommitFailMarkerRe = regexp.MustCompile(`(?mi)(?:^|\bstderr:\s*)(?:fatal:|error:|aborting commit\b|nothing to commit\b|no changes added to commit\b|unable to create '[^']*index\.lock')`)
+	gitCommitFailMarkerRe = regexp.MustCompile(`(?mi)(?:^|\bstderr:\s*)(?:fatal:|error:|aborting commit\b|nothing to commit\b|nothing added to commit\b|no changes added to commit\b|unable to create '[^']*index\.lock')`)
 )
 
 func gitCommitSucceeded(errStr string, extra postToolUseExtra) bool {
@@ -1429,9 +1454,12 @@ func gitCommitSucceeded(errStr string, extra postToolUseExtra) bool {
 	combined := extra.combinedText()
 	if extra.ExitCode == nil && extra.ExitCodeSnake == nil {
 		for _, re := range []*regexp.Regexp{exitedWithCodeRe, exitStatusTextRe} {
-			if m := re.FindStringSubmatch(combined); len(m) > 1 {
-				if code, err := strconv.Atoi(m[1]); err == nil && code != 0 {
-					return false
+			if matches := re.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
+				last := matches[len(matches)-1]
+				if len(last) > 1 {
+					if code, err := strconv.Atoi(last[1]); err == nil && code != 0 {
+						return false
+					}
 				}
 			}
 		}
