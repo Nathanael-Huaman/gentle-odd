@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -804,5 +806,371 @@ func TestAttachNativeAgentConversationForSessionIsolationAndConcurrency(t *testi
 	}
 	if cur, ok := stLegAfter.TranscriptCursors[subLegacy]; !ok || !cur.IsSubagent {
 		t.Fatalf("legacy missing subagent cursor for %s: %+v", subLegacy, stLegAfter.TranscriptCursors)
+	}
+}
+
+func TestWithFileLockRetriesOnUnlinkedInodeAndPreservesMutualExclusion(t *testing.T) {
+	dir := t.TempDir()
+	targetPath := filepath.Join(dir, "scope.json")
+	lockPath := targetPath + ".lock"
+
+	// Simulate an external process holding LOCK_EX on inode 1.
+	f1, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f1.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f1.Close()
+		t.Fatal(err)
+	}
+
+	var f2Holding atomic.Bool
+	var enteredWhileF2Held atomic.Bool
+	var callbackRan atomic.Bool
+	done := make(chan error, 1)
+
+	go func() {
+		done <- withFileLock(targetPath, func() error {
+			if f2Holding.Load() {
+				enteredWhileF2Held.Store(true)
+			}
+			callbackRan.Store(true)
+			return nil
+		})
+	}()
+
+	// Let withFileLock open inode 1 and hit EWOULDBLOCK on it.
+	time.Sleep(30 * time.Millisecond)
+
+	// Unlink inode 1 and have a second external process create & lock inode 2
+	// before releasing inode 1.
+	if err := os.Remove(lockPath); err != nil {
+		_ = syscall.Flock(int(f1.Fd()), syscall.LOCK_UN)
+		_ = f1.Close()
+		t.Fatal(err)
+	}
+	f2, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		_ = syscall.Flock(int(f1.Fd()), syscall.LOCK_UN)
+		_ = f1.Close()
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f2.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f2.Close()
+		_ = syscall.Flock(int(f1.Fd()), syscall.LOCK_UN)
+		_ = f1.Close()
+		t.Fatal(err)
+	}
+	f2Holding.Store(true)
+
+	// Release inode 1 while inode 2 is still locked.
+	_ = syscall.Flock(int(f1.Fd()), syscall.LOCK_UN)
+	_ = f1.Close()
+
+	time.Sleep(80 * time.Millisecond)
+	if enteredWhileF2Held.Load() {
+		f2Holding.Store(false)
+		_ = syscall.Flock(int(f2.Fd()), syscall.LOCK_UN)
+		_ = f2.Close()
+		<-done
+		t.Fatal("withFileLock entered critical section on unlinked inode while new lock inode was held")
+	}
+
+	f2Holding.Store(false)
+	_ = syscall.Flock(int(f2.Fd()), syscall.LOCK_UN)
+	_ = f2.Close()
+
+	if err := <-done; err != nil {
+		t.Fatalf("withFileLock failed: %v", err)
+	}
+	if !callbackRan.Load() {
+		t.Fatal("expected withFileLock callback to run")
+	}
+}
+
+func TestScopePruneRemoveTOCTOUAndConcurrency(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	oldTS := time.Now().UTC().Add(-25 * time.Hour)
+
+	seedStaleScope := func(id string) {
+		p := ScopePath(id)
+		if err := ensureLiveDir(filepath.Dir(p)); err != nil {
+			t.Fatal(err)
+		}
+		b := ScopeBinding{
+			ScopeID:        id,
+			RepoRoot:       CanonicalRepoRoot(repo),
+			ConversationID: "conv-old-" + id,
+			UpdatedAt:      oldTS,
+		}
+		if err := writeJSONAtomic(p, b); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(p, oldTS, oldTS)
+	}
+
+	// Deterministic TOCTOU & lock-respect test:
+	// Hold external flock on scope-aaa.lock so pruneStaleScopes blocks on it,
+	// verify scope-aaa is NOT removed while locked, then refresh scope-target
+	// via BindScope before releasing scope-aaa.lock.
+	seedStaleScope("scope-aaa")
+	seedStaleScope("scope-target")
+
+	blockerLockPath := ScopePath("scope-aaa") + ".lock"
+	blockerFD, err := os.OpenFile(blockerLockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(blockerFD.Fd()), syscall.LOCK_EX); err != nil {
+		_ = blockerFD.Close()
+		t.Fatal(err)
+	}
+
+	pruneDone := make(chan struct{})
+	go func() {
+		pruneStaleScopes(time.Now().UTC(), "")
+		close(pruneDone)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	if _, err := os.Stat(ScopePath("scope-aaa")); err != nil {
+		_ = syscall.Flock(int(blockerFD.Fd()), syscall.LOCK_UN)
+		_ = blockerFD.Close()
+		<-pruneDone
+		t.Fatalf("pruneStaleScopes deleted scope-aaa while its lock was held: %v", err)
+	}
+
+	bindErrCh := make(chan error, 1)
+	go func() {
+		bindErrCh <- BindScope("scope-target", repo, "conv-fresh")
+	}()
+
+	bindDeadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		if conv, found := ResolveScopeConversation("scope-target", repo); found && conv == "conv-fresh" {
+			break
+		}
+		if time.Now().After(bindDeadline) {
+			_ = syscall.Flock(int(blockerFD.Fd()), syscall.LOCK_UN)
+			_ = blockerFD.Close()
+			<-pruneDone
+			_ = <-bindErrCh
+			t.Fatal("timed out waiting for BindScope to update scope-target")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	_ = syscall.Flock(int(blockerFD.Fd()), syscall.LOCK_UN)
+	_ = blockerFD.Close()
+	<-pruneDone
+	if err := <-bindErrCh; err != nil {
+		t.Fatalf("BindScope failed: %v", err)
+	}
+
+	if _, err := os.Stat(ScopePath("scope-aaa")); !os.IsNotExist(err) {
+		t.Errorf("expected unlocked stale scope-aaa to be pruned, stat err=%v", err)
+	}
+	if conv, found := ResolveScopeConversation("scope-target", repo); !found || conv != "conv-fresh" {
+		t.Fatalf("freshly updated scope-target was deleted or corrupted: found=%v conv=%q", found, conv)
+	}
+
+	// Verify RemoveScope respects active flock before unlinking.
+	if err := BindScope("scope-rem", repo, "conv-rem"); err != nil {
+		t.Fatal(err)
+	}
+	remLockFD, err := os.OpenFile(ScopePath("scope-rem")+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(remLockFD.Fd()), syscall.LOCK_EX); err != nil {
+		_ = remLockFD.Close()
+		t.Fatal(err)
+	}
+	remErrCh := make(chan error, 1)
+	go func() {
+		remErrCh <- RemoveScope("scope-rem")
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if _, err := os.Stat(ScopePath("scope-rem")); err != nil {
+		_ = syscall.Flock(int(remLockFD.Fd()), syscall.LOCK_UN)
+		_ = remLockFD.Close()
+		<-remErrCh
+		t.Fatalf("RemoveScope deleted scope-rem while its lock was held: %v", err)
+	}
+	_ = syscall.Flock(int(remLockFD.Fd()), syscall.LOCK_UN)
+	_ = remLockFD.Close()
+	if err := <-remErrCh; err != nil {
+		t.Fatalf("RemoveScope failed: %v", err)
+	}
+	if _, err := os.Stat(ScopePath("scope-rem")); !os.IsNotExist(err) {
+		t.Errorf("expected scope-rem removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(ScopePath("scope-rem") + ".lock"); !os.IsNotExist(err) {
+		t.Errorf("expected scope-rem.lock removed, stat err=%v", err)
+	}
+
+	// Concurrent stress under -race across BindScope, InitScope, RemoveScope, and pruneStaleScopes.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				sid := fmt.Sprintf("scope-race-%d", i%3)
+				switch (worker + i) % 4 {
+				case 0:
+					if err := InitScope(sid, repo); err != nil {
+						t.Errorf("InitScope(%s): %v", sid, err)
+					}
+				case 1:
+					if err := BindScope(sid, repo, fmt.Sprintf("conv-%d-%d", worker, i)); err != nil {
+						t.Errorf("BindScope(%s): %v", sid, err)
+					}
+				case 2:
+					if err := RemoveScope(sid); err != nil {
+						t.Errorf("RemoveScope(%s): %v", sid, err)
+					}
+				case 3:
+					pruneStaleScopes(time.Now().UTC(), "")
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestListRepoSessionsPruneTOCTOUAndConcurrency(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	now := time.Now().UTC()
+
+	writeFixture := func(sid string, updatedAt time.Time, taskFile string, activeAgent bool) {
+		st := newRepoLiveState(CanonicalRepoRoot(repo))
+		st.UpdatedAt = updatedAt
+		st.Session.ConversationID = sid
+		st.Session.State = "idle"
+		st.Session.TaskFile = taskFile
+		st.Session.UpdatedAt = updatedAt
+		if activeAgent {
+			st.Agents = append(st.Agents, AgentEntry{
+				ID:        "ag-" + sid,
+				Role:      "worker",
+				Status:    "running",
+				StartedAt: now.Add(-time.Minute),
+			})
+		}
+		if err := writeJSONAtomic(SessionStatePath(repo, sid), st); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i := 0; i < 50; i++ {
+		writeFixture(fmt.Sprintf("sess-recent-%02d", i), now.Add(-time.Duration(i+1)*time.Minute), "", false)
+	}
+	// Overflow sessions (>50 and >7d): sess-zzz-blocker sorts before sess-zzz-resumed and sess-zzz-active.
+	writeFixture("sess-zzz-blocker", now.Add(-8*24*time.Hour), "", false)
+	writeFixture("sess-zzz-resumed", now.Add(-9*24*time.Hour), "odd/tasks/keep-me.md", false)
+	writeFixture("sess-zzz-active", now.Add(-10*24*time.Hour), "odd/tasks/active-me.md", true)
+
+	blockerLockPath := SessionStatePath(repo, "sess-zzz-blocker") + ".lock"
+	blockerFD, err := os.OpenFile(blockerLockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(blockerFD.Fd()), syscall.LOCK_EX); err != nil {
+		_ = blockerFD.Close()
+		t.Fatal(err)
+	}
+
+	type listRes struct {
+		items []SessionSummary
+		err   error
+	}
+	listDone := make(chan listRes, 1)
+	go func() {
+		items, err := ListRepoSessions(repo)
+		listDone <- listRes{items: items, err: err}
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	if _, err := os.Stat(SessionStatePath(repo, "sess-zzz-blocker")); err != nil {
+		_ = syscall.Flock(int(blockerFD.Fd()), syscall.LOCK_UN)
+		_ = blockerFD.Close()
+		<-listDone
+		t.Fatalf("ListRepoSessions deleted sess-zzz-blocker while lock was held: %v", err)
+	}
+
+	// Concurrently resume sess-zzz-resumed before ListRepoSessions reaches it.
+	if err := UpdateSessionForSession(repo, "sess-zzz-resumed", func(s *SessionInfo, _ time.Time) {
+		s.State = "working"
+	}); err != nil {
+		_ = syscall.Flock(int(blockerFD.Fd()), syscall.LOCK_UN)
+		_ = blockerFD.Close()
+		<-listDone
+		t.Fatal(err)
+	}
+
+	_ = syscall.Flock(int(blockerFD.Fd()), syscall.LOCK_UN)
+	_ = blockerFD.Close()
+
+	res := <-listDone
+	if res.err != nil {
+		t.Fatalf("ListRepoSessions failed: %v", res.err)
+	}
+	if _, err := os.Stat(SessionStatePath(repo, "sess-zzz-blocker")); !os.IsNotExist(err) {
+		t.Errorf("expected stale sess-zzz-blocker to be pruned, stat err=%v", err)
+	}
+
+	stResumed, err := LoadSessionState(repo, "sess-zzz-resumed")
+	if err != nil {
+		t.Fatalf("LoadSessionState(sess-zzz-resumed) failed: %v", err)
+	}
+	if stResumed.Session.State != "working" || stResumed.Session.TaskFile != "odd/tasks/keep-me.md" {
+		t.Fatalf("resumed session was deleted or corrupted: %+v", stResumed.Session)
+	}
+	if _, err := os.Stat(SessionStatePath(repo, "sess-zzz-active")); err != nil {
+		t.Fatalf("stale session with active agent should NOT be deleted: %v", err)
+	}
+
+	foundResumed, foundActive := false, false
+	for _, s := range res.items {
+		if s.ConversationID == "sess-zzz-resumed" {
+			foundResumed = true
+		}
+		if s.ConversationID == "sess-zzz-active" {
+			foundActive = true
+		}
+	}
+	if !foundResumed || !foundActive {
+		t.Fatalf("expected resumed (%v) and active (%v) sessions in ListRepoSessions summaries", foundResumed, foundActive)
+	}
+
+	// Concurrent -race stress: UpdateSessionForSession while ListRepoSessions runs pruning.
+	writeFixture("sess-zzz-stale-for-race", now.Add(-11*24*time.Hour), "", false)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			if err := UpdateSessionForSession(repo, "sess-zzz-resumed", func(s *SessionInfo, _ time.Time) {
+				s.LastTool = fmt.Sprintf("tool-%d", i)
+			}); err != nil {
+				t.Errorf("UpdateSessionForSession: %v", err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			if _, err := ListRepoSessions(repo); err != nil {
+				t.Errorf("ListRepoSessions: %v", err)
+			}
+		}
+	}()
+	wg.Wait()
+
+	if _, err := LoadSessionState(repo, "sess-zzz-resumed"); err != nil {
+		t.Fatalf("LoadSessionState after concurrent stress failed: %v", err)
 	}
 }

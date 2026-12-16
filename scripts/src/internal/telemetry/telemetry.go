@@ -502,29 +502,41 @@ func withFileLock(targetPath string, fn func() error) error {
 		return err
 	}
 	lockPath := targetPath + ".lock"
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_ = os.Chmod(lockPath, 0o600)
-
 	deadline := time.Now().Add(lockTimeout)
+
+	var lockedFile *os.File
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
 			return err
 		}
+		_ = f.Chmod(0o600)
+
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			fdInfo, fdErr := f.Stat()
+			pathInfo, pathErr := os.Stat(lockPath)
+			if fdErr == nil && pathErr == nil && os.SameFile(fdInfo, pathInfo) {
+				lockedFile = f
+				break
+			}
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		} else {
+			_ = f.Close()
+			if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+				return err
+			}
+		}
+
 		if time.Now().After(deadline) {
 			return fmt.Errorf("acquire lock %s: timeout", lockPath)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	defer func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = syscall.Flock(int(lockedFile.Fd()), syscall.LOCK_UN)
+		_ = lockedFile.Close()
 	}()
 
 	return fn()

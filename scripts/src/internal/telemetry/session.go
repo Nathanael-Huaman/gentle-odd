@@ -24,6 +24,21 @@ func readScopeBindingUnlocked(path string) (*ScopeBinding, error) {
 	return &b, nil
 }
 
+func isScopeFileStale(path string, now time.Time) (bool, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false
+		}
+		return false, true
+	}
+	b, readErr := readScopeBindingUnlocked(path)
+	if readErr == nil && b != nil && !b.UpdatedAt.IsZero() {
+		return now.Sub(b.UpdatedAt) > staleScopeTTL, true
+	}
+	return now.Sub(info.ModTime()) > staleScopeTTL, true
+}
+
 func pruneStaleScopes(now time.Time, skipPath string) {
 	dir := ScopesDir()
 	entries, err := os.ReadDir(dir)
@@ -49,8 +64,19 @@ func pruneStaleScopes(now time.Time, skipPath string) {
 			stale = true
 		}
 		if stale {
-			_ = os.Remove(full)
-			_ = os.Remove(full + ".lock")
+			_ = withFileLock(full, func() error {
+				stillStale, exists := isScopeFileStale(full, now)
+				if !exists || !stillStale {
+					return nil
+				}
+				if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				if err := os.Remove(full + ".lock"); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				return nil
+			})
 		}
 	}
 }
@@ -141,13 +167,15 @@ func RemoveScope(scopeID string) error {
 		return nil
 	}
 	path := ScopePath(sid)
-	var firstErr error
-	for _, p := range []string{path, path + ".lock"} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-			firstErr = err
+	return withFileLock(path, func() error {
+		var firstErr error
+		for _, p := range []string{path, path + ".lock"} {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+				firstErr = err
+			}
 		}
-	}
-	return firstErr
+		return firstErr
+	})
 }
 
 func effectiveUpdatedAt(st *RepoLiveState, info fs.FileInfo) time.Time {
@@ -225,6 +253,23 @@ func readRepoSessionFiles(canonRoot string) ([]loadedSessionFile, error) {
 	return loaded, nil
 }
 
+func hasActiveSessionWork(st *RepoLiveState) bool {
+	if st == nil {
+		return false
+	}
+	for _, j := range st.Jobs {
+		if isActiveJobStatus(j.Status) {
+			return true
+		}
+	}
+	for _, a := range st.Agents {
+		if a.Status == "running" {
+			return true
+		}
+	}
+	return false
+}
+
 // ListRepoSessions lists valid session files in SessionsDir(repoRoot) sorted by UpdatedAt desc
 // (tie-break ConversationID asc), pruning stale files (>7 days old beyond the newest 50 sessions).
 func ListRepoSessions(repoRoot string) ([]SessionSummary, error) {
@@ -248,9 +293,50 @@ func ListRepoSessions(repoRoot string) ([]SessionSummary, error) {
 	summaries := make([]SessionSummary, 0, len(loaded))
 	for idx, item := range loaded {
 		if idx >= maxRetainedSessions && !item.updatedAt.IsZero() && now.Sub(item.updatedAt) > staleSessionTTL {
-			_ = os.Remove(item.path)
-			_ = os.Remove(item.path + ".lock")
-			continue
+			removedOrMissing := false
+			_ = withFileLock(item.path, func() error {
+				info, statErr := os.Stat(item.path)
+				if statErr != nil {
+					if errors.Is(statErr, os.ErrNotExist) {
+						removedOrMissing = true
+						return nil
+					}
+					return statErr
+				}
+				freshState, readErr := readRepoStateUnlocked(item.path, canon)
+				freshUpdatedAt := item.updatedAt
+				if readErr == nil {
+					freshUpdatedAt = effectiveUpdatedAt(freshState, info)
+				} else {
+					freshUpdatedAt = info.ModTime().UTC()
+				}
+				if freshUpdatedAt.IsZero() || now.Sub(freshUpdatedAt) <= staleSessionTTL {
+					if readErr == nil {
+						item.state = freshState
+						item.updatedAt = freshUpdatedAt
+					}
+					return nil
+				}
+				if readErr == nil {
+					freshState.Prune(now)
+					if hasActiveSessionWork(freshState) {
+						item.state = freshState
+						item.updatedAt = freshUpdatedAt
+						return nil
+					}
+				}
+				if err := os.Remove(item.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				if err := os.Remove(item.path + ".lock"); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				removedOrMissing = true
+				return nil
+			})
+			if removedOrMissing {
+				continue
+			}
 		}
 		item.state.Prune(now)
 		activeJobs := 0
