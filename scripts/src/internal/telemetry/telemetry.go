@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +24,9 @@ import (
 const (
 	LiveStateVersion = "gentle-odd.live/v1"
 
+	EnvSessionScope              = "GENTLE_ODD_SESSION_SCOPE"
+	EnvAntigravityConversationID = "ANTIGRAVITY_CONVERSATION_ID"
+
 	finishedRetentionTTL = 24 * time.Hour
 	maxFinishedEntries   = 3
 	staleRunningJobTTL   = 15 * time.Minute
@@ -29,15 +34,32 @@ const (
 	staleRunningAgentTTL = 30 * time.Minute
 	maxTranscriptCursors = 64
 
+	staleScopeTTL        = 24 * time.Hour
+	staleSessionTTL      = 7 * 24 * time.Hour
+	maxRetainedSessions  = 50
+	maxSyncSessions      = 16
+	syncSessionTTL       = 24 * time.Hour
+
 	lockTimeout  = 2 * time.Second
 	quotaTimeout = 8 * time.Second
 )
 
 var (
-	pathMuMapMu sync.Mutex
-	pathMuMap   = map[string]*sync.Mutex{}
-	idSeq       uint64
+	pathMuMapMu      sync.Mutex
+	pathMuMap        = map[string]*sync.Mutex{}
+	idSeq            uint64
+	safeStorageKeyRe = regexp.MustCompile(`\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z`)
 )
+
+// ActiveSessionIDFromEnv returns the trimmed ANTIGRAVITY_CONVERSATION_ID env var.
+func ActiveSessionIDFromEnv() string {
+	return strings.TrimSpace(os.Getenv(EnvAntigravityConversationID))
+}
+
+// ActiveScopeIDFromEnv returns the trimmed GENTLE_ODD_SESSION_SCOPE env var.
+func ActiveScopeIDFromEnv() string {
+	return strings.TrimSpace(os.Getenv(EnvSessionScope))
+}
 
 func nextID(prefix string, now time.Time) string {
 	seq := atomic.AddUint64(&idSeq, 1)
@@ -84,12 +106,43 @@ func CanonicalRepoRoot(repoRoot string) string {
 	return filepath.Clean(clean)
 }
 
-// RepoStatePath returns <stateDir>/live/repo-<sha256[:16](canonicalRepoRoot)>.json.
-func RepoStatePath(repoRoot string) string {
+func repoHash(repoRoot string) string {
 	canon := CanonicalRepoRoot(repoRoot)
 	sum := sha256.Sum256([]byte(canon))
-	short := hex.EncodeToString(sum[:8])
-	return filepath.Join(LiveDir(), "repo-"+short+".json")
+	return hex.EncodeToString(sum[:8])
+}
+
+func safeStorageKey(raw string) string {
+	if safeStorageKeyRe.MatchString(raw) {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "key-" + hex.EncodeToString(sum[:16])
+}
+
+// RepoStatePath returns <stateDir>/live/repo-<sha256[:16](canonicalRepoRoot)>.json.
+func RepoStatePath(repoRoot string) string {
+	return filepath.Join(LiveDir(), "repo-"+repoHash(repoRoot)+".json")
+}
+
+// SessionsDir returns <stateDir>/live/sessions/<repoHash>.
+func SessionsDir(repoRoot string) string {
+	return filepath.Join(LiveDir(), "sessions", repoHash(repoRoot))
+}
+
+// SessionStatePath returns <stateDir>/live/sessions/<repoHash>/<safeKey>.json.
+func SessionStatePath(repoRoot, sessionID string) string {
+	return filepath.Join(SessionsDir(repoRoot), safeStorageKey(sessionID)+".json")
+}
+
+// ScopesDir returns <stateDir>/live/scopes.
+func ScopesDir() string {
+	return filepath.Join(LiveDir(), "scopes")
+}
+
+// ScopePath returns <stateDir>/live/scopes/<safeKey>.json.
+func ScopePath(scopeID string) string {
+	return filepath.Join(ScopesDir(), safeStorageKey(scopeID)+".json")
 }
 
 // QuotaCachePath returns <stateDir>/live/quota.json.
@@ -101,12 +154,34 @@ func QuotaCachePath() string {
 type SessionInfo struct {
 	ConversationID string    `json:"conversation_id,omitempty"`
 	TranscriptPath string    `json:"transcript_path,omitempty"`
+	TaskFile       string    `json:"task_file,omitempty"`
 	State          string    `json:"state"`
 	ActiveModel    string    `json:"active_model,omitempty"`
 	ContextPct     int       `json:"context_pct"`
 	LastTool       string    `json:"last_tool,omitempty"`
 	DiscoveryCalls int       `json:"discovery_calls"`
 	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// ScopeBinding binds an opaque GENTLE_ODD_SESSION_SCOPE token to a repository and conversation.
+type ScopeBinding struct {
+	ScopeID        string    `json:"scope_id"`
+	RepoRoot       string    `json:"repo_root"`
+	ConversationID string    `json:"conversation_id,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// SessionSummary provides lightweight metadata for listing per-repo sessions.
+type SessionSummary struct {
+	ConversationID string    `json:"conversation_id"`
+	State          string    `json:"state"`
+	ActiveModel    string    `json:"active_model,omitempty"`
+	ContextPct     int       `json:"context_pct"`
+	TaskFile       string    `json:"task_file,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	TotalTokens    int64     `json:"total_tokens"`
+	ActiveJobs     int       `json:"active_jobs"`
+	ActiveAgents   int       `json:"active_agents"`
 }
 
 // JobEntry tracks one foreground or background shell command.
@@ -509,36 +584,74 @@ func readRepoStateUnlocked(path, canonRoot string) (*RepoLiveState, error) {
 	return normalizeRepoLiveState(&st, canonRoot), nil
 }
 
+func statePathForSession(canonRoot, sessionID string) (string, string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return RepoStatePath(canonRoot), ""
+	}
+	return SessionStatePath(canonRoot, sid), sid
+}
+
 // LoadRepoState reads the live telemetry state for repoRoot, returning an initialized empty state if absent.
 func LoadRepoState(repoRoot string) (*RepoLiveState, error) {
+	return LoadSessionState(repoRoot, "")
+}
+
+// LoadSessionState reads the live telemetry state for sessionID in repoRoot,
+// delegating to the legacy repo state file when sessionID is empty.
+func LoadSessionState(repoRoot, sessionID string) (*RepoLiveState, error) {
 	canon := CanonicalRepoRoot(repoRoot)
-	return readRepoStateUnlocked(RepoStatePath(canon), canon)
+	targetPath, sid := statePathForSession(canon, sessionID)
+	st, err := readRepoStateUnlocked(targetPath, canon)
+	if sid != "" && strings.TrimSpace(st.Session.ConversationID) == "" {
+		st.Session.ConversationID = sid
+	}
+	return st, err
 }
 
 func updateRepoState(repoRoot string, fn func(st *RepoLiveState, now time.Time)) error {
+	return updateStateForSession(repoRoot, "", fn)
+}
+
+func updateStateForSession(repoRoot, sessionID string, fn func(st *RepoLiveState, now time.Time)) error {
 	canon := CanonicalRepoRoot(repoRoot)
-	path := RepoStatePath(canon)
-	return withFileLock(path, func() error {
-		st, err := readRepoStateUnlocked(path, canon)
+	targetPath, sid := statePathForSession(canon, sessionID)
+	return withFileLock(targetPath, func() error {
+		st, err := readRepoStateUnlocked(targetPath, canon)
 		if err != nil {
 			// Recover cleanly from corrupt JSON by starting fresh rather than failing future writes.
 			st = newRepoLiveState(canon)
 		}
+		if sid != "" && strings.TrimSpace(st.Session.ConversationID) == "" {
+			st.Session.ConversationID = sid
+		}
 		now := time.Now().UTC()
 		fn(st, now)
+		if sid != "" && strings.TrimSpace(st.Session.ConversationID) == "" {
+			st.Session.ConversationID = sid
+		}
 		st.Prune(now)
 		st.UpdatedAt = now
-		return writeJSONAtomic(path, st)
+		return writeJSONAtomic(targetPath, st)
 	})
 }
 
 // UpdateSession atomically updates Session fields for repoRoot.
 func UpdateSession(repoRoot string, fn func(*SessionInfo)) error {
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+	return UpdateSessionForSession(repoRoot, "", func(s *SessionInfo, _ time.Time) {
+		if fn != nil {
+			fn(s)
+		}
+	})
+}
+
+// UpdateSessionForSession atomically updates Session fields for sessionID in repoRoot.
+func UpdateSessionForSession(repoRoot, sessionID string, fn func(*SessionInfo, time.Time)) error {
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		prevID := st.Session.ConversationID
 		prevPath := st.Session.TranscriptPath
 		if fn != nil {
-			fn(&st.Session)
+			fn(&st.Session, now)
 		}
 		if prevID != "" && st.Session.ConversationID != "" && st.Session.ConversationID != prevID && st.Session.TranscriptPath == prevPath {
 			st.Session.TranscriptPath = ""
@@ -549,11 +662,16 @@ func UpdateSession(repoRoot string, fn func(*SessionInfo)) error {
 
 // RecordStatusline updates ActiveModel and ContextPct without clobbering State, Jobs, or Agents.
 func RecordStatusline(repoRoot, activeModel string, contextPct int) error {
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
-		if m := strings.TrimSpace(activeModel); m != "" {
+	return RecordStatuslineForSession(repoRoot, "", activeModel, contextPct, contextPct >= 0)
+}
+
+// RecordStatuslineForSession updates ActiveModel and ContextPct for sessionID without clobbering other fields.
+func RecordStatuslineForSession(repoRoot, sessionID, model string, contextPct int, hasContext bool) error {
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
+		if m := strings.TrimSpace(model); m != "" {
 			st.Session.ActiveModel = m
 		}
-		if contextPct >= 0 {
+		if hasContext && contextPct >= 0 {
 			if contextPct > 100 {
 				contextPct = 100
 			}
@@ -563,9 +681,81 @@ func RecordStatusline(repoRoot, activeModel string, contextPct int) error {
 	})
 }
 
+func validateRepoTaskRelPath(relPath string) (string, error) {
+	if strings.ContainsAny(relPath, "\x00\r\n") {
+		return "", fmt.Errorf("task path contains control characters")
+	}
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty task path")
+	}
+	if filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("task path must be repo-relative: %q", trimmed)
+	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(slashed, "/") {
+		return "", fmt.Errorf("task path must be repo-relative: %q", trimmed)
+	}
+	if len(slashed) >= 2 && slashed[1] == ':' {
+		return "", fmt.Errorf("task path must be repo-relative: %q", trimmed)
+	}
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("task path must not contain '..': %q", trimmed)
+		}
+	}
+	cleaned := path.Clean(slashed)
+	if !strings.HasPrefix(cleaned, "odd/tasks/") {
+		return "", fmt.Errorf("task path must be under odd/tasks/: %q", trimmed)
+	}
+	file := strings.TrimPrefix(cleaned, "odd/tasks/")
+	if file == "" || file == "." || file == ".." || strings.Contains(file, "/") {
+		return "", fmt.Errorf("task path must reference a single file under odd/tasks/: %q", trimmed)
+	}
+	if !strings.HasSuffix(file, ".md") || len(file) <= len(".md") {
+		return "", fmt.Errorf("task path must end with .md: %q", trimmed)
+	}
+	return cleaned, nil
+}
+
+// RecordSessionTaskFile validates a repo-relative odd/tasks/<file>.md path and persists it on Session.TaskFile.
+func RecordSessionTaskFile(repoRoot, sessionID, relPath string) error {
+	cleaned, err := validateRepoTaskRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
+		st.Session.TaskFile = cleaned
+		st.Session.UpdatedAt = now
+	})
+}
+
 // StartJob records a new active job in repoRoot's live telemetry.
 func StartJob(repoRoot string, job JobEntry) error {
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+	return startJobInState(repoRoot, "", job)
+}
+
+// StartJobForSession records a new running job in sessionID's live telemetry and returns its job ID.
+func StartJobForSession(repoRoot, sessionID, label, command string) (string, error) {
+	var createdID string
+	err := updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
+		createdID = nextID("job", now)
+		st.Jobs = append(st.Jobs, JobEntry{
+			ID:        createdID,
+			Label:     label,
+			Command:   command,
+			Status:    "running",
+			StartedAt: now,
+		})
+	})
+	if err != nil {
+		return "", err
+	}
+	return createdID, nil
+}
+
+func startJobInState(repoRoot, sessionID string, job JobEntry) error {
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		if strings.TrimSpace(job.ID) == "" {
 			job.ID = nextID("job", now)
 		}
@@ -581,25 +771,41 @@ func StartJob(repoRoot string, job JobEntry) error {
 
 // FinishJob transitions the latest matching active running job (or newest running job) to done/failed/bg.
 func FinishJob(repoRoot, matchLabelOrCmd, status string, exitCode *int, taskID, logPath string) error {
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+	return FinishJobForSession(repoRoot, "", "", matchLabelOrCmd, status, exitCode, taskID, logPath)
+}
+
+// FinishJobForSession transitions a running job (matched by jobID or command/label) to done/failed/bg.
+func FinishJobForSession(repoRoot, sessionID, jobID, command, status string, exitCode *int, taskID, logPath string) error {
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		idx := -1
-		target := strings.TrimSpace(matchLabelOrCmd)
-		if target != "" {
+		targetID := strings.TrimSpace(jobID)
+		if targetID != "" {
 			for i := len(st.Jobs) - 1; i >= 0; i-- {
-				if st.Jobs[i].Status != "running" {
-					continue
-				}
-				if st.Jobs[i].Command == target || st.Jobs[i].Label == target {
+				if st.Jobs[i].Status == "running" && st.Jobs[i].ID == targetID {
 					idx = i
 					break
 				}
 			}
 		}
-		if idx < 0 {
-			for i := len(st.Jobs) - 1; i >= 0; i-- {
-				if st.Jobs[i].Status == "running" {
-					idx = i
-					break
+		if idx < 0 && targetID == "" {
+			target := strings.TrimSpace(command)
+			if target != "" {
+				for i := len(st.Jobs) - 1; i >= 0; i-- {
+					if st.Jobs[i].Status != "running" {
+						continue
+					}
+					if st.Jobs[i].Command == target || st.Jobs[i].Label == target {
+						idx = i
+						break
+					}
+				}
+			}
+			if idx < 0 {
+				for i := len(st.Jobs) - 1; i >= 0; i-- {
+					if st.Jobs[i].Status == "running" {
+						idx = i
+						break
+					}
 				}
 			}
 		}
@@ -632,7 +838,17 @@ func FinishJob(repoRoot, matchLabelOrCmd, status string, exitCode *int, taskID, 
 // CompleteSessionStop sets session state to idle and reconciles any leftover running jobs
 // and native invoke_subagent entries to done, preserving runner-launched agents.
 func CompleteSessionStop(repoRoot, conversationID string) error {
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+	return completeSessionStopInState(repoRoot, "", conversationID)
+}
+
+// CompleteSessionStopForSession sets session state to idle and reconciles running jobs
+// and native invoke_subagent entries only within sessionID's state file.
+func CompleteSessionStopForSession(repoRoot, sessionID string) error {
+	return completeSessionStopInState(repoRoot, sessionID, sessionID)
+}
+
+func completeSessionStopInState(repoRoot, sessionID, conversationID string) error {
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		st.Session.State = "idle"
 		if id := strings.TrimSpace(conversationID); id != "" {
 			st.Session.ConversationID = id
@@ -658,18 +874,36 @@ func CompleteSessionStop(repoRoot, conversationID string) error {
 // FinishNativeAgent transitions the latest matching running native subagent
 // (Effort == "native") to done or failed without altering runner model usage stats.
 func FinishNativeAgent(repoRoot, role, status string) error {
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+	return FinishNativeAgentForSession(repoRoot, "", role, status)
+}
+
+// FinishNativeAgentForSession transitions a running native subagent (matched by agentID or role)
+// within sessionID's state file to done or failed without altering runner model usage stats.
+func FinishNativeAgentForSession(repoRoot, sessionID, agentID, status string) error {
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		idx := -1
-		target := strings.TrimSpace(role)
+		target := strings.TrimSpace(agentID)
+		matchedKnownID := false
 		if target != "" {
 			for i := len(st.Agents) - 1; i >= 0; i-- {
-				if st.Agents[i].Status == "running" && st.Agents[i].Effort == "native" && st.Agents[i].Role == target {
-					idx = i
+				if st.Agents[i].Effort == "native" && st.Agents[i].ID == target {
+					matchedKnownID = true
+					if st.Agents[i].Status == "running" {
+						idx = i
+					}
 					break
 				}
 			}
+			if idx < 0 && !matchedKnownID {
+				for i := len(st.Agents) - 1; i >= 0; i-- {
+					if st.Agents[i].Status == "running" && st.Agents[i].Effort == "native" && st.Agents[i].Role == target {
+						idx = i
+						break
+					}
+				}
+			}
 		}
-		if idx < 0 {
+		if idx < 0 && !matchedKnownID {
 			for i := len(st.Agents) - 1; i >= 0; i-- {
 				if st.Agents[i].Status == "running" && st.Agents[i].Effort == "native" {
 					idx = i
@@ -691,7 +925,36 @@ func FinishNativeAgent(repoRoot, role, status string) error {
 
 // StartAgent records a new running subagent entry.
 func StartAgent(repoRoot string, ag AgentEntry) error {
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+	return startAgentInState(repoRoot, "", ag)
+}
+
+// StartAgentForSession records a new running subagent entry in sessionID's state and returns its agent ID.
+func StartAgentForSession(repoRoot, sessionID, role, model, effort string) (string, error) {
+	var createdID string
+	err := updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
+		createdID = nextID(role, now)
+		st.Agents = append(st.Agents, AgentEntry{
+			ID:        createdID,
+			Role:      role,
+			Model:     model,
+			Effort:    effort,
+			Status:    "running",
+			StartedAt: now,
+		})
+	})
+	if err != nil {
+		return "", err
+	}
+	return createdID, nil
+}
+
+// StartNativeAgentForSession records a new running native subagent entry in sessionID's state.
+func StartNativeAgentForSession(repoRoot, sessionID, role, model string) (string, error) {
+	return StartAgentForSession(repoRoot, sessionID, role, model, "native")
+}
+
+func startAgentInState(repoRoot, sessionID string, ag AgentEntry) error {
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		if strings.TrimSpace(ag.ID) == "" {
 			ag.ID = nextID(ag.Role, now)
 		}
@@ -712,7 +975,16 @@ func FinishAgent(repoRoot, id, status string, exitCode int, usage TokenUsage) er
 
 // FinishAgentWithModel marks an agent finished, optionally updates the effective model, and accumulates usage into Models.
 func FinishAgentWithModel(repoRoot, id, model, status string, exitCode int, usage TokenUsage) error {
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+	return FinishAgentWithModelForSession(repoRoot, "", id, status, model, exitCode, &usage)
+}
+
+// FinishAgentWithModelForSession marks an agent finished in sessionID's state, optionally updates its model, and accumulates usage.
+func FinishAgentWithModelForSession(repoRoot, sessionID, agentID, status, actualModel string, exitCode int, usage *TokenUsage) error {
+	var u TokenUsage
+	if usage != nil {
+		u = *usage
+	}
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		if strings.TrimSpace(status) == "" {
 			if exitCode == 0 {
 				status = "done"
@@ -720,18 +992,18 @@ func FinishAgentWithModel(repoRoot, id, model, status string, exitCode int, usag
 				status = "failed"
 			}
 		}
-		effectiveModel := strings.TrimSpace(model)
+		effectiveModel := strings.TrimSpace(actualModel)
 		end := now
 		code := exitCode
 
 		for i := len(st.Agents) - 1; i >= 0; i-- {
-			if st.Agents[i].ID != id {
+			if st.Agents[i].ID != agentID {
 				continue
 			}
 			st.Agents[i].Status = status
 			st.Agents[i].EndedAt = &end
 			st.Agents[i].ExitCode = &code
-			st.Agents[i].Usage = usage
+			st.Agents[i].Usage = u
 			if effectiveModel != "" {
 				st.Agents[i].Model = effectiveModel
 			} else {
@@ -744,7 +1016,7 @@ func FinishAgentWithModel(repoRoot, id, model, status string, exitCode int, usag
 			entry := st.Models[effectiveModel]
 			entry.Model = effectiveModel
 			entry.Runs++
-			addTokenUsage(&entry.Usage, usage)
+			addTokenUsage(&entry.Usage, u)
 			entry.LastUsedAt = now
 			st.Models[effectiveModel] = entry
 		}

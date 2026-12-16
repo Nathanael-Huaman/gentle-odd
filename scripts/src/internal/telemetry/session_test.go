@@ -1,0 +1,713 @@
+package telemetry
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestEnvHelpersAndSafePathTraversal(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv(EnvSessionScope, "  scope-abc-123  ")
+	t.Setenv(EnvAntigravityConversationID, "  conv-xyz-789  ")
+
+	if got := ActiveScopeIDFromEnv(); got != "scope-abc-123" {
+		t.Fatalf("ActiveScopeIDFromEnv() = %q, want %q", got, "scope-abc-123")
+	}
+	if got := ActiveSessionIDFromEnv(); got != "conv-xyz-789" {
+		t.Fatalf("ActiveSessionIDFromEnv() = %q, want %q", got, "conv-xyz-789")
+	}
+
+	repo := t.TempDir()
+	sessionsDir := SessionsDir(repo)
+	scopesDir := ScopesDir()
+	if !strings.HasPrefix(sessionsDir, filepath.Join(LiveDir(), "sessions")+string(filepath.Separator)) {
+		t.Fatalf("unexpected SessionsDir: %q", sessionsDir)
+	}
+	if scopesDir != filepath.Join(LiveDir(), "scopes") {
+		t.Fatalf("unexpected ScopesDir: %q", scopesDir)
+	}
+
+	unsafeIDs := []string{
+		"",
+		".",
+		"..",
+		"../evil",
+		"../../etc/passwd",
+		"a/b/c",
+		`a\b\c`,
+		"bad\x00null",
+		"bad\nnewline",
+		strings.Repeat("x", 200),
+	}
+	for _, bad := range unsafeIDs {
+		sp := SessionStatePath(repo, bad)
+		if filepath.Dir(sp) != sessionsDir {
+			t.Errorf("SessionStatePath(%q) escaped SessionsDir: %q (dir=%q)", bad, sp, sessionsDir)
+		}
+		if strings.Contains(filepath.Base(sp), "..") || strings.ContainsRune(filepath.Base(sp), '\x00') {
+			t.Errorf("SessionStatePath(%q) unsafe basename: %q", bad, filepath.Base(sp))
+		}
+		scp := ScopePath(bad)
+		if filepath.Dir(scp) != scopesDir {
+			t.Errorf("ScopePath(%q) escaped ScopesDir: %q (dir=%q)", bad, scp, scopesDir)
+		}
+		if strings.Contains(filepath.Base(scp), "..") || strings.ContainsRune(filepath.Base(scp), '\x00') {
+			t.Errorf("ScopePath(%q) unsafe basename: %q", bad, filepath.Base(scp))
+		}
+	}
+
+	// Clean readable IDs preserve direct filename while staying inside directory.
+	uuid := "a6e8b517-251e-4a5e-ae36-48bae8661fd3"
+	if got := SessionStatePath(repo, uuid); got != filepath.Join(sessionsDir, uuid+".json") {
+		t.Errorf("SessionStatePath(uuid) = %q, want %q", got, filepath.Join(sessionsDir, uuid+".json"))
+	}
+	if got := ScopePath("scope-1"); got != filepath.Join(scopesDir, "scope-1.json") {
+		t.Errorf("ScopePath(scope-1) = %q, want %q", got, filepath.Join(scopesDir, "scope-1.json"))
+	}
+
+	// Verify 0700 dir and 0600 file permissions for session state.
+	if err := UpdateSessionForSession(repo, uuid, func(s *SessionInfo, _ time.Time) {
+		s.State = "working"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if dInfo, err := os.Stat(sessionsDir); err != nil || dInfo.Mode().Perm() != 0o700 {
+		t.Errorf("SessionsDir stat=(%v, %v), want mode 0700", dInfo, err)
+	}
+	if fInfo, err := os.Stat(SessionStatePath(repo, uuid)); err != nil || fInfo.Mode().Perm() != 0o600 {
+		t.Errorf("SessionStatePath stat=(%v, %v), want mode 0600", fInfo, err)
+	}
+}
+
+func TestScopeBindingLifecycleAndStalePruning(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	scopeID := "scope-main-1"
+
+	// Missing scope returns os.ErrNotExist and found=false.
+	if _, err := ResolveScope(scopeID); !os.IsNotExist(err) {
+		t.Fatalf("ResolveScope missing err = %v, want os.ErrNotExist", err)
+	}
+	if convID, found := ResolveScopeConversation(scopeID, repoA); found || convID != "" {
+		t.Fatalf("ResolveScopeConversation missing = (%q, %v), want (\"\", false)", convID, found)
+	}
+
+	// InitScope creates unbound marker with 0700/0600 permissions.
+	if err := InitScope(scopeID, repoA); err != nil {
+		t.Fatalf("InitScope failed: %v", err)
+	}
+	dirInfo, err := os.Stat(ScopesDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("ScopesDir mode = %o, want 0700", dirInfo.Mode().Perm())
+	}
+	fileInfo, err := os.Stat(ScopePath(scopeID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileInfo.Mode().Perm() != 0o600 {
+		t.Errorf("ScopePath mode = %o, want 0600", fileInfo.Mode().Perm())
+	}
+
+	if convID, found := ResolveScopeConversation(scopeID, repoA); !found || convID != "" {
+		t.Fatalf("ResolveScopeConversation unbound = (%q, %v), want (\"\", true)", convID, found)
+	}
+	// Mismatched repo must be rejected.
+	if convID, found := ResolveScopeConversation(scopeID, repoB); found || convID != "" {
+		t.Fatalf("ResolveScopeConversation wrong repo = (%q, %v), want (\"\", false)", convID, found)
+	}
+
+	// BindScope binds conversationID; subsequent InitScope must NOT overwrite it.
+	if err := BindScope(scopeID, repoA, "conv-first-0001"); err != nil {
+		t.Fatalf("BindScope failed: %v", err)
+	}
+	if err := InitScope(scopeID, repoA); err != nil {
+		t.Fatalf("InitScope on bound scope failed: %v", err)
+	}
+	if convID, found := ResolveScopeConversation(scopeID, repoA); !found || convID != "conv-first-0001" {
+		t.Fatalf("ResolveScopeConversation after InitScope = (%q, %v), want (conv-first-0001, true)", convID, found)
+	}
+
+	// Rebind (/new or /resume) updates conversationID atomically.
+	if err := BindScope(scopeID, repoA, "conv-resumed-0002"); err != nil {
+		t.Fatalf("BindScope rebind failed: %v", err)
+	}
+	b, err := ResolveScope(scopeID)
+	if err != nil {
+		t.Fatalf("ResolveScope failed: %v", err)
+	}
+	if b.ConversationID != "conv-resumed-0002" || b.RepoRoot != CanonicalRepoRoot(repoA) {
+		t.Fatalf("unexpected bound scope: %+v", b)
+	}
+
+	// Seed a stale >24h scope file; next BindScope/InitScope prunes it best-effort.
+	staleID := "scope-stale-old"
+	stalePath := ScopePath(staleID)
+	staleBinding := ScopeBinding{
+		ScopeID:        staleID,
+		RepoRoot:       CanonicalRepoRoot(repoA),
+		ConversationID: "conv-old",
+		UpdatedAt:      time.Now().UTC().Add(-25 * time.Hour),
+	}
+	rawStale, _ := json.Marshal(staleBinding)
+	if err := os.WriteFile(stalePath, rawStale, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-25 * time.Hour)
+	_ = os.Chtimes(stalePath, oldTime, oldTime)
+
+	if err := BindScope(scopeID, repoA, "conv-new-0003"); err != nil {
+		t.Fatalf("BindScope failed: %v", err)
+	}
+	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
+		t.Errorf("expected stale scope file %q to be pruned, stat err=%v", stalePath, err)
+	}
+
+	// RemoveScope removes scope and .lock cleanly and ignores missing.
+	if err := RemoveScope(scopeID); err != nil {
+		t.Fatalf("RemoveScope failed: %v", err)
+	}
+	if _, err := os.Stat(ScopePath(scopeID)); !os.IsNotExist(err) {
+		t.Errorf("expected scope file removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(ScopePath(scopeID) + ".lock"); !os.IsNotExist(err) {
+		t.Errorf("expected scope lock removed, stat err=%v", err)
+	}
+	if err := RemoveScope(scopeID); err != nil {
+		t.Fatalf("RemoveScope idempotent failed: %v", err)
+	}
+}
+
+func TestRecordSessionTaskFileValidationAndNoMutationOnReject(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	sid := "sess-task-0001"
+
+	// Valid task path sets TaskFile.
+	if err := RecordSessionTaskFile(repo, sid, `odd\tasks\per-session-sidebar.md`); err != nil {
+		t.Fatalf("RecordSessionTaskFile valid failed: %v", err)
+	}
+	st, err := LoadSessionState(repo, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.TaskFile != "odd/tasks/per-session-sidebar.md" {
+		t.Fatalf("TaskFile = %q, want odd/tasks/per-session-sidebar.md", st.Session.TaskFile)
+	}
+
+	// Invalid paths must return error AND leave existing TaskFile untouched.
+	invalidPaths := []string{
+		"",
+		"   ",
+		"/abs/odd/tasks/foo.md",
+		`C:\odd\tasks\foo.md`,
+		"../odd/tasks/foo.md",
+		"odd/tasks/../secret.md",
+		"odd/tasks/sub/nested.md",
+		"odd/tasks/not-markdown.txt",
+		"odd/tasks/.md",
+		"odd/tasks/",
+		"README.md",
+		"odd/other/foo.md",
+		"odd/tasks/foo\x00.md",
+	}
+	for _, bad := range invalidPaths {
+		if err := RecordSessionTaskFile(repo, sid, bad); err == nil {
+			t.Errorf("RecordSessionTaskFile(%q) expected error, got nil", bad)
+		}
+	}
+	stAfter, err := LoadSessionState(repo, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.Session.TaskFile != "odd/tasks/per-session-sidebar.md" {
+		t.Fatalf("rejected RecordSessionTaskFile mutated TaskFile to %q", stAfter.Session.TaskFile)
+	}
+
+	// Rejected path on a fresh session must not create the session file.
+	freshSID := "sess-task-fresh"
+	if err := RecordSessionTaskFile(repo, freshSID, "../evil.md"); err == nil {
+		t.Fatal("expected error for ../evil.md")
+	}
+	if _, err := os.Stat(SessionStatePath(repo, freshSID)); !os.IsNotExist(err) {
+		t.Fatalf("rejected RecordSessionTaskFile must not create session file, stat err=%v", err)
+	}
+}
+
+func TestTwoConcurrentSessionsIsolatedInSameRepo(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	sidA := "aaaaaaaa-0000-1111-2222-333333333333"
+	sidB := "bbbbbbbb-0000-1111-2222-333333333333"
+	subA := "cccccccc-0000-1111-2222-333333333333"
+
+	writeTranscriptLines(t, brainTranscriptPath(brain, sidA),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":200}`,
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","content":"Created the following subagent: conversationId: %s"}`, subA),
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, subA),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":50,"output_tokens":10,"cache_read_tokens":100}`,
+	)
+	writeTranscriptLines(t, brainTranscriptPath(brain, sidB),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"claude-sonnet-5-5-high","input_tokens":300,"output_tokens":60,"cache_read_tokens":400}`,
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := UpdateSessionForSession(repo, sidA, func(s *SessionInfo, _ time.Time) {
+			s.State = "working"
+		}); err != nil {
+			t.Errorf("UpdateSessionForSession A: %v", err)
+		}
+		if err := RecordStatuslineForSession(repo, sidA, "gemini-4-neon-high", 25, true); err != nil {
+			t.Errorf("RecordStatuslineForSession A: %v", err)
+		}
+		if err := RecordSessionTaskFile(repo, sidA, "odd/tasks/task-a.md"); err != nil {
+			t.Errorf("RecordSessionTaskFile A: %v", err)
+		}
+		jobA, err := StartJobForSession(repo, sidA, "test-a", "go test ./a")
+		if err != nil {
+			t.Errorf("StartJobForSession A: %v", err)
+			return
+		}
+		if _, err := StartNativeAgentForSession(repo, sidA, "research", "flash"); err != nil {
+			t.Errorf("StartNativeAgentForSession A: %v", err)
+		}
+		if err := RecordSessionTranscriptForSession(repo, sidA, sidA, ""); err != nil {
+			t.Errorf("RecordSessionTranscriptForSession A: %v", err)
+		}
+		if err := SyncSessionTranscriptsForSession(repo, sidA); err != nil {
+			t.Errorf("SyncSessionTranscriptsForSession A: %v", err)
+		}
+		code := 0
+		if err := FinishJobForSession(repo, sidA, jobA, "go test ./a", "done", &code, "T1", ""); err != nil {
+			t.Errorf("FinishJobForSession A: %v", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := UpdateSessionForSession(repo, sidB, func(s *SessionInfo, _ time.Time) {
+			s.State = "working"
+		}); err != nil {
+			t.Errorf("UpdateSessionForSession B: %v", err)
+		}
+		if err := RecordStatuslineForSession(repo, sidB, "claude-sonnet-5-5-high", 60, true); err != nil {
+			t.Errorf("RecordStatuslineForSession B: %v", err)
+		}
+		if _, err := StartJobForSession(repo, sidB, "test-b", "go test ./b"); err != nil {
+			t.Errorf("StartJobForSession B: %v", err)
+		}
+		if _, err := StartNativeAgentForSession(repo, sidB, "gentle-ai-explore", "inherit"); err != nil {
+			t.Errorf("StartNativeAgentForSession B: %v", err)
+		}
+		if err := RecordSessionTranscriptForSession(repo, sidB, sidB, ""); err != nil {
+			t.Errorf("RecordSessionTranscriptForSession B: %v", err)
+		}
+		if err := SyncSessionTranscriptsForSession(repo, sidB); err != nil {
+			t.Errorf("SyncSessionTranscriptsForSession B: %v", err)
+		}
+	}()
+	wg.Wait()
+
+	// Stopping session A must ONLY stop A, leaving session B working with its running job & native agent!
+	if err := CompleteSessionStopForSession(repo, sidA); err != nil {
+		t.Fatalf("CompleteSessionStopForSession A failed: %v", err)
+	}
+
+	stA, err := LoadSessionState(repo, sidA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stB, err := LoadSessionState(repo, sidB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if stA.Session.State != "idle" || stA.Session.TaskFile != "odd/tasks/task-a.md" || stA.Session.ContextPct != 25 {
+		t.Errorf("unexpected session A state: %+v", stA.Session)
+	}
+	if _, ok := stA.Models["claude-sonnet-5-5-high"]; ok {
+		t.Errorf("session A leaked session B model: %+v", stA.Models)
+	}
+	if _, ok := stA.Models["gemini-4-neon-high"]; !ok {
+		t.Errorf("session A missing its model usage: %+v", stA.Models)
+	}
+
+	if stB.Session.State != "working" || stB.Session.TaskFile != "" || stB.Session.ContextPct != 60 {
+		t.Errorf("session B was clobbered by session A: %+v", stB.Session)
+	}
+	if len(stB.Jobs) != 1 || stB.Jobs[0].Status != "running" {
+		t.Errorf("session B running job should remain running after A stopped, got %+v", stB.Jobs)
+	}
+	if len(stB.Agents) != 1 || stB.Agents[0].Status != "running" {
+		t.Errorf("session B running native agent should remain running after A stopped, got %+v", stB.Agents)
+	}
+	if _, ok := stB.Models["gemini-4-neon-high"]; ok {
+		t.Errorf("session B leaked session A model: %+v", stB.Models)
+	}
+}
+
+func TestFinishAgentWithModelForSessionAndNativeAgentByID(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	sid := "sess-agent-0001"
+
+	agID, err := StartAgentForSession(repo, sid, "gentle-ai-worker", "gemini-4-hydrogen-high", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := &TokenUsage{InputTokens: 400, OutputTokens: 100, CacheReadTokens: 1200, TotalTokens: 1700}
+	if err := FinishAgentWithModelForSession(repo, sid, agID, "done", "gemini-4-neon-high", 0, usage); err != nil {
+		t.Fatalf("FinishAgentWithModelForSession failed: %v", err)
+	}
+	// Nil usage must also succeed cleanly.
+	agID2, err := StartAgentForSession(repo, sid, "gentle-ai-explore", "gemini-4-flash", "low")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishAgentWithModelForSession(repo, sid, agID2, "", "", 1, nil); err != nil {
+		t.Fatalf("FinishAgentWithModelForSession nil usage failed: %v", err)
+	}
+
+	nat1, err := StartNativeAgentForSession(repo, sid, "research", "inherit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nat2, err := StartNativeAgentForSession(repo, sid, "research", "inherit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishNativeAgentForSession(repo, sid, nat1, "failed"); err != nil {
+		t.Fatalf("FinishNativeAgentForSession by ID failed: %v", err)
+	}
+
+	st, err := LoadSessionState(repo, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Models["gemini-4-neon-high"].Runs != 1 || st.Models["gemini-4-neon-high"].Usage.TotalTokens != 1700 {
+		t.Errorf("unexpected runner model usage: %+v", st.Models)
+	}
+	if st.Models["gemini-4-flash"].Runs != 1 {
+		t.Errorf("expected nil-usage finished agent to record 1 run, got %+v", st.Models["gemini-4-flash"])
+	}
+	byID := map[string]AgentEntry{}
+	for _, a := range st.Agents {
+		byID[a.ID] = a
+	}
+	if byID[agID2].Status != "failed" {
+		t.Errorf("agID2 status = %q, want failed", byID[agID2].Status)
+	}
+	if byID[nat1].Status != "failed" || byID[nat2].Status != "running" {
+		t.Errorf("FinishNativeAgentForSession by ID affected wrong agent: nat1=%+v nat2=%+v", byID[nat1], byID[nat2])
+	}
+}
+
+func TestListRepoSessionsOrderingAndPruning(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	now := time.Now().UTC()
+
+	writeSessionFixture := func(sid string, updatedAt time.Time, tokens int64, runningJob bool) {
+		st := newRepoLiveState(CanonicalRepoRoot(repo))
+		st.UpdatedAt = updatedAt
+		st.Session.ConversationID = sid
+		st.Session.State = "idle"
+		st.Session.UpdatedAt = updatedAt
+		if tokens > 0 {
+			st.Models["gemini-4-neon-high"] = ModelUsageEntry{
+				Model: "gemini-4-neon-high",
+				Runs:  1,
+				Usage: TokenUsage{TotalTokens: tokens},
+			}
+		}
+		if runningJob {
+			st.Jobs = append(st.Jobs, JobEntry{ID: "j-" + sid, Status: "running", StartedAt: now.Add(-time.Minute)})
+		}
+		if err := writeJSONAtomic(SessionStatePath(repo, sid), st); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create 52 sessions: newest 50 must be retained even if older than 7d,
+	// while sessions beyond 50 and >7d old must be pruned.
+	for i := 0; i < 51; i++ {
+		sid := fmt.Sprintf("sess-%02d", i)
+		ts := now.Add(-time.Duration(i+1) * time.Minute)
+		if i == 50 {
+			ts = now.Add(-8 * 24 * time.Hour)
+		}
+		writeSessionFixture(sid, ts, int64(100+i), i == 0)
+	}
+	// Tie-break session with identical timestamp to sess-01.
+	tieTS := now.Add(-2 * time.Minute)
+	writeSessionFixture("sess-01a", tieTS, 50, false)
+	// Write a very old (>7d) session that becomes index >= 50.
+	writeSessionFixture("sess-stale-old", now.Add(-10*24*time.Hour), 10, false)
+
+	// Align sess-01 timestamp exactly with sess-01a.
+	writeSessionFixture("sess-01", tieTS, 101, false)
+
+	list, err := ListRepoSessions(repo)
+	if err != nil {
+		t.Fatalf("ListRepoSessions failed: %v", err)
+	}
+	if len(list) != 51 {
+		t.Fatalf("expected 51 retained sessions (50 newest + tie, 2 >7d beyond top 50 pruned), got %d", len(list))
+	}
+	if list[0].ConversationID != "sess-00" || list[0].ActiveJobs != 1 || list[0].TotalTokens != 100 {
+		t.Errorf("unexpected first session summary: %+v", list[0])
+	}
+	if list[1].ConversationID != "sess-01" || list[2].ConversationID != "sess-01a" {
+		t.Errorf("unexpected tie-break order: [1]=%q [2]=%q", list[1].ConversationID, list[2].ConversationID)
+	}
+	if _, err := os.Stat(SessionStatePath(repo, "sess-stale-old")); !os.IsNotExist(err) {
+		t.Errorf("expected sess-stale-old to be pruned, stat err=%v", err)
+	}
+}
+
+func TestLoadProjectAggregateStateZeroDoubleCounting(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	now := time.Now().UTC()
+
+	// Session 1 (older)
+	s1 := newRepoLiveState(CanonicalRepoRoot(repo))
+	s1.UpdatedAt = now.Add(-10 * time.Minute)
+	s1.Session = SessionInfo{ConversationID: "conv-1", State: "idle", ActiveModel: "gemini-4-neon-high", ContextPct: 20, UpdatedAt: s1.UpdatedAt}
+	s1.Models["gemini-4-neon-high"] = ModelUsageEntry{
+		Model:      "gemini-4-neon-high",
+		Runs:       1,
+		Usage:      TokenUsage{InputTokens: 100, OutputTokens: 50, TotalTokens: 150},
+		LastUsedAt: s1.UpdatedAt,
+	}
+	s1.Jobs = []JobEntry{{ID: "j-shared", Label: "build", Status: "done", StartedAt: s1.UpdatedAt, EndedAt: &s1.UpdatedAt}}
+	if err := writeJSONAtomic(SessionStatePath(repo, "conv-1"), s1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Session 2 (newest)
+	s2 := newRepoLiveState(CanonicalRepoRoot(repo))
+	s2.UpdatedAt = now.Add(-1 * time.Minute)
+	s2.Session = SessionInfo{ConversationID: "conv-2", State: "working", ActiveModel: "claude-sonnet-5-5-high", ContextPct: 55, TaskFile: "odd/tasks/t2.md", UpdatedAt: s2.UpdatedAt}
+	s2.Models["gemini-4-neon-high"] = ModelUsageEntry{
+		Model:      "gemini-4-neon-high",
+		Runs:       2,
+		Usage:      TokenUsage{InputTokens: 200, OutputTokens: 100, TotalTokens: 300},
+		LastUsedAt: s2.UpdatedAt,
+	}
+	s2.Models["claude-sonnet-5-5-high"] = ModelUsageEntry{
+		Model:      "claude-sonnet-5-5-high",
+		Runs:       1,
+		Usage:      TokenUsage{InputTokens: 400, OutputTokens: 80, TotalTokens: 480},
+		LastUsedAt: s2.UpdatedAt,
+	}
+	s2.Agents = []AgentEntry{{ID: "ag-2", Role: "explore", Model: "flash", Effort: "native", Status: "running", StartedAt: s2.UpdatedAt}}
+	if err := writeJSONAtomic(SessionStatePath(repo, "conv-2"), s2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy repo state duplicates conv-1 -> MUST NOT double-count!
+	legacyDup := *s1
+	if err := writeJSONAtomic(RepoStatePath(repo), &legacyDup); err != nil {
+		t.Fatal(err)
+	}
+
+	agg, err := LoadProjectAggregateState(repo)
+	if err != nil {
+		t.Fatalf("LoadProjectAggregateState failed: %v", err)
+	}
+	if agg.Session.ConversationID != "conv-2" || agg.Session.TaskFile != "odd/tasks/t2.md" {
+		t.Errorf("expected newest session conv-2 in agg.Session, got %+v", agg.Session)
+	}
+	if m := agg.Models["gemini-4-neon-high"]; m.Runs != 3 || m.Usage.InputTokens != 300 || m.Usage.TotalTokens != 450 {
+		t.Errorf("double-counted or wrong neon aggregate: %+v", m)
+	}
+	if m := agg.Models["claude-sonnet-5-5-high"]; m.Runs != 1 || m.Usage.TotalTokens != 480 {
+		t.Errorf("wrong sonnet aggregate: %+v", m)
+	}
+
+	// Now change legacy ConversationID to an unseen legacy-only conversation -> MUST be included!
+	legacyOnly := newRepoLiveState(CanonicalRepoRoot(repo))
+	legacyOnly.UpdatedAt = now.Add(-20 * time.Minute)
+	legacyOnly.Session = SessionInfo{ConversationID: "conv-legacy-only", State: "idle", ContextPct: 10, UpdatedAt: legacyOnly.UpdatedAt}
+	legacyOnly.Models["gemini-4-neon-high"] = ModelUsageEntry{
+		Model:      "gemini-4-neon-high",
+		Runs:       1,
+		Usage:      TokenUsage{InputTokens: 50, OutputTokens: 25, TotalTokens: 75},
+		LastUsedAt: legacyOnly.UpdatedAt,
+	}
+	legacyOnly.Jobs = []JobEntry{{ID: "j-shared", Label: "build", Status: "done", StartedAt: legacyOnly.UpdatedAt, EndedAt: &legacyOnly.UpdatedAt}}
+	if err := writeJSONAtomic(RepoStatePath(repo), legacyOnly); err != nil {
+		t.Fatal(err)
+	}
+
+	agg2, err := LoadProjectAggregateState(repo)
+	if err != nil {
+		t.Fatalf("LoadProjectAggregateState with legacy-only failed: %v", err)
+	}
+	if m := agg2.Models["gemini-4-neon-high"]; m.Runs != 4 || m.Usage.InputTokens != 350 || m.Usage.TotalTokens != 525 {
+		t.Errorf("expected legacy-only included without double-counting, got %+v", m)
+	}
+	// Duplicate job ID "j-shared" must be deduped to 1 entry.
+	if len(agg2.Jobs) != 1 {
+		t.Errorf("expected 1 deduped job, got %+v", agg2.Jobs)
+	}
+}
+
+func TestSyncAllRepoSessionTranscriptsCapAndLegacyCoexistence(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	now := time.Now().UTC()
+
+	// Create 18 recent sessions + 1 old (>24h) session + 1 legacy state.
+	for i := 0; i < 19; i++ {
+		sid := fmt.Sprintf("11111111-1111-1111-1111-%012d", i)
+		ts := now.Add(-time.Duration(i+1) * time.Minute)
+		if i == 18 {
+			ts = now.Add(-25 * time.Hour)
+		}
+		writeTranscriptLines(t, brainTranscriptPath(brain, sid),
+			fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":%d,"output_tokens":10}`, 100+i),
+		)
+		st := newRepoLiveState(CanonicalRepoRoot(repo))
+		st.UpdatedAt = ts
+		st.Session.ConversationID = sid
+		st.Session.UpdatedAt = ts
+		if err := writeJSONAtomic(SessionStatePath(repo, sid), st); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	legacyID := "99999999-9999-9999-9999-999999999999"
+	writeTranscriptLines(t, brainTranscriptPath(brain, legacyID),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":77,"output_tokens":3}`,
+	)
+	if err := RecordSessionTranscript(repo, legacyID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SyncAllRepoSessionTranscripts(repo); err != nil {
+		t.Fatalf("SyncAllRepoSessionTranscripts failed: %v", err)
+	}
+
+	// Newest 16 synced; 17th (index 16) and >24h (index 18) untouched; legacy synced.
+	st0, _ := LoadSessionState(repo, "11111111-1111-1111-1111-000000000000")
+	if st0.Models["gemini-4-neon-high"].Usage.InputTokens != 100 {
+		t.Errorf("session 0 not synced: %+v", st0.Models)
+	}
+	st16, _ := LoadSessionState(repo, "11111111-1111-1111-1111-000000000016")
+	if len(st16.Models) != 0 {
+		t.Errorf("session 16 beyond cap of 16 should not be synced: %+v", st16.Models)
+	}
+	st18, _ := LoadSessionState(repo, "11111111-1111-1111-1111-000000000018")
+	if len(st18.Models) != 0 {
+		t.Errorf("session >24h should not be synced: %+v", st18.Models)
+	}
+	stLegacy, _ := LoadRepoState(repo)
+	if stLegacy.Models["gemini-4-flash"].Usage.InputTokens != 77 {
+		t.Errorf("legacy repo state not synced: %+v", stLegacy.Models)
+	}
+}
+
+func TestRecordStatuslineForSessionAndEmptySessionLegacyDelegation(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+
+	// Empty repo aggregate returns initialized idle state.
+	emptyAgg, err := LoadProjectAggregateState(repo)
+	if err != nil {
+		t.Fatalf("LoadProjectAggregateState empty failed: %v", err)
+	}
+	if emptyAgg.Version != LiveStateVersion || emptyAgg.Session.State != "idle" || emptyAgg.Session.ContextPct != -1 {
+		t.Fatalf("unexpected empty aggregate: %+v", emptyAgg)
+	}
+
+	// hasContext=false must leave ContextPct=-1 even when contextPct=0 is passed.
+	sid := "sess-status-01"
+	if err := RecordStatuslineForSession(repo, sid, "gemini-4-neon-high", 0, false); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadSessionState(repo, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ContextPct != -1 || st.Session.ActiveModel != "gemini-4-neon-high" {
+		t.Fatalf("hasContext=false clobbered ContextPct: %+v", st.Session)
+	}
+	// hasContext=true with contextPct=0 sets ContextPct=0.
+	if err := RecordStatuslineForSession(repo, sid, "", 0, true); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = LoadSessionState(repo, sid)
+	if st.Session.ContextPct != 0 || st.Session.ActiveModel != "gemini-4-neon-high" {
+		t.Fatalf("hasContext=true contextPct=0 failed: %+v", st.Session)
+	}
+
+	// Empty sessionID delegates cleanly to legacy RepoStatePath for all ForSession helpers.
+	legacyConv := "dddddddd-1111-2222-3333-444444444444"
+	writeTranscriptLines(t, brainTranscriptPath(brain, legacyConv),
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-low","input_tokens":50,"output_tokens":10}`,
+	)
+	if err := UpdateSessionForSession(repo, "", func(s *SessionInfo, _ time.Time) {
+		s.State = "working"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordStatuslineForSession(repo, "", "gemini-4-carbon-low", 33, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordSessionTaskFile(repo, "", "odd/tasks/legacy.md"); err != nil {
+		t.Fatal(err)
+	}
+	jID, err := StartJobForSession(repo, "", "leg-job", "echo hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := 0
+	if err := FinishJobForSession(repo, "", jID, "echo hi", "done", &code, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	aID, err := StartAgentForSession(repo, "", "worker", "gemini-4-flash", "low")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishAgentWithModelForSession(repo, "", aID, "done", "", 0, &TokenUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartNativeAgentForSession(repo, "", "research", "inherit"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordSessionTranscriptForSession(repo, "", legacyConv, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscriptsForSession(repo, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := CompleteSessionStopForSession(repo, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	leg, err := LoadSessionState(repo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leg.Session.State != "idle" || leg.Session.TaskFile != "odd/tasks/legacy.md" || leg.Session.ContextPct != 33 {
+		t.Errorf("legacy session mismatch: %+v", leg.Session)
+	}
+	if leg.Models["gemini-4-carbon-low"].Usage.InputTokens != 50 || leg.Models["gemini-4-flash"].Usage.TotalTokens != 15 {
+		t.Errorf("legacy models mismatch: %+v", leg.Models)
+	}
+	if len(leg.Agents) != 2 || leg.Agents[1].Status != "done" {
+		t.Errorf("legacy native agent should be stopped by CompleteSessionStopForSession: %+v", leg.Agents)
+	}
+}

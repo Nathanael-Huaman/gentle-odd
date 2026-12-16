@@ -255,6 +255,13 @@ func transcriptPathFor(conversationID, explicitPath string) (string, error) {
 
 // RecordSessionTranscript atomically updates Session.ConversationID and Session.TranscriptPath when valid.
 func RecordSessionTranscript(repoRoot, conversationID, transcriptPath string) error {
+	return RecordSessionTranscriptForSession(repoRoot, "", conversationID, transcriptPath)
+}
+
+// RecordSessionTranscriptForSession atomically updates Session.ConversationID and Session.TranscriptPath
+// inside sessionID's state file (or legacy repo state when sessionID is empty).
+func RecordSessionTranscriptForSession(repoRoot, sessionID, conversationID, transcriptPath string) error {
+	sid := strings.TrimSpace(sessionID)
 	id := strings.TrimSpace(conversationID)
 	tp := strings.TrimSpace(transcriptPath)
 	if id == "" && tp == "" {
@@ -271,10 +278,12 @@ func RecordSessionTranscript(repoRoot, conversationID, transcriptPath string) er
 			return err
 		}
 	}
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+	return updateStateForSession(repoRoot, sid, func(st *RepoLiveState, now time.Time) {
 		prevID := st.Session.ConversationID
 		if id != "" {
 			st.Session.ConversationID = id
+		} else if sid != "" && st.Session.ConversationID == "" {
+			st.Session.ConversationID = sid
 		}
 		if cleanTP != "" {
 			st.Session.TranscriptPath = cleanTP
@@ -411,7 +420,13 @@ func cursorHighStepIndex(cur TranscriptCursor) int {
 // SyncSessionTranscripts incrementally syncs PLANNER_RESPONSE token usage from the active
 // parent session transcript and any tracked/discovered native subagent transcripts.
 func SyncSessionTranscripts(repoRoot string) error {
-	st, err := LoadRepoState(repoRoot)
+	return SyncSessionTranscriptsForSession(repoRoot, "")
+}
+
+// SyncSessionTranscriptsForSession incrementally syncs PLANNER_RESPONSE token usage purely
+// within sessionID's state file (or legacy repo state when sessionID is empty).
+func SyncSessionTranscriptsForSession(repoRoot, sessionID string) error {
+	st, err := LoadSessionState(repoRoot, sessionID)
 	if err != nil {
 		return err
 	}
@@ -533,7 +548,7 @@ func SyncSessionTranscripts(repoRoot string) error {
 		return nil
 	}
 
-	return updateRepoState(repoRoot, func(live *RepoLiveState, now time.Time) {
+	return updateStateForSession(repoRoot, sessionID, func(live *RepoLiveState, now time.Time) {
 		for _, sub := range discoveredSubagents {
 			cur, exists := live.TranscriptCursors[sub.convID]
 			if !exists {
