@@ -2214,8 +2214,14 @@ func TestChildPkgMgrDirFlagsAndExecAllowlist_S1(t *testing.T) {
 		}
 	}
 
-	if reason, blocked := CheckChildShellMutationForRole("pnpm -C ../web test", repo, true, nil, "gentle-ai-worker", repoSub); blocked {
-		t.Errorf("subdir cwd inside repo should allow ../web inside repoRoot, blocked: %s", reason)
+	if reason, blocked := CheckChildShellMutationForRole("pnpm -C . test", repo, true, nil, "gentle-ai-worker", repoSub); blocked {
+		t.Errorf("subdir cwd inside repo should allow . inside repoRoot, blocked: %s", reason)
+	}
+	if reason, blocked := CheckChildShellMutationForRole("pnpm -C "+filepath.Join(repo, "apps", "web")+" test", repo, true, nil, "gentle-ai-worker", repoSub); blocked {
+		t.Errorf("subdir cwd inside repo should allow sibling dir via repo-contained path, blocked: %s", reason)
+	}
+	if _, blocked := CheckChildShellMutationForRole("pnpm -C ../web test", repo, true, nil, "gentle-ai-worker", repoSub); !blocked {
+		t.Errorf("subdir cwd inside repo must block .. segment in ../web")
 	}
 	if _, blocked := CheckChildShellMutationForRole("pnpm -C ../../../outside test", repo, true, nil, "gentle-ai-worker", repoSub); !blocked {
 		t.Errorf("subdir cwd inside repo must block ../../../outside escaping repoRoot")
@@ -2369,6 +2375,131 @@ func TestChildPkgMgrDirFlagsAndExecAllowlist_S1(t *testing.T) {
 		}
 		if _, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); !blocked {
 			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+}
+
+func TestChildPkgMgrSecurityHardening_T5b(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	scratch := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "sibling"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(scratch, "sibling"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(scratch, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	surfaces := []string{"apps/web/**"}
+
+	blocked := []string{
+		// 1. tsc --project=../... bypass
+		"tsc --noEmit --project=../outside/tsconfig.json",
+		"pnpm exec tsc --noEmit --project=../outside/tsconfig.json",
+		`tsc --noEmit '--project=..\outside\tsconfig.json'`,
+		"tsc --noEmit --project=apps/../../outside/tsconfig.json",
+		"tsc --noEmit --project=/etc/tsconfig.json",
+		`tsc --noEmit '--project=\etc\tsconfig.json'`,
+		"tsc --noEmit --project=",
+		"tsc --noEmit --project=~/tsconfig.json",
+		"tsc --noEmit --project=$DIR/tsconfig.json",
+		"tsc --noEmit --project=$'tsconfig.json'",
+		// 2. checkChildTestRunnerFlags & vitest/jest bypasses
+		"jest -k --config=evil.js",
+		"jest -k=--config=evil.js",
+		"vitest -k --update",
+		"pnpm test -- -k --outputFile=out.json",
+		"jest --filter=./evil.js",
+		"jest --filter ./evil.js",
+		"pnpm test -- --filter=./evil.js",
+		"vitest --verbose init",
+		"vitest -q watch",
+		"vitest -v dev",
+		"pnpm exec vitest --verbose init",
+		"pnpm exec vitest -q watch",
+		"pnpm exec vitest -v dev",
+		"vitest -- init",
+		// 3. Symlink + .. lexical-clean escape in isSafePkgMgrDir
+		"pnpm -C ./escape-dir/.. test",
+		"pnpm -C ./escape-dir/../sibling test",
+		`pnpm -C '.\escape-dir\..' test`,
+		"npm --prefix ./escape-dir/.. test",
+		"yarn --cwd ./escape-dir/../sibling test",
+		"bun --cwd=./escape-dir/.. test",
+		"pnpm -C apps/../apps/web test",
+		// 4. tsc --incremental writes .tsbuildinfo
+		"tsc --noEmit --incremental",
+		"tsc --noEmit --incremental true",
+		"tsc --noEmit --incremental=true",
+		"pnpm exec tsc --noEmit --incremental",
+		"pnpm exec tsc --noEmit --incremental true",
+		"pnpm exec tsc --noEmit --incremental=true",
+		"tsc --noEmit --incremental $'false'",
+		"tsc --noEmit --pretty $'true'",
+		// 5. eslint & playwright defense-in-depth
+		"pnpm exec eslint -f evil-pkg .",
+		"pnpm exec eslint --format=evil-pkg .",
+		"pnpm exec playwright test -- $X",
+		"pnpm exec playwright test -- $'a'",
+	}
+	for _, cmd := range blocked {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
+			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+
+	// Symlink + .. lexical-clean escape in scratch verifier context
+	for _, cmd := range []string{
+		"pnpm -C ./escape-dir/.. test",
+		"pnpm -C ./escape-dir/../sibling test",
+		"pnpm -C " + repo + "/escape-dir/.. test",
+	} {
+		if _, isBlocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); !isBlocked {
+			t.Errorf("scratch verifier should block %q", cmd)
+		}
+	}
+
+	// Direct checkChildPlaywrightCommand defense-in-depth after --
+	for _, args := range [][]parsedWord{
+		{{value: "test", raw: "test"}, {value: "--", raw: "--"}, {value: "$X", raw: "$X", hasDynamic: true}},
+		{{value: "test", raw: "test"}, {value: "--", raw: "--"}, {value: "a", raw: "$'a'", hasDollarQuote: true}},
+	} {
+		if _, isBlocked := checkChildPlaywrightCommand(args); !isBlocked {
+			t.Errorf("checkChildPlaywrightCommand should block dynamic/dollar-quoted arg after --: %+v", args)
+		}
+	}
+
+	allowed := []string{
+		"tsc --noEmit --project=tsconfig.json",
+		"tsc --noEmit -p apps/web/tsconfig.json",
+		"tsc --noEmit --incremental false",
+		"tsc --noEmit --incremental=false",
+		"vitest run src/auth.test.ts",
+		"vitest -k init",
+		"jest -k auth src/auth.test.ts",
+		"pnpm exec eslint -f stylish .",
+		"pnpm exec eslint --format=json-with-metadata .",
+		"pnpm exec playwright test -- tests/e2e/auth.spec.ts",
+	}
+	for _, cmd := range allowed {
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); isBlocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
 		}
 	}
 }

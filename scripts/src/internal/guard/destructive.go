@@ -3725,6 +3725,12 @@ func isSafePkgMgrDir(dirWord parsedWord, rawVal, cwd, repoRoot string) bool {
 	if strings.ContainsAny(rawVal, "$`*?[{}\r\n") || strings.ContainsAny(dirWord.raw, "{}") {
 		return false
 	}
+	normVal := strings.ReplaceAll(rawVal, `\`, "/")
+	for _, part := range strings.Split(normVal, "/") {
+		if part == ".." {
+			return false
+		}
+	}
 
 	hasValidRepo := strings.TrimSpace(repoRoot) != "" && filepath.IsAbs(repoRoot)
 	trimCwd := strings.TrimSpace(cwd)
@@ -3900,13 +3906,7 @@ func checkChildPkgMgrExec(head string, args []parsedWord) (string, bool) {
 	case "tsc":
 		return checkChildTscCommand(rest)
 	case "vitest", "jest":
-		if tool == "vitest" && len(rest) > 0 {
-			switch rest[0].value {
-			case "init", "dev", "watch":
-				return fmt.Sprintf("Gentle ODD child safety blocked disallowed vitest subcommand %q.", rest[0].value), true
-			}
-		}
-		return checkChildTestRunnerFlags(tool, rest)
+		return checkChildTestRunnerCommand(tool, rest)
 	case "eslint":
 		return checkChildEslintCommand(rest)
 	case "playwright":
@@ -3938,6 +3938,19 @@ func checkChildEslintCommand(args []parsedWord) (string, bool) {
 		"--ignore-pattern":                            true,
 		"--concurrency":                               true,
 		"--report-unused-disable-directives-severity": true,
+	}
+	safeFormats := map[string]bool{
+		"stylish":            true,
+		"compact":            true,
+		"json":               true,
+		"json-with-metadata": true,
+		"unix":               true,
+		"visualstudio":       true,
+		"checkstyle":         true,
+		"jslint-xml":         true,
+		"junit":              true,
+		"tap":                true,
+		"html":               true,
 	}
 
 	afterDash := false
@@ -3976,7 +3989,7 @@ func checkChildEslintCommand(args []parsedWord) (string, bool) {
 				fmtVal = args[i+1].value
 				i++
 			}
-			if strings.TrimSpace(fmtVal) == "" || strings.HasPrefix(fmtVal, "-") || strings.ContainsAny(fmtVal, `/\.`) {
+			if !safeFormats[fmtVal] {
 				return fmt.Sprintf("Gentle ODD child safety blocked unsafe eslint format %q.", fmtVal), true
 			}
 			continue
@@ -4026,13 +4039,13 @@ func checkChildPlaywrightCommand(args []parsedWord) (string, bool) {
 	afterDash := false
 	for i := 1; i < len(args); i++ {
 		a := args[i]
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic playwright argument %q.", a.raw), true
+		}
 		v := a.value
 		if !afterDash && v == "--" {
 			afterDash = true
 			continue
-		}
-		if !afterDash && (a.hasDynamic || a.hasDollarQuote) {
-			return fmt.Sprintf("Gentle ODD child safety blocked dynamic playwright argument %q.", a.raw), true
 		}
 		if !strings.HasPrefix(v, "-") || v == "-" {
 			continue
@@ -4173,7 +4186,7 @@ func checkChildTestRunnerFlags(head string, args []parsedWord) (string, bool) {
 	}
 	allowedVal := map[string]bool{
 		"-k": true, "-g": true,
-		"--tb": true, "--maxfail": true, "--grep": true, "--filter": true,
+		"--tb": true, "--maxfail": true, "--grep": true,
 	}
 
 	afterDash := false
@@ -4188,12 +4201,15 @@ func checkChildTestRunnerFlags(head string, args []parsedWord) (string, bool) {
 			return fmt.Sprintf("Gentle ODD child safety blocked dynamic %s argument %q.", head, a.raw), true
 		}
 		if !strings.HasPrefix(v, "-") {
+			if head == "vitest" && (v == "init" || v == "dev" || v == "watch") {
+				return fmt.Sprintf("Gentle ODD child safety blocked disallowed vitest subcommand %q.", v), true
+			}
 			continue
 		}
 		if afterDash {
 			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted %s flag %q after --.", head, v), true
 		}
-		opt, _, hasEq := strings.Cut(v, "=")
+		opt, val, hasEq := strings.Cut(v, "=")
 		if allowedBool[opt] {
 			if hasEq {
 				return fmt.Sprintf("Gentle ODD child safety blocked unexpected value on %s flag %q.", head, v), true
@@ -4205,10 +4221,12 @@ func checkChildTestRunnerFlags(head string, args []parsedWord) (string, bool) {
 				if i+1 >= len(args) {
 					return fmt.Sprintf("Gentle ODD child safety blocked incomplete %s flag %q.", head, v), true
 				}
-				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
-					return fmt.Sprintf("Gentle ODD child safety blocked dynamic value for %s flag %q.", head, v), true
+				if args[i+1].hasDynamic || args[i+1].hasDollarQuote || strings.HasPrefix(args[i+1].value, "-") {
+					return fmt.Sprintf("Gentle ODD child safety blocked invalid value for %s flag %q.", head, v), true
 				}
 				i++
+			} else if strings.TrimSpace(val) == "" || strings.HasPrefix(val, "-") {
+				return fmt.Sprintf("Gentle ODD child safety blocked invalid value for %s flag %q.", head, v), true
 			}
 			continue
 		}
@@ -4224,11 +4242,23 @@ func checkChildTestRunnerCommand(head string, args []parsedWord) (string, bool) 
 func checkChildTscCommand(args []parsedWord) (string, bool) {
 	hasNoEmit := false
 	isValidTscProjectPath := func(w parsedWord, val string) bool {
-		if !literalSafePath(w) || strings.TrimSpace(val) == "" || strings.HasPrefix(val, "-") || filepath.IsAbs(val) {
+		if w.hasDynamic || w.hasDollarQuote || w.hasGlob || w.hasTilde || w.hasBrace || strings.ContainsAny(w.raw, "{}") {
 			return false
 		}
-		if strings.ContainsAny(val, "$`*?[{}\r\n") || strings.HasPrefix(val, "~") {
+		if strings.TrimSpace(val) == "" || strings.HasPrefix(val, "-") || strings.HasPrefix(val, "~") || strings.IndexByte(val, 0) >= 0 {
 			return false
+		}
+		if strings.ContainsAny(val, "$`*?[{}\r\n") {
+			return false
+		}
+		norm := strings.ReplaceAll(val, `\`, "/")
+		if filepath.IsAbs(val) || filepath.IsAbs(norm) || strings.HasPrefix(norm, "/") {
+			return false
+		}
+		for _, part := range strings.Split(norm, "/") {
+			if part == ".." {
+				return false
+			}
 		}
 		return true
 	}
@@ -4242,12 +4272,22 @@ func checkChildTscCommand(args []parsedWord) (string, bool) {
 		switch {
 		case v == "--noEmit":
 			hasNoEmit = true
-		case v == "--incremental" || v == "--pretty" || v == "--skipLibCheck":
-			if i+1 < len(args) && (args[i+1].value == "true" || args[i+1].value == "false") {
-				i++
+		case v == "--incremental":
+			if i+1 >= len(args) || args[i+1].hasDynamic || args[i+1].hasDollarQuote || args[i+1].value != "false" {
+				return fmt.Sprintf("Gentle ODD child safety requires tsc --incremental=false (got %q).", v), true
 			}
-		case v == "--incremental=true" || v == "--incremental=false" ||
-			v == "--pretty=true" || v == "--pretty=false" ||
+			i++
+		case v == "--incremental=false":
+		case v == "--pretty" || v == "--skipLibCheck":
+			if i+1 < len(args) {
+				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+					return fmt.Sprintf("Gentle ODD child safety blocked dynamic value for tsc flag %q.", v), true
+				}
+				if args[i+1].value == "true" || args[i+1].value == "false" {
+					i++
+				}
+			}
+		case v == "--pretty=true" || v == "--pretty=false" ||
 			v == "--skipLibCheck=true" || v == "--skipLibCheck=false":
 		case v == "-p" || v == "--project":
 			if i+1 >= len(args) {
