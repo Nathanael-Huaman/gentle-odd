@@ -4072,3 +4072,408 @@ func TestHookSessionStateUsesEnvSessionIDFallback_REL001(t *testing.T) {
 		t.Fatalf("expected convA Stop decision=continue once, got %+v", stopA)
 	}
 }
+
+func TestPostToolUseCommitSliceGuardsAndDedup_S3(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initRepoWithCommit(t, "README.md")
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("checkout", "-b", "feat/s3-slice")
+
+	writeLines := func(rel string, n int) {
+		t.Helper()
+		var sb strings.Builder
+		sb.WriteString("package demo\n\n")
+		for i := 0; i < n; i++ {
+			sb.WriteString("var line" + strconv.Itoa(i) + " = " + strconv.Itoa(i) + "\n")
+		}
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(sb.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeLines("src/a.go", 10)
+	runGit("add", "src/a.go")
+	runGit("commit", "-m", "initial feature commit")
+	head1 := runGit("rev-parse", "HEAD")
+
+	postCommitCLI := func(conv string, extraPayload map[string]any) {
+		t.Helper()
+		payload := map[string]any{
+			"conversationId": conv,
+			"cwd":            repo,
+			"toolCall": map[string]any{
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": `git commit -m "wip"`},
+			},
+		}
+		for k, v := range extraPayload {
+			payload[k] = v
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(raw), &out); err != nil {
+			t.Fatalf("RunCLI post-tool-use: %v", err)
+		}
+	}
+
+	drainNotices := func(conv string) string {
+		t.Helper()
+		pre := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv}})
+		var parts []string
+		for _, s := range pre.InjectSteps {
+			if s.SystemMessage != nil {
+				parts = append(parts, s.SystemMessage.SystemMessage)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+
+	// 1. Failed git commit calls must NEVER emit Commit slice:
+	failCases := []struct {
+		name  string
+		extra map[string]any
+	}{
+		{name: "error_string", extra: map[string]any{"error": "exit status 128"}},
+		{name: "nonzero_exitCode", extra: map[string]any{"exitCode": 128}},
+		{name: "nonzero_exit_code", extra: map[string]any{"exit_code": 1}},
+		{name: "exited_with_code_text", extra: map[string]any{"toolResponse": "Command exited with code 128\nfatal: Unable to create '/repo/.git/index.lock': File exists."}},
+		{name: "stderr_fatal_index_lock", extra: map[string]any{"stderr": "fatal: Unable to create '/repo/.git/index.lock': File exists."}},
+		{name: "nothing_to_commit", extra: map[string]any{"toolResponse": "On branch feat/s3-slice\nnothing to commit, working tree clean"}},
+	}
+	for _, tc := range failCases {
+		t.Run("failed_"+tc.name, func(t *testing.T) {
+			conv := "conv-s3-fail-" + tc.name
+			postCommitCLI(conv, tc.extra)
+			if msg := drainNotices(conv); strings.Contains(msg, "Commit slice:") {
+				t.Fatalf("failed git commit (%s) must not emit Commit slice, got %q", tc.name, msg)
+			}
+			st := loadSessionState(conv)
+			if st.LastCommitSliceHead != "" || st.SliceOverBudgetWarned {
+				t.Fatalf("failed git commit mutated slice state: %+v", st)
+			}
+		})
+	}
+
+	// 2. Successful commit (even with "error" in commit subject) emits Commit slice once,
+	// and repeating PostToolUse on unchanged HEAD suppresses duplicate notice.
+	conv := "conv-s3-main"
+	postCommitCLI(conv, map[string]any{
+		"exitCode":     0,
+		"toolResponse": "[feat/s3-slice abc1234] fix error handling\n 1 file changed, 12 insertions(+)",
+	})
+	msg1 := drainNotices(conv)
+	if !strings.Contains(msg1, "Commit slice:") {
+		t.Fatalf("expected Commit slice notice on successful commit, got %q", msg1)
+	}
+	if st := loadSessionState(conv); st.LastCommitSliceHead != head1 || st.SliceOverBudgetWarned {
+		t.Fatalf("unexpected state after under-budget commit: %+v (want head=%s, over=false)", st, head1)
+	}
+
+	// Unchanged HEAD -> suppressed.
+	postCommitCLI(conv, map[string]any{"exitCode": 0})
+	if dup := drainNotices(conv); strings.Contains(dup, "Commit slice:") {
+		t.Fatalf("expected unchanged-HEAD Commit slice to be suppressed, got %q", dup)
+	}
+
+	// 3. Over-budget (>400 lines) emits full warning once, deduplicates on subsequent over-budget commit,
+	// resets when lines drop <=400, and warns again if lines exceed 400 later.
+	writeLines("src/big.go", 420)
+	runGit("add", "src/big.go")
+	runGit("commit", "-m", "grow past 400 lines")
+	postCommitCLI(conv, map[string]any{"exitCode": 0})
+	overMsg1 := drainNotices(conv)
+	if !strings.Contains(overMsg1, "Commit slice:") || !strings.Contains(overMsg1, "Past the ~400-line slice:") {
+		t.Fatalf("expected first over-budget commit to include full warning, got %q", overMsg1)
+	}
+	if st := loadSessionState(conv); !st.SliceOverBudgetWarned {
+		t.Fatalf("expected SliceOverBudgetWarned=true after first over-budget commit")
+	}
+
+	// Second over-budget commit (new HEAD, still >400): no repeated "Past the ~400-line slice".
+	writeLines("src/big.go", 440)
+	runGit("add", "src/big.go")
+	runGit("commit", "-m", "still over 400 lines")
+	postCommitCLI(conv, map[string]any{"exitCode": 0})
+	overMsg2 := drainNotices(conv)
+	if !strings.Contains(overMsg2, "Commit slice:") {
+		t.Fatalf("expected concise Commit slice count on subsequent commit, got %q", overMsg2)
+	}
+	if strings.Contains(overMsg2, "Past the ~400-line slice") {
+		t.Fatalf("expected repeated over-budget warning to be suppressed, got %q", overMsg2)
+	}
+
+	// Shrink back <=400 lines -> SliceOverBudgetWarned resets to false.
+	writeLines("src/big.go", 200)
+	runGit("add", "src/big.go")
+	runGit("commit", "-m", "trim under 400 lines")
+	postCommitCLI(conv, map[string]any{"exitCode": 0})
+	underMsg := drainNotices(conv)
+	if !strings.Contains(underMsg, "Commit slice:") || !strings.Contains(underMsg, "lines left before the ~400-line slice") {
+		t.Fatalf("expected under-budget slice notice after shrinking <=400, got %q", underMsg)
+	}
+	if st := loadSessionState(conv); st.SliceOverBudgetWarned {
+		t.Fatalf("expected SliceOverBudgetWarned reset to false when <=400, got %+v", st)
+	}
+
+	// Grow back >400 lines -> full over-budget warning fires again.
+	writeLines("src/big.go", 430)
+	runGit("add", "src/big.go")
+	runGit("commit", "-m", "grow past 400 again")
+	postCommitCLI(conv, map[string]any{"exitCode": 0})
+	overMsg3 := drainNotices(conv)
+	if !strings.Contains(overMsg3, "Past the ~400-line slice:") {
+		t.Fatalf("expected over-budget warning to fire again after <=400 reset, got %q", overMsg3)
+	}
+}
+
+func TestStopHookDocsOnlyAndFailedWriteExemption_S4(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+
+	// 1. Docs-only writes do NOT set MutatedFiles or block Stop, while odd/tasks/*.md still records TaskFile.
+	docsCases := []struct {
+		name     string
+		tool     string
+		path     string
+		taskFile string
+	}{
+		{name: "changelog", tool: "edit_file", path: filepath.Join(repo, "CHANGELOG.md")},
+		{name: "readme", tool: "write_file", path: filepath.Join(repo, "README.md")},
+		{name: "odd_task", tool: "write_file", path: filepath.Join(repo, "odd", "tasks", "demo.md"), taskFile: "odd/tasks/demo.md"},
+		{name: "docs_markdown", tool: "edit_file", path: filepath.Join(repo, "docs", "guide.md")},
+		{name: "docs_text", tool: "write_to_file", path: filepath.Join(repo, "docs", "notes.txt")},
+		{name: "license", tool: "write_file", path: filepath.Join(repo, "LICENSE")},
+	}
+	for _, tc := range docsCases {
+		t.Run("docs_"+tc.name, func(t *testing.T) {
+			conv := "conv-s4-docs-" + tc.name
+			_ = HandlePostToolUse(PostToolUseInput{
+				CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+				ToolCall:    ToolCallPayload{Name: tc.tool, Args: map[string]any{"Path": tc.path}},
+			})
+			if st := loadSessionState(conv); st.MutatedFiles {
+				t.Fatalf("docs-only write %q set MutatedFiles=true", tc.path)
+			}
+			stopOut := HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv}, TerminationReason: "NO_TOOL_CALL"})
+			if stopOut.Decision != "stop" {
+				t.Fatalf("docs-only write %q blocked Stop: %+v", tc.path, stopOut)
+			}
+			if tc.taskFile != "" {
+				tel, err := telemetry.LoadSessionState(repo, conv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tel.Session.TaskFile != tc.taskFile {
+					t.Fatalf("odd/tasks write TaskFile = %q, want %q", tel.Session.TaskFile, tc.taskFile)
+				}
+			}
+		})
+	}
+
+	// 2. Failed writes to source code do NOT set MutatedFiles or block Stop.
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{name: "error_field", payload: map[string]any{"error": "permission denied"}},
+		{name: "exitCode_nonzero", payload: map[string]any{"exitCode": 1}},
+		{name: "exit_code_nonzero", payload: map[string]any{"exit_code": 2}},
+	} {
+		t.Run("failed_write_"+tc.name, func(t *testing.T) {
+			conv := "conv-s4-fail-" + tc.name
+			body := map[string]any{
+				"conversationId": conv,
+				"cwd":            repo,
+				"toolCall": map[string]any{
+					"name": "edit_file",
+					"args": map[string]any{"Path": filepath.Join(repo, "scripts", "src", "main.go")},
+				},
+			}
+			for k, v := range tc.payload {
+				body[k] = v
+			}
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			if err := RunCLI([]string{"post-tool-use"}, bytes.NewReader(raw), &out); err != nil {
+				t.Fatalf("RunCLI post-tool-use: %v", err)
+			}
+			if st := loadSessionState(conv); st.MutatedFiles {
+				t.Fatalf("failed code write (%s) set MutatedFiles=true", tc.name)
+			}
+			stopOut := HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv}, TerminationReason: "NO_TOOL_CALL"})
+			if stopOut.Decision != "stop" {
+				t.Fatalf("failed code write (%s) blocked Stop: %+v", tc.name, stopOut)
+			}
+		})
+	}
+
+	// 3. Successful code/script/non-md edits STILL block Stop once until verified.
+	for _, rel := range []string{"scripts/src/main.go", "docs/demo.js", "hooks.json"} {
+		t.Run("code_edit_"+rel, func(t *testing.T) {
+			conv := "conv-s4-code-" + strings.ReplaceAll(rel, "/", "_")
+			_ = HandlePostToolUse(PostToolUseInput{
+				CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+				ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, filepath.FromSlash(rel))}},
+			})
+			stop1 := HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv}, TerminationReason: "NO_TOOL_CALL"})
+			if stop1.Decision != "continue" {
+				t.Fatalf("expected code edit %q to block Stop once, got %+v", rel, stop1)
+			}
+		})
+	}
+
+	// 4. Code edit followed by docs-only edit still blocks Stop.
+	convMixed := "conv-s4-mixed"
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: convMixed},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, "scripts", "src", "main.go")}},
+	})
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: convMixed},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, "README.md")}},
+	})
+	stopMixed := HandleStop(StopInput{CommonInput: CommonInput{Cwd: repo, ConversationID: convMixed}, TerminationReason: "NO_TOOL_CALL"})
+	if stopMixed.Decision != "continue" {
+		t.Fatalf("expected code+docs edits to still block Stop once, got %+v", stopMixed)
+	}
+}
+
+func TestODDMappingTriggerRefinement_S5(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+
+	// 1. Metadata paths (odd/tasks/, skills/, rules/, .gemini/) are excluded from DiscoveryCalls.
+	convMeta := "conv-s5-meta"
+	for _, p := range []string{
+		"odd/tasks/audit.md",
+		filepath.Join(repo, "odd", "tasks", "other.md"),
+		"skills/rdd-4r-review/SKILL.md",
+		filepath.Join(repo, "skills", "gentle-ai", "SKILL.md"),
+		"rules/AGENTS.md",
+		filepath.Join(repo, "rules", "AGENTS.md"),
+		"/Users/alice/.gemini/antigravity-cli/mcp/engram.json",
+	} {
+		_ = HandlePostToolUse(PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: convMeta, Cwd: repo, LastUserInput: "audit"},
+			ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": p}},
+		})
+	}
+	if st := loadSessionState(convMeta); st.DiscoveryCalls != 0 {
+		t.Fatalf("expected metadata reads to leave DiscoveryCalls=0, got %d (%+v)", st.DiscoveryCalls, st)
+	}
+	preMeta := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{ConversationID: convMeta, Cwd: repo, LastUserInput: "audit"}})
+	if len(preMeta.InjectSteps) != 0 {
+		t.Fatalf("expected no ODD Mapping trigger for metadata reads, got %+v", preMeta)
+	}
+
+	// 2. Duplicate normalized path reads within the same turn do not inflate DiscoveryCalls.
+	convDedup := "conv-s5-dedup"
+	for _, p := range []string{
+		"scripts/src/handlers.go",
+		"./scripts/src/handlers.go",
+		filepath.Join(repo, "scripts", "src", "handlers.go"),
+		filepath.Join(repo, "scripts", "src", "..", "src", "handlers.go"),
+		"scripts/src/handlers.go",
+	} {
+		_ = HandlePostToolUse(PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: convDedup, Cwd: repo, LastUserInput: "inspect handlers"},
+			ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": p}},
+		})
+	}
+	if st := loadSessionState(convDedup); st.DiscoveryCalls != 1 || len(st.SeenDiscoveryPaths) != 1 {
+		t.Fatalf("expected duplicate path reads to deduplicate to 1 call, got calls=%d seen=%v", st.DiscoveryCalls, st.SeenDiscoveryPaths)
+	}
+	preDedup := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{ConversationID: convDedup, Cwd: repo, LastUserInput: "inspect handlers"}})
+	if len(preDedup.InjectSteps) != 0 {
+		t.Fatalf("expected no ODD Mapping trigger for deduplicated reads, got %+v", preDedup)
+	}
+
+	// 3. gentle-odd agent run-parallel resets DiscoveryCalls and SeenDiscoveryPaths,
+	// and >3 unique source files genuinely triggers ODD Mapping trigger.
+	convTrigger := "conv-s5-trigger"
+	for _, p := range []string{"src/a.go", "src/b.go", "src/c.go"} {
+		_ = HandlePostToolUse(PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: convTrigger, Cwd: repo, LastUserInput: "fix auth"},
+			ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": filepath.Join(repo, p)}},
+		})
+	}
+	if st := loadSessionState(convTrigger); st.DiscoveryCalls != 3 {
+		t.Fatalf("expected 3 unique discovery calls, got %d", st.DiscoveryCalls)
+	}
+
+	// agent run-parallel (including custom binary path / extra spacing) resets discovery counters.
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{ConversationID: convTrigger, Cwd: repo, LastUserInput: "fix auth"},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "/usr/local/bin/gentle-odd  agent  run-parallel --spec /tmp/explore.json"}},
+	})
+	if st := loadSessionState(convTrigger); st.DiscoveryCalls != 0 || len(st.SeenDiscoveryPaths) != 0 || st.BudgetWarned {
+		t.Fatalf("expected agent run-parallel to reset DiscoveryCalls/SeenDiscoveryPaths/BudgetWarned, got %+v", st)
+	}
+
+	// Re-reading a/b/c after reset counts 3 again (because SeenDiscoveryPaths reset), then 4th unique file triggers.
+	for _, p := range []string{"src/a.go", "src/b.go", "src/c.go"} {
+		_ = HandlePostToolUse(PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: convTrigger, Cwd: repo, LastUserInput: "fix auth"},
+			ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": filepath.Join(repo, p)}},
+		})
+	}
+	preBefore := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{ConversationID: convTrigger, Cwd: repo, LastUserInput: "fix auth"}})
+	if len(preBefore.InjectSteps) != 0 {
+		t.Fatalf("expected 3 unique files not to trigger ODD Mapping trigger yet, got %+v", preBefore)
+	}
+
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{ConversationID: convTrigger, Cwd: repo, LastUserInput: "fix auth"},
+		ToolCall:    ToolCallPayload{Name: "read_file", Args: map[string]any{"Path": filepath.Join(repo, "src/d.go")}},
+	})
+	preAfter := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{ConversationID: convTrigger, Cwd: repo, LastUserInput: "fix auth"}})
+	if len(preAfter.InjectSteps) != 1 || !strings.Contains(preAfter.InjectSteps[0].SystemMessage.SystemMessage, "ODD Mapping trigger") {
+		t.Fatalf("expected >3 unique source files to fire ODD Mapping trigger, got %+v", preAfter)
+	}
+
+	// 4. New user input resets DiscoveryCalls, BudgetWarned, and SeenDiscoveryPaths;
+	// list_dir/grep_search with DirectoryPath/SearchPath also deduplicate per turn.
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{ConversationID: convTrigger, Cwd: repo, LastUserInput: "new user turn"},
+		ToolCall:    ToolCallPayload{Name: "list_dir", Args: map[string]any{"DirectoryPath": filepath.Join(repo, "src")}},
+	})
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{ConversationID: convTrigger, Cwd: repo, LastUserInput: "new user turn"},
+		ToolCall:    ToolCallPayload{Name: "grep_search", Args: map[string]any{"SearchPath": "src"}},
+	})
+	if st := loadSessionState(convTrigger); st.DiscoveryCalls != 1 || len(st.SeenDiscoveryPaths) != 1 || st.BudgetWarned {
+		t.Fatalf("expected new user turn reset + list_dir/grep_search dedup to 1 call, got %+v", st)
+	}
+}

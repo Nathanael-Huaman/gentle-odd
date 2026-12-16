@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -948,7 +949,95 @@ func isInternalMetadataPath(p string) bool {
 	if norm == "" {
 		return false
 	}
-	return strings.Contains(norm, "/.gemini/") || strings.HasPrefix(norm, ".gemini/")
+	for strings.HasPrefix(norm, "./") {
+		norm = strings.TrimPrefix(norm, "./")
+	}
+	normTrimmed := strings.TrimSuffix(norm, "/")
+	for _, prefix := range []string{".gemini", "odd/tasks", "skills", "rules"} {
+		if normTrimmed == prefix ||
+			strings.HasPrefix(norm, prefix+"/") ||
+			strings.Contains(norm, "/"+prefix+"/") ||
+			strings.HasSuffix(normTrimmed, "/"+prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractDiscoveryPathArg(args map[string]any) string {
+	if p := extractFilePathArg(args); p != "" {
+		return p
+	}
+	return extractStringArg(args, "DirectoryPath", "directoryPath", "SearchPath", "searchPath", "SearchDirectory", "searchDirectory")
+}
+
+func normalizeDiscoveryPath(cwd, targetPath string) string {
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
+		return ""
+	}
+	if rel, err := guard.ResolveRepoRelative(cwd, trimmed); err == nil {
+		return rel
+	}
+	return filepath.ToSlash(resolveTargetAbs(cwd, trimmed))
+}
+
+func recordDiscoveryCall(st *SessionState, cwd, targetPath string) {
+	if isInternalMetadataPath(targetPath) {
+		return
+	}
+	normPath := normalizeDiscoveryPath(cwd, targetPath)
+	if normPath != "" && isInternalMetadataPath(normPath) {
+		return
+	}
+	if normPath == "" {
+		st.DiscoveryCalls++
+		return
+	}
+	for _, seen := range st.SeenDiscoveryPaths {
+		if seen == normPath {
+			return
+		}
+	}
+	st.SeenDiscoveryPaths = append(st.SeenDiscoveryPaths, normPath)
+	st.DiscoveryCalls++
+}
+
+func resetDiscoveryState(st *SessionState) {
+	st.DiscoveryCalls = 0
+	st.BudgetWarned = false
+	st.SeenDiscoveryPaths = nil
+}
+
+func isDocsOnlyRepoPath(rel string) bool {
+	norm := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(rel, `\`, "/")))
+	if norm == "" || norm == "." {
+		return false
+	}
+	if strings.HasSuffix(norm, ".md") || strings.HasSuffix(norm, ".markdown") || strings.HasSuffix(norm, ".txt") {
+		return true
+	}
+	return path.Base(norm) == "license"
+}
+
+func isAgentDelegationCommand(cmdLine string) bool {
+	for _, words := range splitShellCommands(cmdLine) {
+		idx := 0
+		for idx < len(words) && strings.Contains(words[idx], "=") && !strings.HasPrefix(words[idx], "-") {
+			idx++
+		}
+		if idx+2 >= len(words) {
+			continue
+		}
+		bin := filepath.Base(strings.ReplaceAll(words[idx], `\`, "/"))
+		if strings.EqualFold(bin, "gentle-odd") && strings.EqualFold(words[idx+1], "agent") {
+			sub := strings.ToLower(words[idx+2])
+			if sub == "run" || sub == "run-parallel" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // HandlePostToolUse updates evidence-budget counters, mutation/verification flags, and queues Commit slice notices.
@@ -971,44 +1060,37 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 
 	switch {
 	case discoveryTools[tool]:
-		// Exclude plugin skills, MCP schemas, and artifacts under ~/.gemini/ from repo discovery budget
-		if !isInternalMetadataPath(targetPath) {
-			st.DiscoveryCalls++
-		}
+		// Exclude ODD/plugin metadata paths from discovery budget and deduplicate repeat lookups per turn.
+		recordDiscoveryCall(st, cwd, extractDiscoveryPathArg(in.ToolCall.Args))
 	case writeTools[tool]:
-		// Only mark repository files mutated (ignore external scratch/artifacts in ~/.gemini/ or TMPDIR)
-		if targetPath == "" {
-			st.MutatedFiles = true
-		} else if _, err := guard.ResolveRepoRelative(cwd, targetPath); err == nil {
-			st.MutatedFiles = true
+		// Only mark repository files mutated on successful non-docs writes
+		// (ignore failed writes, external scratch/artifacts, and docs-only files).
+		if !hasToolError(in.Error, extra) {
+			if targetPath == "" {
+				st.MutatedFiles = true
+			} else if rel, err := guard.ResolveRepoRelative(cwd, targetPath); err == nil && !isDocsOnlyRepoPath(rel) {
+				st.MutatedFiles = true
+			}
 		}
-		st.DiscoveryCalls = 0
-		st.BudgetWarned = false
+		resetDiscoveryState(st)
 		if !anyChild && !hasToolError(in.Error, extra) && isNonODDRepoWrite(cwd, targetPath) {
 			st.RanVerifier = false
 			st.VerifierReminded = false
 		}
 	case tool == "invoke_subagent":
-		st.DiscoveryCalls = 0
-		st.BudgetWarned = false
+		resetDiscoveryState(st)
 		if !anyChild {
 			updateVerifierStateForSubagent(st, in.ToolCall.Args, in.Error, extra)
 		}
 	case tool == "run_command":
 		cmdLine := extractCommandArg(in.ToolCall.Args)
-		if strings.Contains(cmdLine, "gentle-odd agent run") {
-			st.DiscoveryCalls = 0
-			st.BudgetWarned = false
+		if isAgentDelegationCommand(cmdLine) {
+			resetDiscoveryState(st)
 		}
-		if verificationCmdRe.MatchString(cmdLine) && strings.TrimSpace(in.Error) == "" {
+		if verificationCmdRe.MatchString(cmdLine) && !hasToolError(in.Error, extra) {
 			st.RanVerification = true
 		}
-		if strings.TrimSpace(in.Error) == "" && gitutil.IsGitCommitCommand(cmdLine) {
-			targetDir := gitutil.CommitTargetDirectory(cmdLine, cwd)
-			if report := gitutil.CommitSliceReport(targetDir); report != "" {
-				st.PendingNotices = append(st.PendingNotices, report)
-			}
-		}
+		handleCommitSliceNotice(st, cmdLine, cwd, in.Error, extra)
 		if !anyChild {
 			updateVerifierStateForCommand(st, cmdLine, in.Error, extra)
 		}
@@ -1333,10 +1415,65 @@ func recordPostToolNativeAgent(repoRoot, sessionID string, args map[string]any, 
 const verifierReminderMessage = "ODD Verify check: rdd assess reported high_risk without an observed gentle-ai-verify run since the last change. Per ODD Trigger 3, run gentle-ai-verify in an isolated mktemp -d scratch copy (with --telemetry-cwd <repo>) before closing or acknowledging."
 
 var (
-	rddAssessCmdRe     = regexp.MustCompile(`(?i)(?:^|[\s/'";&|])(?:gentle-odd\s+)?rdd\s+assess(?:\s|$)`)
-	rddHighRiskTierRe  = regexp.MustCompile(`"tier"\s*:\s*"high_risk"`)
-	rddReviewDueTrueRe = regexp.MustCompile(`"review_due"\s*:\s*true\b`)
+	rddAssessCmdRe        = regexp.MustCompile(`(?i)(?:^|[\s/'";&|])(?:gentle-odd\s+)?rdd\s+assess(?:\s|$)`)
+	rddHighRiskTierRe     = regexp.MustCompile(`"tier"\s*:\s*"high_risk"`)
+	rddReviewDueTrueRe    = regexp.MustCompile(`"review_due"\s*:\s*true\b`)
+	exitStatusTextRe      = regexp.MustCompile(`(?i)\bexit(?:ed)?(?:\s+with)?\s+(?:code|status)\s+(\d+)\b`)
+	gitCommitFailMarkerRe = regexp.MustCompile(`(?mi)(?:^|\bstderr:\s*)(?:fatal:|error:|aborting commit\b|nothing to commit\b|no changes added to commit\b|unable to create '[^']*index\.lock')`)
 )
+
+func gitCommitSucceeded(errStr string, extra postToolUseExtra) bool {
+	if hasToolError(errStr, extra) {
+		return false
+	}
+	combined := extra.combinedText()
+	if extra.ExitCode == nil && extra.ExitCodeSnake == nil {
+		for _, re := range []*regexp.Regexp{exitedWithCodeRe, exitStatusTextRe} {
+			if m := re.FindStringSubmatch(combined); len(m) > 1 {
+				if code, err := strconv.Atoi(m[1]); err == nil && code != 0 {
+					return false
+				}
+			}
+		}
+	}
+	if gitCommitFailMarkerRe.MatchString(combined) {
+		return false
+	}
+	return true
+}
+
+func handleCommitSliceNotice(st *SessionState, cmdLine, cwd, errStr string, extra postToolUseExtra) {
+	if !gitutil.IsGitCommitCommand(cmdLine) || !gitCommitSucceeded(errStr, extra) {
+		return
+	}
+	targetDir := gitutil.CommitTargetDirectory(cmdLine, cwd)
+	headSHA, headErr := gitutil.RunGit(targetDir, "rev-parse", "HEAD")
+	if headErr == nil && headSHA != "" && st.LastCommitSliceHead == headSHA {
+		return
+	}
+	report := gitutil.CommitSliceReport(targetDir)
+	if report == "" {
+		return
+	}
+	if headErr == nil && headSHA != "" {
+		st.LastCommitSliceHead = headSHA
+	}
+	overBudgetMarker := fmt.Sprintf(" Past the ~%d-line slice:", gitutil.SliceLines)
+	if idx := strings.Index(report, overBudgetMarker); idx >= 0 {
+		if !st.SliceOverBudgetWarned {
+			st.SliceOverBudgetWarned = true
+			st.PendingNotices = append(st.PendingNotices, report)
+		} else {
+			concise := strings.TrimSpace(report[:idx])
+			if concise != "" {
+				st.PendingNotices = append(st.PendingNotices, concise)
+			}
+		}
+		return
+	}
+	st.SliceOverBudgetWarned = false
+	st.PendingNotices = append(st.PendingNotices, report)
+}
 
 func hasToolError(errStr string, extra postToolUseExtra) bool {
 	return strings.TrimSpace(errStr) != "" ||
