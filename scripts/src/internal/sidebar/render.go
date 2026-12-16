@@ -18,12 +18,17 @@ const (
 	DefaultWidth = 50
 )
 
-// ViewState controls width, viewport height, section folding, and scroll offset.
+// ViewState controls width, viewport height, section folding, scroll offset, and active view/session selection.
 type ViewState struct {
-	Width        int
-	Height       int
-	Folded       [6]bool
-	ScrollOffset int
+	Width           int
+	Height          int
+	Folded          [6]bool
+	ScrollOffset    int
+	ViewMode        string
+	ScopeID         string
+	SessionID       string
+	ActiveSessionID string
+	Sessions        []telemetry.SessionSummary
 }
 
 // ClampWidth normalizes width into [MinWidth, MaxWidth], defaulting to DefaultWidth.
@@ -254,7 +259,7 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 	}
 	topBorder := border("╭─ ") + titleStyled + border(" "+strings.Repeat("─", rightBorderLen)+"╮") + "\n"
 
-	// Pinned Header (always 3 lines).
+	// Pinned Header (always 4 lines: repo, view, state, ctx).
 	headerLines := renderHeaderLines(snap, innerW, color)
 
 	// Scrollable Body Sections in exact order:
@@ -282,8 +287,8 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 	scrolledInfo := ""
 
 	if state.Height > 0 {
-		// Chrome = 1 top border + 3 header lines + 1 divider + 1 footer + 1 bottom border = 7 lines.
-		budget := state.Height - 7
+		// Chrome = 1 top border + len(headerLines) + 1 divider + 1 footer + 1 bottom border.
+		budget := state.Height - (4 + len(headerLines))
 		if budget < 1 {
 			budget = 1
 		}
@@ -323,7 +328,12 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 		b.WriteString(dividerLine())
 	}
 
-	footerText := "1-6 fold · ↑↓ scroll · r refresh · q quit"
+	footerText := "1-6 fold · v view · s chat · r · q"
+	if innerW >= 47 {
+		footerText = "1-6 fold · v view · s chat · r refresh · q quit"
+	} else if innerW >= 39 {
+		footerText = "1-6 fold · v view · s chat · r · q quit"
+	}
 	b.WriteString(frameLine(cliout.Style(footerText, cliout.Dim, color)))
 	b.WriteString(border("╰"+strings.Repeat("─", w-2)+"╯") + "\n")
 
@@ -359,7 +369,10 @@ func renderHeaderLines(snap *Snapshot, innerW int, color bool) []string {
 	}
 	repoLine := lbl("repo") + repoVal
 
-	// 2. state
+	// 2. view
+	viewLine := lbl("view") + renderHeaderViewValue(snap, color)
+
+	// 3. state
 	stateName := "idle"
 	activeModel := ""
 	ctxPct := -1
@@ -401,7 +414,86 @@ func renderHeaderLines(snap *Snapshot, innerW int, color bool) []string {
 	}
 
 	_ = innerW
-	return []string{repoLine, stateLine, ctxLine}
+	return []string{repoLine, viewLine, stateLine, ctxLine}
+}
+
+func effectiveViewMode(snap *Snapshot) string {
+	if snap != nil && strings.EqualFold(strings.TrimSpace(snap.ViewMode), ViewProject) {
+		return ViewProject
+	}
+	return ViewSession
+}
+
+func shortSessionID(id string) string {
+	clean := sanitizeSingleLine(strings.TrimSpace(id))
+	if len(clean) > 8 {
+		return clean[:8]
+	}
+	return clean
+}
+
+func renderHeaderViewValue(snap *Snapshot, color bool) string {
+	if effectiveViewMode(snap) == ViewProject {
+		count := snap.SessionCount
+		if count == 0 {
+			count = len(snap.Sessions)
+		}
+		out := cliout.Style("project", cliout.Cyan, color)
+		if count > 0 {
+			out += cliout.Style(" · "+formatCount(count, "chat", "chats"), cliout.Dim, color)
+		}
+		return out
+	}
+
+	sid := ""
+	if snap != nil {
+		sid = strings.TrimSpace(snap.SessionID)
+		if sid == "" && snap.Live != nil {
+			sid = strings.TrimSpace(snap.Live.Session.ConversationID)
+		}
+	}
+	if sid != "" {
+		short := shortSessionID(sid)
+		pos := 0
+		if snap != nil {
+			for i, sess := range snap.Sessions {
+				if sess.ConversationID == sid {
+					pos = i + 1
+					break
+				}
+			}
+		}
+		total := 0
+		if snap != nil {
+			total = snap.SessionCount
+			if len(snap.Sessions) > total {
+				total = len(snap.Sessions)
+			}
+		}
+		suffix := ""
+		if total > 1 {
+			if pos > 0 {
+				suffix = fmt.Sprintf(" (%d/%d)", pos, total)
+			} else {
+				suffix = fmt.Sprintf(" (%d)", total)
+			}
+		}
+		out := cliout.Style("session", cliout.Cyan, color) +
+			cliout.Style(" · ", cliout.Dim, color) +
+			cliout.Style(short, cliout.Bold, color)
+		if suffix != "" {
+			out += cliout.Style(suffix, cliout.Dim, color)
+		}
+		return out
+	}
+
+	waitColor := cliout.Dim
+	if snap != nil && strings.TrimSpace(snap.ScopeID) != "" {
+		waitColor = cliout.Amber
+	}
+	return cliout.Style("session", cliout.Cyan, color) +
+		cliout.Style(" · ", cliout.Dim, color) +
+		cliout.Style("waiting", waitColor, color)
 }
 
 func sectionTitle(title string, color bool) string {
@@ -413,9 +505,13 @@ func renderTasksSection(snap *Snapshot, folded bool, innerW int, color bool) []s
 		if folded {
 			return []string{sectionTitle("▸ TASKS · (none)", color)}
 		}
+		emptyText := "(no active tasks)"
+		if effectiveViewMode(snap) == ViewSession && snap.Tasks == nil {
+			emptyText = "no tasks in this session"
+		}
 		return []string{
 			sectionTitle("TASKS · (none)", color),
-			cliout.Style("(no active tasks)", cliout.Dim, color),
+			cliout.Style(emptyText, cliout.Dim, color),
 		}
 	}
 

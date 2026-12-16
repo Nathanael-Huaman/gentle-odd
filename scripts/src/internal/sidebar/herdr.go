@@ -41,7 +41,7 @@ func herdrAppBin() string {
 	return "herdr-app"
 }
 
-func buildSidebarArgv(selfBin, absCwd string, widthSet bool, width int) []string {
+func buildSidebarArgv(selfBin, absCwd string, widthSet bool, width int, target sidebarTarget) []string {
 	var argv []string
 	if pathEnv := strings.TrimSpace(os.Getenv("PATH")); pathEnv != "" {
 		argv = append(argv, "/usr/bin/env", "PATH="+pathEnv)
@@ -49,6 +49,12 @@ func buildSidebarArgv(selfBin, absCwd string, widthSet bool, width int) []string
 	argv = append(argv, selfBin, "sidebar", "--cwd", absCwd)
 	if widthSet {
 		argv = append(argv, "--width", strconv.Itoa(width))
+	}
+	if sid := strings.TrimSpace(target.ScopeID); sid != "" {
+		argv = append(argv, "--scope", sid)
+	}
+	if sess := strings.TrimSpace(target.SessionID); sess != "" {
+		argv = append(argv, "--session", sess)
 	}
 	return argv
 }
@@ -189,7 +195,7 @@ func findNewHerdrPane(lsData []byte, tabID, leftPane string, beforePanes map[str
 	return ""
 }
 
-func openHerdrSplit(selfBin, absCwd string, widthSet bool, width, resizePx int) (rightPaneID string, err error) {
+func openHerdrSplit(selfBin, absCwd string, widthSet bool, width, resizePx int, target sidebarTarget) (rightPaneID string, err error) {
 	bin := herdrAppBin()
 	lsOut, lsErr := splitExecFn(bin, "ls")
 	if lsErr != nil {
@@ -212,7 +218,7 @@ func openHerdrSplit(selfBin, absCwd string, widthSet bool, width, resizePx int) 
 	}{
 		Direction: "right",
 		Pane:      leftPane,
-		Argv:      buildSidebarArgv(selfBin, absCwd, widthSet, width),
+		Argv:      buildSidebarArgv(selfBin, absCwd, widthSet, width, target),
 	})
 	if err != nil {
 		return "", fmt.Errorf("marshal herdr pane.split payload: %w", err)

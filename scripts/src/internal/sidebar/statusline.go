@@ -119,12 +119,20 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 
 	repoRoot, branch := resolveStatuslineRepo(ctx, workDir)
 
+	sessionID := parsed.ConversationID
+	if sessionID == "" {
+		sessionID = telemetry.ActiveSessionIDFromEnv()
+	}
+
 	// Best-effort live telemetry mirror for the right sidebar; never fail rendering on disk error.
 	if parsed.Model != "" || parsed.ContextPct >= 0 {
-		_ = telemetry.RecordStatusline(repoRoot, parsed.Model, parsed.ContextPct)
+		_ = telemetry.RecordStatuslineForSession(repoRoot, sessionID, parsed.Model, parsed.ContextPct, parsed.ContextPct >= 0)
 	}
-	if parsed.ConversationID != "" || parsed.TranscriptPath != "" {
-		_ = telemetry.RecordSessionTranscript(repoRoot, parsed.ConversationID, parsed.TranscriptPath)
+	if sessionID != "" || parsed.TranscriptPath != "" {
+		_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, parsed.TranscriptPath)
+	}
+	if scopeID := telemetry.ActiveScopeIDFromEnv(); scopeID != "" && sessionID != "" {
+		_ = telemetry.BindScope(scopeID, repoRoot, sessionID)
 	}
 
 	eff := profiles.ResolveEffectiveMode(repoRoot)

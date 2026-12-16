@@ -26,20 +26,37 @@ const (
 	slowProbeTTL     = 2500 * time.Millisecond
 )
 
-// RunCLI executes `gentle-odd sidebar [--cwd <dir>] [--width <N>] [--snapshot] [--json] [--no-color] [--refresh <ms>]`.
+// RunCLI executes `gentle-odd sidebar [--cwd <dir>] [--width <N>] [--view <session|project>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]`.
 func RunCLI(args []string) error {
 	fs := flag.NewFlagSet("sidebar", flag.ContinueOnError)
 	cwd := fs.String("cwd", "", "workspace directory")
 	widthFlag := fs.Int("width", 0, "sidebar width in columns (38-64)")
+	viewFlag := fs.String("view", ViewSession, "sidebar view mode (session|project)")
+	sessionFlag := fs.String("session", "", "pin sidebar to a specific session/conversation ID")
+	scopeFlag := fs.String("scope", "", "follow a gentle-odd start session scope ID")
 	snapshotFlag := fs.Bool("snapshot", false, "print a single static snapshot and exit")
 	jsonFlag := fs.Bool("json", false, "print collected snapshot as JSON and exit")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	refreshMS := fs.Int("refresh", defaultRefreshMS, "watch refresh interval in milliseconds")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--view <session|project>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
+	}
+
+	viewMode, err := parseSidebarViewMode(*viewFlag)
+	if err != nil {
+		return err
+	}
+	collectOpts := CollectOptions{
+		ViewMode:  viewMode,
+		ScopeID:   strings.TrimSpace(*scopeFlag),
+		SessionID: strings.TrimSpace(*sessionFlag),
 	}
 
 	dir := strings.TrimSpace(*cwd)
@@ -54,7 +71,7 @@ func RunCLI(args []string) error {
 	if *jsonFlag {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		snap := CollectSnapshot(ctx, dir, CollectOptions{})
+		snap := CollectSnapshot(ctx, dir, collectOpts)
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(snap)
@@ -65,9 +82,14 @@ func RunCLI(args []string) error {
 	if *snapshotFlag || !cliout.IsTerminal(os.Stdin) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		snap := CollectSnapshot(ctx, dir, CollectOptions{})
+		snap := CollectSnapshot(ctx, dir, collectOpts)
 		w := ClampWidth(*widthFlag)
-		fmt.Print(Render(snap, ViewState{Width: w}, color))
+		fmt.Print(Render(snap, ViewState{
+			Width:     w,
+			ViewMode:  viewMode,
+			ScopeID:   collectOpts.ScopeID,
+			SessionID: collectOpts.SessionID,
+		}, color))
 		return nil
 	}
 
@@ -75,24 +97,47 @@ func RunCLI(args []string) error {
 	if *refreshMS < minRefreshMS {
 		interval = minRefreshMS * time.Millisecond
 	}
-	return runWatch(dir, *widthFlag, color, interval)
+	return runWatch(dir, *widthFlag, collectOpts, color, interval)
 }
 
-func runWatch(cwd string, widthOverride int, color bool, interval time.Duration) error {
+func parseSidebarViewMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ViewSession:
+		return ViewSession, nil
+	case ViewProject:
+		return ViewProject, nil
+	default:
+		return "", fmt.Errorf("invalid --view %q: expected %q or %q", raw, ViewSession, ViewProject)
+	}
+}
+
+func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color bool, interval time.Duration) error {
 	savedState, err := saveTerminalState()
 	if err != nil {
 		// Fall back cleanly to one-shot snapshot if stty is unavailable.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		snap := CollectSnapshot(ctx, cwd, CollectOptions{})
-		fmt.Print(Render(snap, ViewState{Width: ClampWidth(widthOverride)}, color))
+		snap := CollectSnapshot(ctx, cwd, initialOpts)
+		fmt.Print(Render(snap, ViewState{
+			Width:     ClampWidth(widthOverride),
+			ViewMode:  initialOpts.ViewMode,
+			ScopeID:   initialOpts.ScopeID,
+			SessionID: initialOpts.SessionID,
+		}, color))
 		return nil
 	}
 
 	termCols, termRows := queryTerminalSize()
+	viewMode := initialOpts.ViewMode
+	if viewMode == "" {
+		viewMode = ViewSession
+	}
 	view := ViewState{
-		Width:  resolveWatchWidth(widthOverride, termCols),
-		Height: termRows,
+		Width:     resolveWatchWidth(widthOverride, termCols),
+		Height:    termRows,
+		ViewMode:  viewMode,
+		ScopeID:   strings.TrimSpace(initialOpts.ScopeID),
+		SessionID: strings.TrimSpace(initialOpts.SessionID),
 	}
 
 	var restoreOnce sync.Once
@@ -242,7 +287,14 @@ func runWatch(cwd string, widthOverride int, color bool, interval time.Duration)
 			EngramOK:          slow.EngramOK,
 			EngramVersion:     slow.EngramVersion,
 		}
-		MergeFastState(ctx, snap, repoRoot, CollectOptions{CacheOnlyQuota: true}, now)
+		MergeFastState(ctx, snap, repoRoot, CollectOptions{
+			CacheOnlyQuota: true,
+			ViewMode:       view.ViewMode,
+			ScopeID:        view.ScopeID,
+			SessionID:      view.SessionID,
+		}, now)
+		view.Sessions = snap.Sessions
+		view.ActiveSessionID = snap.SessionID
 
 		frame, maxScroll := RenderFrame(snap, view, color)
 		lastMaxScroll = maxScroll
@@ -305,9 +357,11 @@ func runWatch(cwd string, widthOverride int, color bool, interval time.Duration)
 				case slowTriggerCh <- struct{}{}:
 				default:
 				}
-				select {
-				case quotaTriggerCh <- true:
-				default:
+				if k == "r" || k == "R" {
+					select {
+					case quotaTriggerCh <- true:
+					default:
+					}
 				}
 			}
 			renderNow()
@@ -341,6 +395,18 @@ func applyWatchKey(view *ViewState, key string, maxScroll int) (quit bool, refre
 		return true, false
 	case "r", "R":
 		return false, true
+	case "v", "V":
+		if strings.EqualFold(strings.TrimSpace(view.ViewMode), ViewProject) {
+			view.ViewMode = ViewSession
+		} else {
+			view.ViewMode = ViewProject
+		}
+		view.ScrollOffset = 0
+		return false, true
+	case "s", "S":
+		cycleWatchSession(view)
+		view.ScrollOffset = 0
+		return false, true
 	case "1", "2", "3", "4", "5", "6":
 		idx := int(key[0] - '1')
 		view.Folded[idx] = !view.Folded[idx]
@@ -359,6 +425,51 @@ func applyWatchKey(view *ViewState, key string, maxScroll int) (quit bool, refre
 		view.ScrollOffset = maxScroll
 	}
 	return false, false
+}
+
+func cycleWatchSession(view *ViewState) {
+	if view == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(view.ViewMode), ViewProject) {
+		view.ViewMode = ViewSession
+		if len(view.Sessions) > 0 {
+			view.SessionID = view.Sessions[0].ConversationID
+		} else {
+			view.SessionID = ""
+		}
+		return
+	}
+	view.ViewMode = ViewSession
+	if len(view.Sessions) == 0 {
+		view.SessionID = ""
+		return
+	}
+	current := strings.TrimSpace(view.SessionID)
+	if current == "" {
+		current = strings.TrimSpace(view.ActiveSessionID)
+	}
+	curIdx := -1
+	for i, sess := range view.Sessions {
+		if sess.ConversationID == current {
+			curIdx = i
+			break
+		}
+	}
+	if curIdx < 0 {
+		view.SessionID = view.Sessions[0].ConversationID
+		return
+	}
+	nextIdx := curIdx + 1
+	if nextIdx >= len(view.Sessions) {
+		if strings.TrimSpace(view.ScopeID) != "" {
+			view.SessionID = ""
+		} else {
+			view.SessionID = view.Sessions[0].ConversationID
+		}
+		return
+	}
+	view.SessionID = view.Sessions[nextIdx].ConversationID
 }
 
 func parseWatchKey(buf []byte) string {

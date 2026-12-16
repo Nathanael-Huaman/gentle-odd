@@ -72,7 +72,7 @@ func TestRun_UnknownCommandAndSubcommandHelp(t *testing.T) {
 		}
 	})
 
-	for _, sub := range []string{"start", "split"} {
+	for _, sub := range []string{"start", "split", "sidebar"} {
 		t.Run(sub+"_help", func(t *testing.T) {
 			var stderr bytes.Buffer
 			code := run([]string{sub, "--help"}, &stderr)
@@ -84,4 +84,15 @@ func TestRun_UnknownCommandAndSubcommandHelp(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("sidebar_invalid_view_exits_1", func(t *testing.T) {
+		var stderr bytes.Buffer
+		code := run([]string{"sidebar", "--snapshot", "--view", "invalid"}, &stderr)
+		if code != 1 {
+			t.Fatalf("sidebar --view invalid exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "invalid --view") {
+			t.Fatalf("expected invalid --view message on stderr, got %q", stderr.String())
+		}
+	})
 }

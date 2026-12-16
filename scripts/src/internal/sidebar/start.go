@@ -1,6 +1,8 @@
 package sidebar
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,8 +13,10 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/telemetry"
 )
 
 // ExitError preserves a child process exit code so callers can exit with that
@@ -47,7 +51,18 @@ func (e *ExitError) ExitCode() int {
 	return e.Code
 }
 
-var startRunAgyFn = defaultStartRunAgy
+var (
+	startRunAgyFn     = defaultStartRunAgy
+	startNewScopeIDFn = defaultStartNewScopeID
+)
+
+func defaultStartNewScopeID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "scope-" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("scope-%016x", time.Now().UnixNano())
+}
 
 // RunStart executes `gentle-odd start` using os.Stdout and os.Stderr.
 func RunStart(args []string) error {
@@ -97,6 +112,12 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 	selfBin := resolveSelfBin()
 	width := ClampWidth(*widthFlag)
 
+	scopeID := ""
+	if !*noSidebar {
+		scopeID = strings.TrimSpace(startNewScopeIDFn())
+	}
+	target := sidebarTarget{ScopeID: scopeID}
+
 	backend := resolveStartBackend(*noSidebar)
 	var layout ghosttyLayout
 	var sidebarCmd string
@@ -104,12 +125,12 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 	case "none":
 		sidebarCmd = "disabled (--no-sidebar)"
 	case "tmux":
-		sidebarCmd = buildSidebarCommand(selfBin, absCwd, true, width)
+		sidebarCmd = buildSidebarCommand(selfBin, absCwd, true, width, target)
 	case "herdr", "ghostty":
 		layout = resolveGhosttyLayout(widthSet, *widthFlag, *ratioFlag)
-		sidebarCmd = buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols)
+		sidebarCmd = buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols, target)
 	default:
-		sidebarCmd = buildSidebarCommand(selfBin, absCwd, widthSet, width)
+		sidebarCmd = buildSidebarCommand(selfBin, absCwd, widthSet, width, target)
 	}
 
 	if *printOnly {
@@ -146,12 +167,21 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	if !*noSidebar && scopeID != "" {
+		_ = telemetry.InitScope(scopeID, absCwd)
+		if !*keepSidebar {
+			defer func() {
+				_ = telemetry.RemoveScope(scopeID)
+			}()
+		}
+	}
+
 	var closeSidebar func()
 	switch backend {
 	case "none":
 		// Explicitly disabled.
 	case "tmux":
-		paneID, err := openTmuxSplit(absCwd, selfBin, width, true)
+		paneID, err := openTmuxSplit(absCwd, selfBin, width, true, target)
 		if err != nil {
 			fmt.Fprintf(stderr, "gentle-odd start: warning: could not open tmux sidebar split (%v); continuing with agy\n", err)
 		} else if !*keepSidebar && paneID != "" {
@@ -160,7 +190,7 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 	case "herdr":
-		paneID, err := openHerdrSplit(selfBin, absCwd, widthSet, layout.TargetRightCols, layout.ResizePx)
+		paneID, err := openHerdrSplit(selfBin, absCwd, widthSet, layout.TargetRightCols, layout.ResizePx, target)
 		if err != nil {
 			fmt.Fprintf(stderr, "gentle-odd start: warning: could not open Herdr sidebar split (%v); continuing with agy\n", err)
 		} else if !*keepSidebar && paneID != "" {
@@ -185,7 +215,7 @@ func RunStartCLI(args []string, stdout, stderr io.Writer) error {
 		defer closeSidebar()
 	}
 
-	return startRunAgyFn(absCwd, agyArgs)
+	return startRunAgyFn(absCwd, agyArgs, scopeID)
 }
 
 func resolveStartBackend(noSidebar bool) string {
@@ -228,7 +258,19 @@ func formatCommandForDisplay(bin string, args []string) string {
 	return strings.Join(parts, " ")
 }
 
-func defaultStartRunAgy(absCwd string, agyArgs []string) error {
+func replaceEnvVar(environ []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(environ)+1)
+	for _, entry := range environ {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
+}
+
+func defaultStartRunAgy(absCwd string, agyArgs []string, scopeID string) error {
 	agyBin := strings.TrimSpace(os.Getenv("GENTLE_ODD_AGY_BIN"))
 	if agyBin == "" {
 		agyBin = "agy"
@@ -238,6 +280,9 @@ func defaultStartRunAgy(absCwd string, agyArgs []string) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	if sid := strings.TrimSpace(scopeID); sid != "" {
+		cmd.Env = replaceEnvVar(os.Environ(), telemetry.EnvSessionScope, sid)
+	}
 
 	// Catch SIGINT, SIGTERM, and SIGHUP in the parent wrapper (instead of
 	// signal.Ignore, which is inherited across execve). On SIGINT, let the

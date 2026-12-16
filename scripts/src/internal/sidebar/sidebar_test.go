@@ -279,7 +279,7 @@ func TestRenderSectionOrderAndUsageLayout(t *testing.T) {
 		"CHANGES & REVIEW",
 		"MODEL USAGE · 5 runs · ~$2.22 · hit 77%",
 		"QUOTA · agy usage (",
-		"1-6 fold · ↑↓ scroll · r refresh · q quit",
+		"1-6 fold · v view · s chat · r · q quit",
 	}
 
 	lastIdx := -1
@@ -423,7 +423,7 @@ func TestRenderSectionDividersBetweenBlocks(t *testing.T) {
 			"CHANGES & REVIEW",
 			"MODEL USAGE · 5 runs",
 			"QUOTA · agy usage (",
-			"1-6 fold · ↑↓ scroll · r refresh · q quit",
+			"1-6 fold · v view · s chat · r · q quit",
 		})
 	})
 
@@ -438,7 +438,7 @@ func TestRenderSectionDividersBetweenBlocks(t *testing.T) {
 			"CHANGES & REVIEW",
 			"MODEL USAGE · 5 runs",
 			"QUOTA · agy usage (",
-			"1-6 fold · ↑↓ scroll · r refresh · q quit",
+			"1-6 fold · v view · s chat · r · q quit",
 		})
 	})
 }
@@ -569,6 +569,7 @@ func TestRunCLISnapshotAndJSON(t *testing.T) {
 		s.State = "working"
 		s.ActiveModel = "gemini-4-hydrogen-high"
 		s.ContextPct = 42
+		s.TaskFile = "odd/tasks/demo.md"
 	}); err != nil {
 		t.Fatal(err)
 	}

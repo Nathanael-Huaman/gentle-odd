@@ -12,7 +12,13 @@ import (
 	"strings"
 
 	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/telemetry"
 )
+
+type sidebarTarget struct {
+	ScopeID   string
+	SessionID string
+}
 
 var (
 	splitExecFn = func(name string, args ...string) ([]byte, error) {
@@ -38,8 +44,14 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 	cwdFlag := fs.String("cwd", "", "workspace directory")
 	widthFlag := fs.Int("width", DefaultWidth, "right sidebar width in columns (38-64)")
 	ratioFlag := fs.Int("ratio", DefaultSplitRatio, "Herdr/Ghostty right sidebar width ratio percentage (20-50, used when --width is omitted)")
+	sessionFlag := fs.String("session", "", "pin sidebar to a specific session/conversation ID")
+	scopeFlag := fs.String("scope", "", "follow a gentle-odd start session scope ID")
 	printOnly := fs.Bool("print-only", false, "print copyable split commands instead of executing tmux, herdr-app, or osascript")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
+	fs.Usage = func() {
+		fmt.Fprintf(stdout, "Usage: gentle-odd split [--cwd <dir>] [--width <38-64>] [--ratio <20-50>] [--session <id>] [--scope <id>] [--print-only] [--no-color]\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -54,6 +66,18 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 		}
 	})
 
+	target := sidebarTarget{
+		ScopeID:   strings.TrimSpace(*scopeFlag),
+		SessionID: strings.TrimSpace(*sessionFlag),
+	}
+	if target.ScopeID == "" && target.SessionID == "" {
+		if envScope := telemetry.ActiveScopeIDFromEnv(); envScope != "" {
+			target.ScopeID = envScope
+		} else if envSession := telemetry.ActiveSessionIDFromEnv(); envSession != "" {
+			target.SessionID = envSession
+		}
+	}
+
 	absCwd := resolveAbsCwd(*cwdFlag)
 	width := ClampWidth(*widthFlag)
 	widthStr := strconv.Itoa(width)
@@ -61,11 +85,11 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 	color := splitColorEnabled(*noColor, stdout)
 
 	tmuxCwd := tmuxSafeCwd(absCwd)
-	sidebarCmdDisplay := buildSidebarCommand(selfBin, absCwd, true, width)
+	sidebarCmdDisplay := buildSidebarCommand(selfBin, absCwd, true, width, target)
 	tmuxCmdDisplay := fmt.Sprintf("tmux split-window -h -d -l %s -c %s %s", widthStr, shellQuote(tmuxCwd), sidebarCmdDisplay)
 
 	if !*printOnly && strings.TrimSpace(os.Getenv("TMUX")) != "" {
-		if _, execErr := openTmuxSplit(absCwd, selfBin, width, false); execErr != nil {
+		if _, execErr := openTmuxSplit(absCwd, selfBin, width, false, target); execErr != nil {
 			return execErr
 		}
 
@@ -83,8 +107,8 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 
 	if !*printOnly && isHerdrEnv() {
 		layout := resolveGhosttyLayout(widthSet, *widthFlag, *ratioFlag)
-		herdrSidebarCmd := buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols)
-		if _, execErr := openHerdrSplit(selfBin, absCwd, widthSet, layout.TargetRightCols, layout.ResizePx); execErr != nil {
+		herdrSidebarCmd := buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols, target)
+		if _, execErr := openHerdrSplit(selfBin, absCwd, widthSet, layout.TargetRightCols, layout.ResizePx, target); execErr != nil {
 			return execErr
 		}
 
@@ -103,7 +127,7 @@ func RunSplitCLI(args []string, stdout io.Writer) error {
 
 	if !*printOnly && isGhosttyEnv() {
 		layout := resolveGhosttyLayout(widthSet, *widthFlag, *ratioFlag)
-		ghosttySidebarCmd := buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols)
+		ghosttySidebarCmd := buildSidebarCommand(selfBin, absCwd, widthSet, layout.TargetRightCols, target)
 		if _, execErr := openGhosttySplit(absCwd, ghosttySidebarCmd, layout.ResizePx); execErr != nil {
 			return execErr
 		}
@@ -174,7 +198,7 @@ func tmuxSafeCwd(absCwd string) string {
 	return strings.ReplaceAll(absCwd, "#", "##")
 }
 
-func openTmuxSplit(absCwd, selfBin string, width int, capturePaneID bool) (string, error) {
+func openTmuxSplit(absCwd, selfBin string, width int, capturePaneID bool, target sidebarTarget) (string, error) {
 	widthStr := strconv.Itoa(ClampWidth(width))
 	tmuxCwd := tmuxSafeCwd(absCwd)
 	tmuxArgs := []string{"split-window", "-h", "-d"}
@@ -184,6 +208,12 @@ func openTmuxSplit(absCwd, selfBin string, width int, capturePaneID bool) (strin
 	tmuxArgs = append(tmuxArgs, "-l", widthStr, "-c", tmuxCwd,
 		selfBin, "sidebar", "--cwd", absCwd, "--width", widthStr,
 	)
+	if sid := strings.TrimSpace(target.ScopeID); sid != "" {
+		tmuxArgs = append(tmuxArgs, "--scope", sid)
+	}
+	if sess := strings.TrimSpace(target.SessionID); sess != "" {
+		tmuxArgs = append(tmuxArgs, "--session", sess)
+	}
 	out, execErr := splitExecFn("tmux", tmuxArgs...)
 	if execErr != nil {
 		detail := sanitizeSingleLine(strings.TrimSpace(string(out)))

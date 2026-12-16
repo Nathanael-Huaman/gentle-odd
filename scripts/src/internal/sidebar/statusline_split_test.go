@@ -50,6 +50,8 @@ func isolateStatuslineEnv(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("GENTLE_ODD_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 }
 
 func TestRunStatuslineCLI_NestedJSONAndTelemetryMirror(t *testing.T) {
@@ -438,6 +440,8 @@ func TestRunSplitCLI_TmuxExecArgsAndError(t *testing.T) {
 	}
 
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,42,0")
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	var out bytes.Buffer
 	if err := RunSplitCLI([]string{"--cwd", dir, "--width", "52", "--no-color"}, &out); err != nil {
 		t.Fatalf("RunSplitCLI in tmux failed: %v", err)
@@ -511,6 +515,8 @@ func TestRunSplitCLI_EscapesTmuxFormatHashInCwd(t *testing.T) {
 	}
 
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,42,0")
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	var out bytes.Buffer
 	if err := RunSplitCLI([]string{"--cwd", evilDir, "--width", "50", "--no-color"}, &out); err != nil {
 		t.Fatalf("RunSplitCLI failed: %v", err)
@@ -566,6 +572,8 @@ func TestRunSplitCLI_GhosttyAndRatioAndSafeAppleScript(t *testing.T) {
 	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", " Ghostty ")
 	t.Setenv("PATH", "/opt/homebrew/bin:/usr/bin")
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 
 	// 1. Default ratio 33% on 214 cols -> 70 cols right, resizePx = (107-70)*8 = 296, no --width in sidebarCmd.
 	var out bytes.Buffer
@@ -775,6 +783,8 @@ func TestRunSplitCLI_HelpInvalidFlagsAndQuoting(t *testing.T) {
 	t.Setenv("HC_TERMINAL_ID", "")
 	t.Setenv("HC_TERMINAL_SOCKET", "")
 	t.Setenv("TERM_PROGRAM", "ghostty")
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 
 	var gotArgs []string
 	splitExecFn = func(name string, args ...string) ([]byte, error) {
@@ -869,15 +879,22 @@ func TestRunStatuslineCLI_ForwardsSessionAndTranscriptMetadata(t *testing.T) {
 		t.Fatalf("RunStatuslineCLI failed: %v", err)
 	}
 
-	live, err := telemetry.LoadRepoState(repoDir)
+	live, err := telemetry.LoadSessionState(repoDir, convID)
 	if err != nil {
-		t.Fatalf("LoadRepoState failed: %v", err)
+		t.Fatalf("LoadSessionState failed: %v", err)
 	}
 	if live.Session.ConversationID != convID {
 		t.Errorf("Session.ConversationID = %q, want %q", live.Session.ConversationID, convID)
 	}
 	if live.Session.TranscriptPath != filepath.Clean(tPath) {
 		t.Errorf("Session.TranscriptPath = %q, want %q", live.Session.TranscriptPath, filepath.Clean(tPath))
+	}
+	legacy, err := telemetry.LoadRepoState(repoDir)
+	if err != nil {
+		t.Fatalf("LoadRepoState failed: %v", err)
+	}
+	if legacy.Session.ConversationID != "" {
+		t.Errorf("expected legacy repo state untouched, got ConversationID=%q", legacy.Session.ConversationID)
 	}
 }
 
@@ -995,6 +1012,8 @@ func TestRunSplitCLI_HerdrSplitResizeFocusAndQuoting(t *testing.T) {
 	t.Setenv("HC_TERMINAL_SOCKET", "/tmp/herdr.sock")
 	t.Setenv("GENTLE_ODD_HERDR_APP_BIN", "")
 	t.Setenv("PATH", "/opt/custom/bin:/usr/bin")
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 
 	// 1. Default 33% ratio on 214 cols -> 70 cols right, resizePx = 296, PATH prefix in argv without --width.
 	var out bytes.Buffer

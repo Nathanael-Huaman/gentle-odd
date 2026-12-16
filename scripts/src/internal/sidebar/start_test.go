@@ -25,12 +25,14 @@ func TestRunStartCLI_HelpAndPrintOnly(t *testing.T) {
 	origGOOS := splitGOOSFn
 	origCols := splitTermColsFn
 	origAgy := startRunAgyFn
+	origScope := startNewScopeIDFn
 	t.Cleanup(func() {
 		splitExecFn = origExec
 		splitExecutableFn = origSelf
 		splitGOOSFn = origGOOS
 		splitTermColsFn = origCols
 		startRunAgyFn = origAgy
+		startNewScopeIDFn = origScope
 	})
 
 	execCalled := false
@@ -43,8 +45,9 @@ func TestRunStartCLI_HelpAndPrintOnly(t *testing.T) {
 	}
 	splitGOOSFn = func() string { return "darwin" }
 	splitTermColsFn = func() int { return 214 }
+	startNewScopeIDFn = func() string { return "scope-test0001" }
 	agyCalled := false
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		agyCalled = true
 		return nil
 	}
@@ -188,12 +191,14 @@ func TestRunStartCLI_GhosttyOpenAndAutoClose(t *testing.T) {
 	origGOOS := splitGOOSFn
 	origCols := splitTermColsFn
 	origAgy := startRunAgyFn
+	origScope := startNewScopeIDFn
 	t.Cleanup(func() {
 		splitExecFn = origExec
 		splitExecutableFn = origSelf
 		splitGOOSFn = origGOOS
 		splitTermColsFn = origCols
 		startRunAgyFn = origAgy
+		startNewScopeIDFn = origScope
 	})
 
 	type execCall struct {
@@ -213,12 +218,15 @@ func TestRunStartCLI_GhosttyOpenAndAutoClose(t *testing.T) {
 	}
 	splitGOOSFn = func() string { return "darwin" }
 	splitTermColsFn = func() int { return 214 }
+	startNewScopeIDFn = func() string { return "scope-ghostty-1" }
 
 	var gotAgyCwd string
 	var gotAgyArgs []string
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	var gotScopeID string
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		gotAgyCwd = cwd
 		gotAgyArgs = append([]string(nil), agyArgs...)
+		gotScopeID = scopeID
 		return nil
 	}
 
@@ -255,7 +263,10 @@ func TestRunStartCLI_GhosttyOpenAndAutoClose(t *testing.T) {
 	if openCall.args[3] != absDir {
 		t.Errorf("open argv[1] workDir = %q, want %q", openCall.args[3], absDir)
 	}
-	wantSidebarCmd := "/opt/bin/gentle-odd sidebar --cwd " + shellQuote(absDir)
+	if gotScopeID != "scope-ghostty-1" {
+		t.Errorf("scopeID = %q, want scope-ghostty-1", gotScopeID)
+	}
+	wantSidebarCmd := "/opt/bin/gentle-odd sidebar --cwd " + shellQuote(absDir) + " --scope scope-ghostty-1"
 	if openCall.args[4] != wantSidebarCmd {
 		t.Errorf("open argv[2] sidebarCmd = %q, want %q", openCall.args[4], wantSidebarCmd)
 	}
@@ -287,17 +298,20 @@ func TestRunStartCLI_KeepSidebarAndNoSidebarAndExitCode(t *testing.T) {
 	origGOOS := splitGOOSFn
 	origCols := splitTermColsFn
 	origAgy := startRunAgyFn
+	origScope := startNewScopeIDFn
 	t.Cleanup(func() {
 		splitExecFn = origExec
 		splitExecutableFn = origSelf
 		splitGOOSFn = origGOOS
 		splitTermColsFn = origCols
 		startRunAgyFn = origAgy
+		startNewScopeIDFn = origScope
 	})
 
 	splitExecutableFn = func() (string, error) { return "/opt/bin/gentle-odd", nil }
 	splitGOOSFn = func() string { return "darwin" }
 	splitTermColsFn = func() int { return 214 }
+	startNewScopeIDFn = func() string { return "scope-herdr-1" }
 
 	t.Setenv("TMUX", "")
 	t.Setenv("HC_TERMINAL_ID", "")
@@ -310,7 +324,7 @@ func TestRunStartCLI_KeepSidebarAndNoSidebarAndExitCode(t *testing.T) {
 		calls++
 		return []byte("term-keep-1\n"), nil
 	}
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		return &ExitError{Code: 7, Err: errors.New("exit status 7")}
 	}
 
@@ -346,7 +360,7 @@ func TestRunStartCLI_KeepSidebarAndNoSidebarAndExitCode(t *testing.T) {
 	// 3. --no-sidebar makes zero split calls.
 	calls = 0
 	var gotArgs []string
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		gotArgs = append([]string(nil), agyArgs...)
 		return nil
 	}
@@ -375,10 +389,12 @@ func TestRunStartCLI_TmuxOpenAndKillPane(t *testing.T) {
 	origExec := splitExecFn
 	origSelf := splitExecutableFn
 	origAgy := startRunAgyFn
+	origScope := startNewScopeIDFn
 	t.Cleanup(func() {
 		splitExecFn = origExec
 		splitExecutableFn = origSelf
 		startRunAgyFn = origAgy
+		startNewScopeIDFn = origScope
 	})
 
 	var calls [][]string
@@ -390,7 +406,8 @@ func TestRunStartCLI_TmuxOpenAndKillPane(t *testing.T) {
 		return nil, nil
 	}
 	splitExecutableFn = func() (string, error) { return "/opt/bin/gentle-odd", nil }
-	startRunAgyFn = func(cwd string, agyArgs []string) error { return nil }
+	startNewScopeIDFn = func() string { return "scope-tmux-1" }
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error { return nil }
 
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,1,0")
 	t.Setenv("HC_TERMINAL_ID", "")
@@ -407,7 +424,7 @@ func TestRunStartCLI_TmuxOpenAndKillPane(t *testing.T) {
 	wantOpen := []string{
 		"tmux", "split-window", "-h", "-d", "-P", "-F", "#{pane_id}",
 		"-l", "48", "-c", absDir,
-		"/opt/bin/gentle-odd", "sidebar", "--cwd", absDir, "--width", "48",
+		"/opt/bin/gentle-odd", "sidebar", "--cwd", absDir, "--width", "48", "--scope", "scope-tmux-1",
 	}
 	if !reflect.DeepEqual(calls[0], wantOpen) {
 		t.Fatalf("tmux open call =\n  %#v\nwant:\n  %#v", calls[0], wantOpen)
@@ -435,7 +452,7 @@ func TestRunStartCLI_SoftFailuresNeverBlockAgy(t *testing.T) {
 	splitTermColsFn = func() int { return 214 }
 
 	agyRuns := 0
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		agyRuns++
 		return nil
 	}
@@ -508,18 +525,21 @@ func TestRunStartCLI_TmuxKeepSidebarAndEmptyIDsSuppressClose(t *testing.T) {
 	origGOOS := splitGOOSFn
 	origCols := splitTermColsFn
 	origAgy := startRunAgyFn
+	origScope := startNewScopeIDFn
 	t.Cleanup(func() {
 		splitExecFn = origExec
 		splitExecutableFn = origSelf
 		splitGOOSFn = origGOOS
 		splitTermColsFn = origCols
 		startRunAgyFn = origAgy
+		startNewScopeIDFn = origScope
 	})
 
 	splitExecutableFn = func() (string, error) { return "/opt/bin/gentle-odd", nil }
 	splitGOOSFn = func() string { return "darwin" }
 	splitTermColsFn = func() int { return 214 }
-	startRunAgyFn = func(cwd string, agyArgs []string) error { return nil }
+	startNewScopeIDFn = func() string { return "scope-herdr-1" }
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error { return nil }
 
 	// 1. tmux --keep-sidebar opens pane and skips kill-pane.
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,1,0")
@@ -592,7 +612,7 @@ func TestRunStartCLI_InvalidFlagsAndQuoting(t *testing.T) {
 		return []byte("term-1\n"), nil
 	}
 	agyCalled := false
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		agyCalled = true
 		return nil
 	}
@@ -629,6 +649,9 @@ func TestRunStartCLI_InvalidFlagsAndQuoting(t *testing.T) {
 	splitExecutableFn = func() (string, error) { return selfBin, nil }
 	splitGOOSFn = func() string { return "darwin" }
 	splitTermColsFn = func() int { return 214 }
+	origScopeQ := startNewScopeIDFn
+	startNewScopeIDFn = func() string { return "scope-q '1'" }
+	t.Cleanup(func() { startNewScopeIDFn = origScopeQ })
 
 	var gotOpenArgs []string
 	splitExecFn = func(name string, args ...string) ([]byte, error) {
@@ -639,7 +662,7 @@ func TestRunStartCLI_InvalidFlagsAndQuoting(t *testing.T) {
 		return nil, nil
 	}
 	var gotAgyCwd string
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		gotAgyCwd = cwd
 		return nil
 	}
@@ -658,7 +681,7 @@ func TestRunStartCLI_InvalidFlagsAndQuoting(t *testing.T) {
 	if len(gotOpenArgs) < 5 || gotOpenArgs[3] != absQuotedDir {
 		t.Fatalf("expected argv[1] = %q, got %#v", absQuotedDir, gotOpenArgs)
 	}
-	wantSidebar := shellQuote(selfBin) + " sidebar --cwd " + shellQuote(absQuotedDir)
+	wantSidebar := shellQuote(selfBin) + " sidebar --cwd " + shellQuote(absQuotedDir) + " --scope " + shellQuote("scope-q '1'")
 	if gotOpenArgs[4] != wantSidebar {
 		t.Errorf("sidebarCmd = %q, want %q", gotOpenArgs[4], wantSidebar)
 	}
@@ -679,7 +702,7 @@ func TestDefaultStartRunAgy(t *testing.T) {
 		}
 
 		t.Setenv("GENTLE_ODD_AGY_BIN", scriptPath)
-		if err := defaultStartRunAgy(workDir, []string{"--flag", "two words", "o'ne"}); err != nil {
+		if err := defaultStartRunAgy(workDir, []string{"--flag", "two words", "o'ne"}, ""); err != nil {
 			t.Fatalf("defaultStartRunAgy failed: %v", err)
 		}
 
@@ -703,6 +726,29 @@ func TestDefaultStartRunAgy(t *testing.T) {
 		}
 	})
 
+	t.Run("injects_and_replaces_GENTLE_ODD_SESSION_SCOPE", func(t *testing.T) {
+		dir := t.TempDir()
+		envFile := filepath.Join(dir, "env.txt")
+		scriptPath := filepath.Join(dir, "env-agy")
+		script := "#!/bin/sh\nenv | grep '^GENTLE_ODD_SESSION_SCOPE=' > " + shellQuote(envFile) + "\nexit 0\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GENTLE_ODD_AGY_BIN", scriptPath)
+		t.Setenv("GENTLE_ODD_SESSION_SCOPE", "stale-outer-scope")
+
+		if err := defaultStartRunAgy(dir, nil, "scope-fresh-9999"); err != nil {
+			t.Fatalf("defaultStartRunAgy failed: %v", err)
+		}
+		data, err := os.ReadFile(envFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(data)); got != "GENTLE_ODD_SESSION_SCOPE=scope-fresh-9999" {
+			t.Fatalf("child env = %q, want GENTLE_ODD_SESSION_SCOPE=scope-fresh-9999", got)
+		}
+	})
+
 	t.Run("nonzero_exit_wrapped_in_ExitError", func(t *testing.T) {
 		dir := t.TempDir()
 		scriptPath := filepath.Join(dir, "fail-agy")
@@ -710,7 +756,7 @@ func TestDefaultStartRunAgy(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("GENTLE_ODD_AGY_BIN", scriptPath)
-		err := defaultStartRunAgy(dir, nil)
+		err := defaultStartRunAgy(dir, nil, "")
 		var exitErr *ExitError
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 9 {
 			t.Fatalf("expected *ExitError with code 9, got %v", err)
@@ -720,7 +766,7 @@ func TestDefaultStartRunAgy(t *testing.T) {
 	t.Run("signal_terminated_child_returns_128_plus_sig", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Setenv("GENTLE_ODD_AGY_BIN", "/bin/sh")
-		err := defaultStartRunAgy(dir, []string{"-c", "kill -TERM $$"})
+		err := defaultStartRunAgy(dir, []string{"-c", "kill -TERM $$"}, "")
 		var exitErr *ExitError
 		wantCode := 128 + int(syscall.SIGTERM)
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != wantCode {
@@ -731,7 +777,7 @@ func TestDefaultStartRunAgy(t *testing.T) {
 	t.Run("missing_binary_returns_non_ExitError", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Setenv("GENTLE_ODD_AGY_BIN", filepath.Join(dir, "does-not-exist"))
-		err := defaultStartRunAgy(dir, nil)
+		err := defaultStartRunAgy(dir, nil, "")
 		if err == nil {
 			t.Fatal("expected error for missing binary")
 		}
@@ -753,7 +799,7 @@ func TestDefaultStartRunAgy(t *testing.T) {
 		t.Setenv("GENTLE_ODD_AGY_BIN", scriptPath)
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- defaultStartRunAgy(dir, nil)
+			errCh <- defaultStartRunAgy(dir, nil, "")
 		}()
 
 		deadline := time.Now().Add(5 * time.Second)
@@ -814,17 +860,20 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 	origGOOS := splitGOOSFn
 	origCols := splitTermColsFn
 	origAgy := startRunAgyFn
+	origScope := startNewScopeIDFn
 	t.Cleanup(func() {
 		splitExecFn = origExec
 		splitExecutableFn = origSelf
 		splitGOOSFn = origGOOS
 		splitTermColsFn = origCols
 		startRunAgyFn = origAgy
+		startNewScopeIDFn = origScope
 	})
 
 	splitExecutableFn = func() (string, error) { return "/opt/bin/gentle-odd", nil }
 	splitGOOSFn = func() string { return "darwin" }
 	splitTermColsFn = func() int { return 214 }
+	startNewScopeIDFn = func() string { return "scope-herdr-1" }
 
 	const herdrLSBefore = `{"spaces":[{"id":"sp1","active":true,"tabs":[{"id":"tab1","active":true,"terminals":[{"terminal":"t3x","pane":"p-left"}]}]}]}`
 	const herdrLSAfter = `{"spaces":[{"id":"sp1","active":true,"tabs":[{"id":"tab1","active":true,"terminals":[{"terminal":"t3x","pane":"p-left"},{"terminal":"t4y","pane":"p-right-ls"}]}]}]}`
@@ -841,7 +890,7 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 		execCalled = true
 		return nil, nil
 	}
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		agyCalled = true
 		return nil
 	}
@@ -891,7 +940,7 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 		events = append(events, strings.Join(args, " "))
 		return []byte(herdrLSBefore), nil
 	}
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		if cwd != absDir {
 			t.Errorf("agy cwd = %q, want %q", cwd, absDir)
 		}
@@ -904,7 +953,7 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 	if err := RunStartCLI([]string{"--cwd", dir, "--", "--model", "opus"}, &out, &errOut); err != nil {
 		t.Fatalf("RunStartCLI Herdr direct pane failed: %v", err)
 	}
-	wantSplitArgv := []string{"/usr/bin/env", "PATH=/opt/herdr/bin:/usr/bin", "/opt/bin/gentle-odd", "sidebar", "--cwd", absDir}
+	wantSplitArgv := []string{"/usr/bin/env", "PATH=/opt/herdr/bin:/usr/bin", "/opt/bin/gentle-odd", "sidebar", "--cwd", absDir, "--scope", "scope-herdr-1"}
 	if !reflect.DeepEqual(gotSplitArgv, wantSplitArgv) {
 		t.Fatalf("pane.split argv = %#v, want %#v", gotSplitArgv, wantSplitArgv)
 	}
@@ -939,7 +988,7 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 		}
 		return nil, nil
 	}
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		events = append(events, "agy")
 		return nil
 	}
@@ -971,7 +1020,7 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 	splitExecFn = func(name string, args ...string) ([]byte, error) {
 		return []byte("socket unavailable"), errors.New("exit status 1")
 	}
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		agyRuns++
 		return nil
 	}
@@ -999,7 +1048,7 @@ func TestRunStartCLI_HerdrOpenAutoCloseAndFallbacks(t *testing.T) {
 		}
 		return nil, nil
 	}
-	startRunAgyFn = func(cwd string, agyArgs []string) error {
+	startRunAgyFn = func(cwd string, agyArgs []string, scopeID string) error {
 		events = append(events, "agy")
 		return nil
 	}

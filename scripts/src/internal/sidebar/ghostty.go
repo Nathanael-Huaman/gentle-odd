@@ -128,12 +128,18 @@ func resolveGhosttyLayout(widthSet bool, explicitWidth, ratio int) ghosttyLayout
 	}
 }
 
-func buildSidebarCommand(selfBin, absCwd string, widthSet bool, width int) string {
-	base := fmt.Sprintf("%s sidebar --cwd %s", shellQuote(selfBin), shellQuote(absCwd))
+func buildSidebarCommand(selfBin, absCwd string, widthSet bool, width int, target sidebarTarget) string {
+	args := []string{shellQuote(selfBin), "sidebar", "--cwd", shellQuote(absCwd)}
 	if widthSet {
-		return fmt.Sprintf("%s --width %d", base, width)
+		args = append(args, "--width", strconv.Itoa(width))
 	}
-	return base
+	if sid := strings.TrimSpace(target.ScopeID); sid != "" {
+		args = append(args, "--scope", shellQuote(sid))
+	}
+	if sess := strings.TrimSpace(target.SessionID); sess != "" {
+		args = append(args, "--session", shellQuote(sess))
+	}
+	return strings.Join(args, " ")
 }
 
 func openGhosttySplit(absCwd, sidebarCmd string, resizePx int) (string, error) {

@@ -57,8 +57,8 @@ gentle-odd [ui|tui] [--cwd <repo>] [--snapshot]
 
 # Live right-hand terminal sidebar, split pane launcher, one-command session launcher, and agy statusLine bridge
 gentle-odd start [--cwd <repo>] [--width <38-64>] [--ratio <20-50>] [--keep-sidebar] [--no-sidebar] [--print-only] [--no-color] [-- <agy args...>]
-gentle-odd sidebar|hud [--cwd <repo>] [--width <38-64>] [--snapshot] [--json] [--no-color] [--refresh <ms>]
-gentle-odd split [--cwd <repo>] [--width <38-64>] [--ratio <20-50>] [--print-only] [--no-color]
+gentle-odd sidebar|hud [--cwd <repo>] [--width <38-64>] [--view <session|project>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]
+gentle-odd split [--cwd <repo>] [--width <38-64>] [--ratio <20-50>] [--session <id>] [--scope <id>] [--print-only] [--no-color]
 gentle-odd statusline [--cwd <repo>] [--json] [--no-color]
 # TUI gestures:
 # - Modes tab: Enter/←→ adjust the focused setting; c/d duplicate the active profile,
@@ -141,20 +141,21 @@ gentle-odd version
 
 ### Right Sidebar, Split Launcher & `agy statusLine`
 
-`gentle-odd sidebar` renders a live right-hand terminal panel (narrow `38–64` column rail, default `50`) showing repo/branch/state/ctx, active `odd/tasks/*.md` tasks, running/recent shell jobs (`JOBS`), subagents (`AGENTS`), working-tree diff & RDD status (`CHANGES & REVIEW`), per-model token & cache-hit stats (`MODEL USAGE`), and cached `agy usage` windows (`QUOTA`) with sleek horizontal `━`/`─` bars (`1–6` fold sections, `↑`/`↓`/`j`/`k` scroll, `r` refresh, `q` quit).
+`gentle-odd sidebar` renders a live right-hand terminal panel (narrow `38–64` column rail, default `50`) scoped **per session by default** (`--view session|project`, `--session <id>`, `--scope <id>`). It displays repo/branch, active view/chat, state/ctx, session-scoped `TASKS` (showing the `odd/tasks/*.md` file touched by the active session, staying empty until that session creates or edits one; `project` view shows the latest repo task file), running/recent shell jobs (`JOBS`), subagents (`AGENTS`), working-tree diff & RDD status (`CHANGES & REVIEW`), per-model token & cache-hit stats (`MODEL USAGE`), and cached `agy usage` windows (`QUOTA`) with sleek horizontal `━`/`─` bars (`1–6` fold sections, `v` toggle `session` ↔ `project` view, `s` cycle repo chats, `↑`/`↓`/`j`/`k` scroll, `r` refresh, `q` quit).
 
-Launch `agy` (left) together with a live `gentle-odd sidebar` right pane in one command inside **Herdr** (native `herdr-app` CLI via `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`), **macOS Ghostty 1.3+** (via AppleScript, defaulting to a `~67% / ~33%` layout), or **`tmux`** — auto-closing the sidebar pane when `agy` exits unless `--keep-sidebar` is passed:
+Launch `agy` (left) together with a live `gentle-odd sidebar` right pane in one command inside **Herdr** (native `herdr-app` CLI via `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`), **macOS Ghostty 1.3+** (via AppleScript, defaulting to a `~67% / ~33%` layout), or **`tmux`** — auto-closing the sidebar pane when `agy` exits unless `--keep-sidebar` is passed. Each `gentle-odd start` launch generates a unique `GENTLE_ODD_SESSION_SCOPE` passed to both `agy` and the sidebar (`--scope <id>`), so `/new` clears the sidebar to a fresh chat and `/resume` restores that resumed chat's history and `odd/tasks/*.md` file automatically:
 
 ```bash
 gentle-odd start [--cwd <repo>] [--ratio 33] [--keep-sidebar] [-- <agy args...>]
 gentle-odd start --print-only
 ```
 
-Or open only the right-hand split pane automatically inside `tmux`, Herdr, or macOS Ghostty (keeping focus on your left `agy` pane), or print exact copyable commands for `tmux`, Herdr, Ghostty, iTerm2, Warp, and Zellij:
+Or open only the right-hand split pane automatically inside `tmux`, Herdr, or macOS Ghostty (keeping focus on your left `agy` pane, forwarding `--scope`/`--session` or `GENTLE_ODD_SESSION_SCOPE` / `ANTIGRAVITY_CONVERSATION_ID` from your shell), or print exact copyable commands for `tmux`, Herdr, Ghostty, iTerm2, Warp, and Zellij:
 
 ```bash
 gentle-odd split [--cwd <repo>] [--ratio 33]      # Herdr/Ghostty percentage (20-50)
 gentle-odd split [--cwd <repo>] [--width 50]      # explicit column width (38-64)
+gentle-odd split [--cwd <repo>] [--scope <id>]   # or --session <id>
 gentle-odd split --print-only
 ```
 

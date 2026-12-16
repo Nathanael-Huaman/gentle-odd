@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -22,6 +23,9 @@ import (
 )
 
 const (
+	ViewSession = "session"
+	ViewProject = "project"
+
 	quotaCacheTTL    = 60 * time.Second
 	gitCmdTimeout    = 1500 * time.Millisecond
 	engramTimeout    = 400 * time.Millisecond
@@ -70,17 +74,25 @@ type CollectOptions struct {
 	CacheOnlyQuota bool
 	AgyBin         string
 	Now            time.Time
+	ViewMode       string
+	ScopeID        string
+	SessionID      string
 }
 
 // Snapshot holds all aggregated state rendered by the sidebar.
 type Snapshot struct {
-	CollectedAt       time.Time                `json:"collected_at"`
-	RepoRoot          string                   `json:"repo_root"`
-	Mode              string                   `json:"mode"`
-	Profile           string                   `json:"profile"`
-	ProfileSource     string                   `json:"profile_source"`
-	Git               GitSummary               `json:"git"`
-	Live              *telemetry.RepoLiveState `json:"live"`
+	CollectedAt       time.Time                  `json:"collected_at"`
+	RepoRoot          string                     `json:"repo_root"`
+	Mode              string                     `json:"mode"`
+	Profile           string                     `json:"profile"`
+	ProfileSource     string                     `json:"profile_source"`
+	ViewMode          string                     `json:"view_mode"`
+	ScopeID           string                     `json:"scope_id,omitempty"`
+	SessionID         string                     `json:"session_id,omitempty"`
+	SessionCount      int                        `json:"session_count,omitempty"`
+	Sessions          []telemetry.SessionSummary `json:"sessions,omitempty"`
+	Git               GitSummary                 `json:"git"`
+	Live              *telemetry.RepoLiveState   `json:"live"`
 	ModelCostUSD      map[string]float64       `json:"model_cost_usd,omitempty"`
 	TotalCostUSD      *float64                 `json:"total_cost_usd,omitempty"`
 	Quota             *telemetry.QuotaSnapshot `json:"quota,omitempty"`
@@ -206,39 +218,119 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 	snap.CollectedAt = now
 	snap.RepoRoot = repoRoot
 
+	viewMode := ViewSession
+	if strings.EqualFold(strings.TrimSpace(opts.ViewMode), ViewProject) {
+		viewMode = ViewProject
+	}
+	scopeID := strings.TrimSpace(opts.ScopeID)
+	snap.ViewMode = viewMode
+	snap.ScopeID = scopeID
+	snap.SessionID = ""
+	snap.ModelCostUSD = nil
+	snap.TotalCostUSD = nil
+
+	sessions, _ := telemetry.ListRepoSessions(repoRoot)
+	snap.Sessions = sessions
+	snap.SessionCount = len(sessions)
+
+	if viewMode == ViewProject {
+		_ = telemetry.SyncAllRepoSessionTranscripts(repoRoot)
+		live, _ := telemetry.LoadProjectAggregateState(repoRoot)
+		if live != nil {
+			live.Prune(now)
+		}
+		snap.Live = live
+		populateModelCosts(snap)
+		snap.Tasks = ParseFeatureTasks(repoRoot)
+		populateQuota(ctx, snap, opts, now)
+		return
+	}
+
+	targetSessionID := strings.TrimSpace(opts.SessionID)
+	if targetSessionID == "" && scopeID != "" {
+		convID, _ := telemetry.ResolveScopeConversation(scopeID, repoRoot)
+		if convID == "" {
+			snap.Live = &telemetry.RepoLiveState{
+				Version:           telemetry.LiveStateVersion,
+				RepoRoot:          repoRoot,
+				Session:           telemetry.SessionInfo{State: "idle", ContextPct: -1},
+				Jobs:              []telemetry.JobEntry{},
+				Agents:            []telemetry.AgentEntry{},
+				Models:            map[string]telemetry.ModelUsageEntry{},
+				TranscriptCursors: map[string]telemetry.TranscriptCursor{},
+			}
+			snap.Tasks = nil
+			populateQuota(ctx, snap, opts, now)
+			return
+		}
+		targetSessionID = convID
+	}
+	if targetSessionID == "" && len(sessions) > 0 {
+		targetSessionID = sessions[0].ConversationID
+	}
+
+	if targetSessionID != "" {
+		_ = telemetry.SyncSessionTranscriptsForSession(repoRoot, targetSessionID)
+		live, _ := telemetry.LoadSessionState(repoRoot, targetSessionID)
+		if live != nil {
+			live.Prune(now)
+		}
+		snap.Live = live
+		snap.SessionID = targetSessionID
+		populateModelCosts(snap)
+		if live != nil && live.Session.TaskFile != "" {
+			snap.Tasks = ParseFeatureTaskFile(repoRoot, live.Session.TaskFile)
+		} else {
+			snap.Tasks = nil
+		}
+		populateQuota(ctx, snap, opts, now)
+		return
+	}
+
 	_ = telemetry.SyncSessionTranscripts(repoRoot)
 	live, _ := telemetry.LoadRepoState(repoRoot)
 	if live != nil {
 		live.Prune(now)
 	}
 	snap.Live = live
-	snap.ModelCostUSD = nil
-	snap.TotalCostUSD = nil
-	if snap.Live != nil && len(snap.Live.Models) > 0 {
-		totalCost, priced, _ := telemetry.TotalEstimatedCostUSD(snap.Live.Models)
-		if priced > 0 {
-			perModel := make(map[string]float64, priced)
-			for key, entry := range snap.Live.Models {
-				name := strings.TrimSpace(entry.Model)
-				if name == "" {
-					name = strings.TrimSpace(key)
-				}
-				if c, ok := telemetry.EstimateCostUSD(name, entry.Usage); ok {
-					mapKey := strings.TrimSpace(key)
-					if mapKey == "" {
-						mapKey = name
-					}
-					perModel[mapKey] = c
-				}
+	populateModelCosts(snap)
+	if live != nil && live.Session.TaskFile != "" {
+		snap.Tasks = ParseFeatureTaskFile(repoRoot, live.Session.TaskFile)
+	} else {
+		snap.Tasks = nil
+	}
+	populateQuota(ctx, snap, opts, now)
+}
+
+func populateModelCosts(snap *Snapshot) {
+	if snap == nil || snap.Live == nil || len(snap.Live.Models) == 0 {
+		return
+	}
+	totalCost, priced, _ := telemetry.TotalEstimatedCostUSD(snap.Live.Models)
+	if priced <= 0 {
+		return
+	}
+	perModel := make(map[string]float64, priced)
+	for key, entry := range snap.Live.Models {
+		name := strings.TrimSpace(entry.Model)
+		if name == "" {
+			name = strings.TrimSpace(key)
+		}
+		if c, ok := telemetry.EstimateCostUSD(name, entry.Usage); ok {
+			mapKey := strings.TrimSpace(key)
+			if mapKey == "" {
+				mapKey = name
 			}
-			if len(perModel) > 0 {
-				snap.ModelCostUSD = perModel
-				snap.TotalCostUSD = &totalCost
-			}
+			perModel[mapKey] = c
 		}
 	}
-	snap.Tasks = ParseFeatureTasks(repoRoot)
+	if len(perModel) > 0 {
+		snap.ModelCostUSD = perModel
+		snap.TotalCostUSD = &totalCost
+	}
+}
 
+func populateQuota(ctx context.Context, snap *Snapshot, opts CollectOptions, now time.Time) {
 	cached, err := telemetry.LoadQuotaCache()
 	needRefresh := opts.RefreshQuota || err != nil || cached == nil || now.Sub(cached.FetchedAt) >= quotaCacheTTL
 	if !opts.CacheOnlyQuota && needRefresh {
@@ -574,10 +666,67 @@ func ParseFeatureTasks(repoRoot string) *FeatureTasks {
 	if err != nil {
 		return nil
 	}
-
-	feature := strings.TrimSuffix(chosen.name, filepath.Ext(chosen.name))
 	relFile := filepath.ToSlash(filepath.Join("odd", "tasks", chosen.name))
+	return buildFeatureTasks(relFile, chosen.name, data)
+}
 
+// ParseFeatureTaskFile validates a clean repo-relative odd/tasks/<file>.md path
+// inside repoRoot and parses only that file, returning nil if empty, invalid, traversal, or missing.
+func ParseFeatureTaskFile(repoRoot, relPath string) *FeatureTasks {
+	if strings.TrimSpace(repoRoot) == "" || strings.ContainsAny(relPath, "\x00\r\n") {
+		return nil
+	}
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" || filepath.IsAbs(trimmed) {
+		return nil
+	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(slashed, "/") || (len(slashed) >= 2 && slashed[1] == ':') {
+		return nil
+	}
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == ".." {
+			return nil
+		}
+	}
+	cleaned := path.Clean(slashed)
+	if !strings.HasPrefix(cleaned, "odd/tasks/") {
+		return nil
+	}
+	fileName := strings.TrimPrefix(cleaned, "odd/tasks/")
+	if fileName == "" || fileName == "." || fileName == ".." || strings.Contains(fileName, "/") {
+		return nil
+	}
+	if !strings.HasSuffix(strings.ToLower(fileName), ".md") || len(fileName) <= len(".md") {
+		return nil
+	}
+
+	tasksDir := filepath.Join(repoRoot, "odd", "tasks")
+	fullPath := filepath.Join(tasksDir, fileName)
+	resolvedTasksDir, err := filepath.EvalSymlinks(tasksDir)
+	if err != nil {
+		return nil
+	}
+	resolvedFile, err := filepath.EvalSymlinks(fullPath)
+	if err != nil {
+		return nil
+	}
+	if filepath.Dir(resolvedFile) != resolvedTasksDir {
+		return nil
+	}
+	info, err := os.Stat(resolvedFile)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	data, err := os.ReadFile(resolvedFile)
+	if err != nil {
+		return nil
+	}
+	return buildFeatureTasks(cleaned, fileName, data)
+}
+
+func buildFeatureTasks(relFile, fileName string, data []byte) *FeatureTasks {
+	feature := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 	items := parseTasksMarkdown(string(data))
 	done := 0
 	for _, it := range items {
@@ -585,7 +734,6 @@ func ParseFeatureTasks(repoRoot string) *FeatureTasks {
 			done++
 		}
 	}
-
 	return &FeatureTasks{
 		File:    relFile,
 		Feature: feature,
