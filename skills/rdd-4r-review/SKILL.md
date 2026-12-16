@@ -20,7 +20,7 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
   ```
   - Default `auto` probes for a compatible `gentle-ai` CLI on `PATH` (or `$GENTLE_ODD_GENTLE_AI_BIN`, set to `none`/`disabled` to disable). When detected, `gentle-odd` delegates RDD state and receipts to `gentle-ai`'s native v2 authority (`.git/gentle-ai/review-transactions/v2/`), keeping reviews bidirectionally compatible with `gentle-shell` (Pi) when alternating turns on the same repository (`ack` marks the candidate `already_reviewed` / `consumed: true` for both tools). When `gentle-ai` is absent or incompatible, `auto` seamlessly falls back to `native` (`.git/gentle-odd/`).
   - Explicit `gentle-ai` fails closed if `gentle-ai` is unavailable or blocked (never falling back to split-brain native receipts); explicit `native` forces `.git/gentle-odd/`.
-- **Sandbox note (`gentle-ai` backend)**: Inside Antigravity's sandbox, `gentle-ai` needs read access to `~/.gentle-ai/state.json` and write access to `.git/gentle-ai/`. If a command reports a sandbox `EPERM` block, re-run that command with `BypassSandbox: true` (never bypass silently or fall back to split-brain native receipts).
+- **Sandbox note (`gentle-ai` backend)**: `gentle-ai` needs read access to `~/.gentle-ai/state.json` and write access to `.git/gentle-ai/`. Pass `BypassSandbox: true` directly on the first `run_command` call for `gentle-odd rdd` commands when `gentle-ai` is active (including `auto` resolved to `gentle-ai`) if supported by the runtime schema (omit if unsupported) to avoid predictable `EPERM` round-trips; never fall back to split-brain native receipts.
 - **Never lower risk**: `--escalate-item <1-6> --escalate-reason "<one line>"` on `rdd assess` may raise a candidate to `high_risk`, never lower an assessed tier.
 - **Delivery stays human-owned**: A review outcome or acknowledged receipt NEVER authorizes `git commit`, `git push`, PR creation, or merge.
 - **Proportionate 4R selection**: Pick ONLY the lenses pertinent to what changed and how — never pay for all four by default.
@@ -56,7 +56,7 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
 
 5. **Dispatch selected 4R lenses in parallel (read-only)**:
    Read [references/4r-lenses.md](./references/4r-lenses.md) for each selected lens's exact rules and `compact-v2` JSON output contract.
-   - **Primary (honors your TUI `profiles.json` per-lens models/effort/fallbacks)**: write a parallel spec JSON setting `"jsonSchema": "~/.gemini/config/plugins/gentle-odd/skills/rdd-4r-review/references/compact-v2.schema.json"` (`"json_schema"` and `"prompt_file"` snake_case aliases are also accepted and `~/` is auto-expanded) on each lens task so the model returns valid `compact-v2` fields (`location`, `claim`, `proof_refs`) on the first pass, then run `gentle-odd agent run-parallel --spec <spec.json>` (use `BypassSandbox: true` if `agy -p` needs network access).
+   - **Primary (honors your TUI `profiles.json` per-lens models/effort/fallbacks)**: write a parallel spec JSON setting `"jsonSchema": "~/.gemini/config/plugins/gentle-odd/skills/rdd-4r-review/references/compact-v2.schema.json"` (`"json_schema"` and `"prompt_file"` snake_case aliases are also accepted and `~/` is auto-expanded) on each lens task so the model returns valid `compact-v2` fields (`location`, `claim`, `proof_refs`) on the first pass, then run `gentle-odd agent run-parallel --spec <spec.json> --json` passing `BypassSandbox: true` on the first `run_command` call when supported by the runtime schema (omit if unsupported) to avoid predictable `EPERM`/network blocks on `~/.gemini/antigravity-cli/installation_id` and `agy -p`.
    - **Fallback (native tier routing only if `gentle-odd agent run-parallel` is unavailable or declined)**: launch parallel `invoke_subagent` calls using `review-risk`, `review-readability`, `review-reliability`, `review-resilience` and state the fallback explicitly.
 
    **`gentle-ai` admission format for every lens**:
@@ -99,3 +99,13 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
    gentle-odd rdd ack --cwd <repo> --lineage <lineage_id> --json
    ```
    Clean up external scratch files. Never run delivery commands (`git push`, PR creation) without separate explicit user authorization.
+
+## Handling `lens_context_budget_exceeded` (Multi-Slice RDD)
+
+When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exceeded` (or an oversized candidate exceeds a lens context budget), split the review into chronological commit-range slices (~400 authored changed lines per slice, aligned with `chained-pr`) instead of trimming code, tests, or comments:
+
+1. **Plan chronological slices**: Identify commit boundaries `base_ref = C0 < C1 < C2 ... <= HEAD` on the feature branch so each range `C(i-1)..Ci` forms a cohesive, self-contained work unit.
+2. **Checkout a temporary slice branch**: For each slice `i`, create a temporary branch at `Ci` (`git checkout -b rdd-slice-<i> <Ci>`) and run `gentle-odd rdd assess` / `gentle-odd rdd freeze --cwd <repo> --committed-only --base-ref <C(i-1)> ... --json` (passing `BypassSandbox: true` on the first call when supported under `gentle-ai`).
+3. **Run lenses cleanly with `--json`**: Invoke `gentle-odd agent run-parallel --spec <spec.json> --json` (with `BypassSandbox: true` on the first call when supported), write each lens's structured `compact-v2` JSON payload to a separate `mktemp -d` file, and verify each file contains valid JSON matching `compact-v2.schema.json` before recording.
+4. **Record and acknowledge per slice**: Run `gentle-odd rdd record-lens` for each lens and `gentle-odd rdd ack --cwd <repo> --lineage <lineage_id> --json` (after user confirmation) before advancing to slice `i + 1`.
+5. **Clean up temporary slice branches**: Once the final slice reaching `HEAD` is acknowledged, switch back to the original feature branch, delete all temporary slice branches (`git branch -D rdd-slice-<i>`), and remove external scratch files.
