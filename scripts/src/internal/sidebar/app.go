@@ -39,8 +39,18 @@ func RunCLI(args []string) error {
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	refreshMS := fs.Int("refresh", defaultRefreshMS, "watch refresh interval in milliseconds")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--view <session|project>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]\n")
+		out := fs.Output()
+		fmt.Fprintf(out, "Usage: gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--view <session|project>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]\n\n")
+		fmt.Fprintf(out, "Flags:\n")
 		fs.PrintDefaults()
+		fmt.Fprintf(out, "\nInteractive watch hotkeys:\n")
+		fmt.Fprintf(out, "  1-6              Fold/unfold sections (Tasks, Jobs, Agents, Changes, Models, Quota)\n")
+		fmt.Fprintf(out, "  v                Toggle session/project view\n")
+		fmt.Fprintf(out, "  s                Cycle repository sessions/chats\n")
+		fmt.Fprintf(out, "  j/k, up/down     Scroll down/up one line\n")
+		fmt.Fprintf(out, "  g/G              Jump to top/bottom\n")
+		fmt.Fprintf(out, "  r                Force refresh (slow probes + quota)\n")
+		fmt.Fprintf(out, "  q, Ctrl+C        Quit watch mode\n")
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

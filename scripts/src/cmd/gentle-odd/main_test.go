@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,4 +96,89 @@ func TestRun_UnknownCommandAndSubcommandHelp(t *testing.T) {
 			t.Fatalf("expected invalid --view message on stderr, got %q", stderr.String())
 		}
 	})
+}
+
+func TestRun_SidebarHelpDocumentsFlagsAndHotkeys(t *testing.T) {
+	origStdout := os.Stdout
+	origStderr := os.Stderr
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		t.Fatalf("stderr pipe: %v", err)
+	}
+
+	os.Stdout = outW
+	os.Stderr = errW
+	defer func() {
+		os.Stdout = origStdout
+		os.Stderr = origStderr
+	}()
+
+	outCh := make(chan string, 1)
+	errCh := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(outR)
+		outCh <- string(b)
+	}()
+	go func() {
+		b, _ := io.ReadAll(errR)
+		errCh <- string(b)
+	}()
+
+	var runStderr bytes.Buffer
+	code := run([]string{"sidebar", "--help"}, &runStderr)
+
+	_ = outW.Close()
+	_ = errW.Close()
+	os.Stdout = origStdout
+	os.Stderr = origStderr
+
+	stdoutText := <-outCh
+	stderrText := <-errCh
+	_ = outR.Close()
+	_ = errR.Close()
+
+	if code != 0 {
+		t.Fatalf("sidebar --help exit code = %d, want 0 (runStderr=%q)", code, runStderr.String())
+	}
+	if runStderr.Len() != 0 {
+		t.Fatalf("expected empty run error output for sidebar --help, got %q", runStderr.String())
+	}
+
+	helpText := stdoutText + stderrText
+	for _, want := range []string{
+		"Usage: gentle-odd sidebar",
+		"--cwd",
+		"--width",
+		"--view",
+		"--session",
+		"--scope",
+		"--snapshot",
+		"--json",
+		"--refresh",
+		"--no-color",
+		"1-6",
+		"Toggle session/project view",
+		"Cycle repository sessions/chats",
+		"j/k, up/down",
+		"g/G",
+		"Refresh",
+		"Quit",
+	} {
+		if !strings.Contains(strings.ToLower(helpText), strings.ToLower(want)) {
+			t.Errorf("sidebar --help output missing %q:\n%s", want, helpText)
+		}
+	}
+	// Verify explicit hotkey letters v and s are documented cleanly.
+	for _, lineWant := range []string{"  v ", "  s ", "  r ", "  q"} {
+		if !strings.Contains(helpText, lineWant) {
+			t.Errorf("sidebar --help output missing hotkey marker %q:\n%s", lineWant, helpText)
+		}
+	}
 }
