@@ -1265,10 +1265,8 @@ func extractNativeAgentParams(args map[string]any) (role, model string) {
 func recordPostToolNativeAgent(repoRoot, sessionID string, args map[string]any, errStr string, extra postToolUseExtra) {
 	outText := extra.combinedText()
 	roleName, _ := extractNativeAgentParams(args)
-	if strings.TrimSpace(sessionID) == "" {
-		if subConvID := telemetry.ExtractSubagentConversationID(outText); subConvID != "" {
-			_ = telemetry.AttachNativeAgentConversation(repoRoot, roleName, subConvID)
-		}
+	if subConvID := telemetry.ExtractSubagentConversationID(outText); subConvID != "" {
+		_ = telemetry.AttachNativeAgentConversationForSession(repoRoot, sessionID, roleName, subConvID)
 	}
 
 	hasErr := strings.TrimSpace(errStr) != "" ||

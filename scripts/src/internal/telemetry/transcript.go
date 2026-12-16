@@ -297,13 +297,21 @@ func RecordSessionTranscriptForSession(repoRoot, sessionID, conversationID, tran
 // AttachNativeAgentConversation validates conversationID, attaches it to the newest matching
 // native AgentEntry, and registers a subagent TranscriptCursor if absent.
 func AttachNativeAgentConversation(repoRoot, role, conversationID string) error {
+	return AttachNativeAgentConversationForSession(repoRoot, "", role, conversationID)
+}
+
+// AttachNativeAgentConversationForSession validates conversationID, attaches it to the newest
+// matching native AgentEntry inside sessionID's state file (or legacy repo state when sessionID
+// is empty), and registers a subagent TranscriptCursor if absent.
+func AttachNativeAgentConversationForSession(repoRoot, sessionID, role, conversationID string) error {
 	id := strings.TrimSpace(conversationID)
 	if !ValidConversationID(id) {
 		return fmt.Errorf("invalid conversation ID %q", conversationID)
 	}
+	sid := strings.TrimSpace(sessionID)
 	targetRole := strings.TrimSpace(role)
 
-	return updateRepoState(repoRoot, func(st *RepoLiveState, now time.Time) {
+	return updateStateForSession(repoRoot, sid, func(st *RepoLiveState, now time.Time) {
 		alreadyAttached := hasAgentConversationID(st.Agents, id)
 		if !alreadyAttached {
 			idx := findNewestUnattachedNativeAgent(st.Agents, targetRole)

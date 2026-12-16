@@ -3676,3 +3676,106 @@ func TestChildHooksDoNotTouchSessionStateOrScopeBinding(t *testing.T) {
 		t.Fatalf("child hook mutated parent session state: %+v", stP.Session)
 	}
 }
+
+func TestPostToolUseInvokeSubagentAttachesConversationPerSession(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	convA := "conv-subattach-aaaa1111"
+	convB := "conv-subattach-bbbb2222"
+	subA := "aaaaaaaa-1111-4111-8111-111111111111"
+	subB := "bbbbbbbb-2222-4222-8222-222222222222"
+	subLegacy := "cccccccc-3333-4333-8333-333333333333"
+
+	runInvokePostTool := func(convID, subConvID string) error {
+		pre := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: convID},
+			ToolCall: ToolCallPayload{
+				Name: "invoke_subagent",
+				Args: map[string]any{"TypeName": "gentle-ai-explore", "Model": "inherit"},
+			},
+		})
+		if pre.Decision != "allow" {
+			return errors.New("invoke_subagent PreToolUse not allowed")
+		}
+		payload, err := json.Marshal(map[string]any{
+			"conversationId": convID,
+			"cwd":            repo,
+			"toolCall": map[string]any{
+				"name": "invoke_subagent",
+				"args": map[string]any{"TypeName": "gentle-ai-explore", "Model": "inherit"},
+			},
+			"toolResponse": "Created the following subagent: conversationId: " + subConvID,
+		})
+		if err != nil {
+			return err
+		}
+		var out bytes.Buffer
+		return RunCLI([]string{"post-tool-use"}, bytes.NewReader(payload), &out)
+	}
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- runInvokePostTool(convA, subA) }()
+	go func() { errCh <- runInvokePostTool(convB, subB) }()
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := os.Stat(telemetry.RepoStatePath(repo)); !os.IsNotExist(err) {
+		t.Fatalf("legacy RepoStatePath must not be written for session-scoped PostToolUse; stat err=%v", err)
+	}
+
+	stA, err := telemetry.LoadSessionState(repo, convA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stA.Agents) != 1 || stA.Agents[0].ConversationID != subA || stA.Agents[0].Status != "running" {
+		t.Fatalf("convA agents = %+v, want 1 running agent attached to %s", stA.Agents, subA)
+	}
+	if cur, ok := stA.TranscriptCursors[subA]; !ok || !cur.IsSubagent {
+		t.Fatalf("convA missing subagent cursor for %s: %+v", subA, stA.TranscriptCursors)
+	}
+	if _, leaked := stA.TranscriptCursors[subB]; leaked {
+		t.Fatalf("convB subagent %s leaked into convA cursors", subB)
+	}
+
+	stB, err := telemetry.LoadSessionState(repo, convB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stB.Agents) != 1 || stB.Agents[0].ConversationID != subB || stB.Agents[0].Status != "running" {
+		t.Fatalf("convB agents = %+v, want 1 running agent attached to %s", stB.Agents, subB)
+	}
+	if cur, ok := stB.TranscriptCursors[subB]; !ok || !cur.IsSubagent {
+		t.Fatalf("convB missing subagent cursor for %s: %+v", subB, stB.TranscriptCursors)
+	}
+	if _, leaked := stB.TranscriptCursors[subA]; leaked {
+		t.Fatalf("convA subagent %s leaked into convB cursors", subA)
+	}
+
+	// Legacy (empty sessionID) must still attach cleanly to RepoStatePath without affecting convA/convB.
+	if err := runInvokePostTool("", subLegacy); err != nil {
+		t.Fatal(err)
+	}
+	stLeg, err := telemetry.LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stLeg.Agents) != 1 || stLeg.Agents[0].ConversationID != subLegacy || stLeg.Agents[0].Status != "running" {
+		t.Fatalf("legacy agents = %+v, want 1 running agent attached to %s", stLeg.Agents, subLegacy)
+	}
+	if cur, ok := stLeg.TranscriptCursors[subLegacy]; !ok || !cur.IsSubagent {
+		t.Fatalf("legacy missing subagent cursor for %s: %+v", subLegacy, stLeg.TranscriptCursors)
+	}
+	stAAfter, _ := telemetry.LoadSessionState(repo, convA)
+	if _, leaked := stAAfter.TranscriptCursors[subLegacy]; leaked {
+		t.Fatalf("legacy subagent %s leaked into convA", subLegacy)
+	}
+}

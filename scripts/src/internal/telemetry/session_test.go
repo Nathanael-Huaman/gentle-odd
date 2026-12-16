@@ -711,3 +711,98 @@ func TestRecordStatuslineForSessionAndEmptySessionLegacyDelegation(t *testing.T)
 		t.Errorf("legacy native agent should be stopped by CompleteSessionStopForSession: %+v", leg.Agents)
 	}
 }
+
+func TestAttachNativeAgentConversationForSessionIsolationAndConcurrency(t *testing.T) {
+	repo, _ := setupTranscriptEnv(t)
+
+	sessA := "aaaa1111-1111-1111-1111-111111111111"
+	sessB := "bbbb2222-2222-2222-2222-222222222222"
+	subA := "1111aaaa-1111-4111-8111-111111111111"
+	subB := "2222bbbb-2222-4222-8222-222222222222"
+	subLegacy := "3333cccc-3333-4333-8333-333333333333"
+
+	if _, err := StartNativeAgentForSession(repo, sessA, "gentle-ai-explore", "inherit"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartNativeAgentForSession(repo, sessB, "gentle-ai-explore", "inherit"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartNativeAgentForSession(repo, "", "gentle-ai-explore", "inherit"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid conversation ID must fail without mutating state.
+	if err := AttachNativeAgentConversationForSession(repo, sessA, "gentle-ai-explore", "../bad"); err == nil {
+		t.Fatal("expected error for invalid conversationID, got nil")
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errs <- AttachNativeAgentConversationForSession(repo, sessA, "gentle-ai-explore", subA)
+	}()
+	go func() {
+		defer wg.Done()
+		errs <- AttachNativeAgentConversationForSession(repo, sessB, "gentle-ai-explore", subB)
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("AttachNativeAgentConversationForSession failed: %v", err)
+		}
+	}
+
+	stA, err := LoadSessionState(repo, sessA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stA.Agents) != 1 || stA.Agents[0].ConversationID != subA {
+		t.Fatalf("sessA agents = %+v, want 1 agent attached to %s", stA.Agents, subA)
+	}
+	if cur, ok := stA.TranscriptCursors[subA]; !ok || !cur.IsSubagent {
+		t.Fatalf("sessA missing subagent cursor for %s: %+v", subA, stA.TranscriptCursors)
+	}
+	if _, leaked := stA.TranscriptCursors[subB]; leaked {
+		t.Fatalf("sessB subagent %s leaked into sessA", subB)
+	}
+
+	stB, err := LoadSessionState(repo, sessB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stB.Agents) != 1 || stB.Agents[0].ConversationID != subB {
+		t.Fatalf("sessB agents = %+v, want 1 agent attached to %s", stB.Agents, subB)
+	}
+	if cur, ok := stB.TranscriptCursors[subB]; !ok || !cur.IsSubagent {
+		t.Fatalf("sessB missing subagent cursor for %s: %+v", subB, stB.TranscriptCursors)
+	}
+	if _, leaked := stB.TranscriptCursors[subA]; leaked {
+		t.Fatalf("sessA subagent %s leaked into sessB", subA)
+	}
+
+	// Legacy state must remain unattached until explicitly called with empty sessionID.
+	stLegBefore, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stLegBefore.Agents) != 1 || stLegBefore.Agents[0].ConversationID != "" || len(stLegBefore.TranscriptCursors) != 0 {
+		t.Fatalf("session attachments leaked into legacy RepoStatePath: agents=%+v cursors=%+v", stLegBefore.Agents, stLegBefore.TranscriptCursors)
+	}
+
+	if err := AttachNativeAgentConversationForSession(repo, "", "gentle-ai-explore", subLegacy); err != nil {
+		t.Fatalf("AttachNativeAgentConversationForSession legacy failed: %v", err)
+	}
+	stLegAfter, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stLegAfter.Agents) != 1 || stLegAfter.Agents[0].ConversationID != subLegacy {
+		t.Fatalf("legacy agents = %+v, want 1 agent attached to %s", stLegAfter.Agents, subLegacy)
+	}
+	if cur, ok := stLegAfter.TranscriptCursors[subLegacy]; !ok || !cur.IsSubagent {
+		t.Fatalf("legacy missing subagent cursor for %s: %+v", subLegacy, stLegAfter.TranscriptCursors)
+	}
+}
