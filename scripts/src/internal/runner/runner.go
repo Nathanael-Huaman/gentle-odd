@@ -62,7 +62,8 @@ var (
 
 // TaskSpec describes one bounded child invocation.
 // Supports both camelCase (telemetryCwd, promptFile, jsonSchema, timeoutSeconds, isolateScratch, keepScratch) and
-// snake_case (telemetry_cwd, prompt_file, json_schema, timeout_seconds, isolate_scratch, keep_scratch) keys in JSON specs.
+// snake_case (telemetry_cwd, prompt_file, json_schema, timeout_seconds, isolate_scratch, keep_scratch) keys in JSON specs,
+// as well as allowed_surfaces / allowed_edit_surfaces aliases for surfaces.
 type TaskSpec struct {
 	ID             string        `json:"id,omitempty"`
 	Role           string        `json:"role"`
@@ -110,18 +111,41 @@ func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 	type Alias TaskSpec
 	var raw struct {
 		Alias
-		TelemetryCwdCamel   string `json:"telemetryCwd,omitempty"`
-		PromptFileSnake     string `json:"prompt_file,omitempty"`
-		JSONSchemaSnake     string `json:"json_schema,omitempty"`
-		TimeoutSecSnake     int    `json:"timeout_seconds,omitempty"`
-		IsolateScratchCamel bool   `json:"isolateScratch,omitempty"`
-		Scratch             bool   `json:"scratch,omitempty"`
-		KeepScratchCamel    bool   `json:"keepScratch,omitempty"`
+		TelemetryCwdCamel        string   `json:"telemetryCwd,omitempty"`
+		PromptFileSnake          string   `json:"prompt_file,omitempty"`
+		JSONSchemaSnake          string   `json:"json_schema,omitempty"`
+		TimeoutSecSnake          int      `json:"timeout_seconds,omitempty"`
+		IsolateScratchCamel      bool     `json:"isolateScratch,omitempty"`
+		Scratch                  bool     `json:"scratch,omitempty"`
+		KeepScratchCamel         bool     `json:"keepScratch,omitempty"`
+		AllowedSurfaces          []string `json:"allowed_surfaces,omitempty"`
+		AllowedEditSurfaces      []string `json:"allowed_edit_surfaces,omitempty"`
+		AllowedSurfacesCamel     []string `json:"allowedSurfaces,omitempty"`
+		AllowedEditSurfacesCamel []string `json:"allowedEditSurfaces,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	*t = TaskSpec(raw.Alias)
+	surfaceLists := [][]string{
+		t.Surfaces,
+		raw.AllowedSurfaces,
+		raw.AllowedEditSurfaces,
+		raw.AllowedSurfacesCamel,
+		raw.AllowedEditSurfacesCamel,
+	}
+	var nonEmptySurfaces [][]string
+	for _, list := range surfaceLists {
+		if len(list) > 0 {
+			nonEmptySurfaces = append(nonEmptySurfaces, list)
+		}
+	}
+	if len(nonEmptySurfaces) > 1 {
+		return fmt.Errorf("conflicting surface fields: specify only one of surfaces, allowed_surfaces, allowed_edit_surfaces, allowedSurfaces, allowedEditSurfaces")
+	}
+	if len(t.Surfaces) == 0 && len(nonEmptySurfaces) == 1 {
+		t.Surfaces = nonEmptySurfaces[0]
+	}
 	if strings.TrimSpace(t.TelemetryCwd) == "" && strings.TrimSpace(raw.TelemetryCwdCamel) != "" {
 		t.TelemetryCwd = raw.TelemetryCwdCamel
 	}
@@ -835,6 +859,99 @@ func populateScratchFromGitHead(ctx context.Context, origRepoRoot, scratchDir st
 	return nil
 }
 
+var verifierScratchSkipDirs = map[string]bool{
+	".git":              true,
+	".next":             true,
+	"dist":              true,
+	"build":             true,
+	"out":               true,
+	"coverage":          true,
+	".gentle-odd-cache": true,
+	"node_modules":      true,
+}
+
+func resolveSafeOrigDir(canonOrigRoot, slashRel string) (string, bool) {
+	if slashRel == "." {
+		return canonOrigRoot, true
+	}
+	cur := canonOrigRoot
+	for _, part := range strings.Split(slashRel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		evalComp, err := filepath.EvalSymlinks(cur)
+		if err != nil {
+			return "", false
+		}
+		evalComp = filepath.Clean(evalComp)
+		if !isPathInsideOrEqual(canonOrigRoot, evalComp) || evalComp == canonOrigRoot {
+			return "", false
+		}
+		info, err := os.Stat(evalComp)
+		if err != nil || !info.IsDir() {
+			return "", false
+		}
+	}
+	return cur, true
+}
+
+func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
+	canonOrigRoot := normalizeCleanPath(origRepoRoot)
+	canonScratch := normalizeCleanPath(scratchDir)
+
+	return filepath.WalkDir(canonScratch, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 || !d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(canonScratch, p)
+		if err != nil {
+			return err
+		}
+		slashRel := filepath.ToSlash(rel)
+		depth := 0
+		if slashRel != "." {
+			if verifierScratchSkipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			depth = strings.Count(slashRel, "/") + 1
+			if depth > 3 {
+				return filepath.SkipDir
+			}
+		}
+
+		scratchNM := filepath.Join(p, "node_modules")
+		if _, lerr := os.Lstat(scratchNM); lerr == nil || !os.IsNotExist(lerr) {
+			if depth >= 3 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		if origDir, ok := resolveSafeOrigDir(canonOrigRoot, slashRel); ok {
+			origNM := filepath.Join(origDir, "node_modules")
+			if info, lerr := os.Lstat(origNM); lerr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+				if evalNM, eerr := filepath.EvalSymlinks(origNM); eerr == nil {
+					evalNM = filepath.Clean(evalNM)
+					if isPathInsideOrEqual(canonOrigRoot, evalNM) && evalNM != canonOrigRoot {
+						if symErr := os.Symlink(evalNM, scratchNM); symErr != nil {
+							return symErr
+						}
+					}
+				}
+			}
+		}
+
+		if depth >= 3 {
+			return filepath.SkipDir
+		}
+		return nil
+	})
+}
+
 func prepareVerifierScratch(ctx context.Context, origCwd string, spec TaskSpec) (string, string, func(), error) {
 	if spec.IsolateScratch && spec.Role != "gentle-ai-verify" {
 		return "", "", nil, fmt.Errorf("--scratch / isolate_scratch is only supported for role gentle-ai-verify")
@@ -875,6 +992,10 @@ func prepareVerifierScratch(ctx context.Context, origCwd string, spec TaskSpec) 
 		scratchDir = eval
 	}
 	if err := populateScratchFromGitHead(ctx, top, scratchDir); err != nil {
+		_ = os.RemoveAll(scratchDir)
+		return "", "", nil, err
+	}
+	if err := linkVerifierScratchNodeModules(top, scratchDir); err != nil {
 		_ = os.RemoveAll(scratchDir)
 		return "", "", nil, err
 	}
@@ -1008,17 +1129,41 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			repoRootEnv = resolveVerifierRepoRoot(cmdCwd)
 		}
 	}
-	childEnv := append(stripEnvPrefixes(os.Environ(),
+	stripKeys := []string{
 		telemetry.EnvSessionScope,
 		telemetry.EnvAntigravityConversationID,
 		"ANTIGRAVITY_ROOT_CONVERSATION_ID",
-	),
+	}
+	var cacheEnv []string
+	if scratchDir != "" {
+		cacheDir := filepath.Join(scratchDir, ".gentle-odd-cache")
+		if mkErr := os.MkdirAll(cacheDir, 0o700); mkErr != nil {
+			return RunResult{
+				ID:             spec.ID,
+				Role:           spec.Role,
+				Model:          resolved.Model,
+				Effort:         resolved.Effort,
+				ExitCode:       1,
+				Error:          fmt.Sprintf("create verifier cache dir: %v", mkErr),
+				AllowedSurface: validatedSurfaces,
+				ScratchDir:     scratchDir,
+			}, mkErr
+		}
+		stripKeys = append(stripKeys, "XDG_CACHE_HOME", "npm_config_cache", "PNPM_HOME")
+		cacheEnv = append(cacheEnv,
+			"XDG_CACHE_HOME="+cacheDir,
+			"npm_config_cache="+filepath.Join(cacheDir, "npm"),
+			"PNPM_HOME="+filepath.Join(cacheDir, "pnpm"),
+		)
+	}
+	childEnv := append(stripEnvPrefixes(os.Environ(), stripKeys...),
 		EnvChild+"=1",
 		EnvRole+"="+spec.Role,
 		EnvRepoRoot+"="+repoRootEnv,
 		EnvAllowedSurfaces+"="+surfacesJSON,
 		EnvDepth+"="+strconv.Itoa(currentDepth()+1),
 	)
+	childEnv = append(childEnv, cacheEnv...)
 
 	telemetryRoot := resolveTelemetryRepoRoot(cmdCwd, spec.TelemetryCwd, repoRootEnv)
 	sessionID := telemetry.ActiveSessionIDFromEnv()
@@ -1565,6 +1710,46 @@ func RunCLI(args []string) error {
 		timeoutSec := fs.Int("timeout", 0, "default timeout in seconds for tasks omitting timeout (default 600)")
 		maxConc := fs.Int("concurrency", 4, "max concurrent children")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
+		fs.Usage = func() {
+			out := fs.Output()
+			fmt.Fprintf(out, "Usage of %s:\n", fs.Name())
+			fs.PrintDefaults()
+			fmt.Fprint(out, `
+TaskSpec JSON schema (--spec):
+  Top-level formats:
+    - []TaskSpec array
+    - {"cwd", "telemetry_cwd", "timeout_seconds", "tasks": [...]} object
+
+  Task fields:
+    id               optional string task identifier
+    role             required string (e.g. gentle-ai-worker, gentle-ai-verify, review-risk)
+    cwd              optional string workspace dir (falls back to object cwd / --cwd / pwd)
+    telemetry_cwd    optional string repo root for telemetry
+    prompt           inline prompt text (or use prompt_file)
+    prompt_file      path to prompt file
+    surfaces         required for writers: []string globs (aliases: allowed_surfaces, allowed_edit_surfaces)
+    model            optional model override
+    effort           optional effort override
+    json_schema      optional JSON schema string or file path
+    timeout_seconds  optional int >= 0 (default 600)
+    scratch          optional bool (gentle-ai-verify only)
+    keep_scratch     optional bool (preserve verifier scratch dir)
+
+  Example:
+    {
+      "cwd": "/path/to/repo",
+      "timeout_seconds": 600,
+      "tasks": [
+        {
+          "id": "t1",
+          "role": "gentle-ai-worker",
+          "surfaces": ["src/auth/**"],
+          "prompt": "Spec: odd/tasks/feature.md, T1\nImplement auth."
+        }
+      ]
+    }
+`)
+		}
 		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
 			return err
 		}

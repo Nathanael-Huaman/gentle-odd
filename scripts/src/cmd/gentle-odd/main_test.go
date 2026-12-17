@@ -199,7 +199,22 @@ func TestRun_AgentHelpDocumentsNewFlags(t *testing.T) {
 		{
 			name: "agent_run_parallel_help",
 			args: []string{"agent", "run-parallel", "--help"},
-			want: []string{"--spec", "--cwd", "--telemetry-cwd", "--timeout", "--concurrency"},
+			want: []string{
+				"--spec", "--cwd", "--telemetry-cwd", "--timeout", "--concurrency",
+				"TaskSpec JSON schema",
+				"[]TaskSpec",
+				"tasks",
+				"prompt_file",
+				"surfaces",
+				"allowed_surfaces",
+				"allowed_edit_surfaces",
+				"json_schema",
+				"timeout_seconds",
+				"scratch",
+				"keep_scratch",
+				`"surfaces"`,
+				`"tasks"`,
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

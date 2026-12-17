@@ -3192,5 +3192,337 @@ func TestExtractTarSafelyHardlinksSymlinkOverwriteAndUnsupportedTypes_R3003(t *t
 	})
 }
 
+func TestVerifierScratchNodeModulesLinkingAndCacheIsolation(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearRunnerChildAndOutputEnv(t)
+
+	eval := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(r)
+		}
+		return filepath.Clean(p)
+	}
+
+	repoDir := committedWorkspace(t)
+	// Add tracked directories up to depth 4, plus tracked node_modules and skipped build dir.
+	trackedFiles := map[string]string{
+		"package.json":                  `{"name":"root"}`,
+		"frontend/package.json":         `{"name":"frontend"}`,
+		"packages/ui/package.json":      `{"name":"ui"}`,
+		"apps/web/sub/package.json":     `{"name":"sub"}`,
+		"a/b/c/d/package.json":          `{"name":"deep"}`,
+		"tracked_nm/node_modules/keep":  "head-keep\n",
+		"dist/keep.txt":                 "dist-tracked\n",
+		"escaped_parent/keep.txt":       "parent-tracked\n",
+		"file_nm/keep.txt":              "file-tracked\n",
+	}
+	for rel, content := range trackedFiles {
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{
+		{"add", "."},
+		{"commit", "-m", "add workspace packages"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+
+	// Create untracked real node_modules at depths 0, 1, 2, 3, 4, plus inside dist/.
+	untrackedNM := map[string]string{
+		"node_modules/root-pkg/index.js":         "root-sentinel",
+		"frontend/node_modules/fe-pkg/index.js":  "fe-sentinel",
+		"packages/ui/node_modules/ui-pkg/index.js": "ui-sentinel",
+		"apps/web/sub/node_modules/sub-pkg/index.js": "sub-sentinel",
+		"a/b/c/d/node_modules/deep-pkg/index.js": "deep-sentinel",
+		"dist/node_modules/dist-pkg/index.js":    "dist-sentinel",
+	}
+	for rel, content := range untrackedNM {
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Replace tracked_nm/node_modules/keep on disk with extra untracked marker to prove HEAD is preserved.
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked_nm", "node_modules", "extra.txt"), []byte("untracked"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Create a regular file named node_modules in file_nm/ (not a directory -> must be skipped).
+	if err := os.WriteFile(filepath.Join(repoDir, "file_nm", "node_modules"), []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Replace working-tree escaped_parent with a symlink pointing outside repoDir.
+	outsideDir := eval(t.TempDir())
+	if err := os.MkdirAll(filepath.Join(outsideDir, "node_modules", "evil-pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "node_modules", "evil-pkg", "index.js"), []byte("evil"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(repoDir, "escaped_parent")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repoDir, "escaped_parent")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host cache env vars must be overridden inside verifier scratch.
+	t.Setenv("XDG_CACHE_HOME", "/host/xdg-cache")
+	t.Setenv("npm_config_cache", "/host/npm-cache")
+	t.Setenv("PNPM_HOME", "/host/pnpm-home")
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-verify-nm.sh")
+	script := `#!/bin/sh
+PWD_REAL=$(pwd -P)
+ROOT_NM=$(cat node_modules/root-pkg/index.js 2>/dev/null || echo missing)
+FE_NM=$(cat frontend/node_modules/fe-pkg/index.js 2>/dev/null || echo missing)
+UI_NM=$(cat packages/ui/node_modules/ui-pkg/index.js 2>/dev/null || echo missing)
+SUB_NM=$(cat apps/web/sub/node_modules/sub-pkg/index.js 2>/dev/null || echo missing)
+DEEP_NM="absent"
+if [ -e a/b/c/d/node_modules ]; then DEEP_NM="present"; fi
+DIST_NM="absent"
+if [ -e dist/node_modules ]; then DIST_NM="present"; fi
+ESC_NM="absent"
+if [ -e escaped_parent/node_modules ]; then ESC_NM="present"; fi
+FILE_NM="absent"
+if [ -e file_nm/node_modules ]; then FILE_NM="present"; fi
+TRACKED_KEEP=$(cat tracked_nm/node_modules/keep 2>/dev/null || echo missing)
+TRACKED_LINK="no"
+if [ -L tracked_nm/node_modules ]; then TRACKED_LINK="yes"; fi
+CACHE_DIR_OK="no"
+if [ -d "$PWD_REAL/.gentle-odd-cache" ]; then CACHE_DIR_OK="yes"; fi
+printf '{"status":"SUCCESS","response":"pwd=%s|root=%s|fe=%s|ui=%s|sub=%s|deep=%s|dist=%s|esc=%s|filenm=%s|tkeep=%s|tlink=%s|cdir=%s|xdg=%s|npm=%s|pnpm=%s"}\n' \
+  "$PWD_REAL" "$ROOT_NM" "$FE_NM" "$UI_NM" "$SUB_NM" "$DEEP_NM" "$DIST_NM" "$ESC_NM" "$FILE_NM" "$TRACKED_KEEP" "$TRACKED_LINK" "$CACHE_DIR_OK" \
+  "$XDG_CACHE_HOME" "$npm_config_cache" "$PNPM_HOME"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "v-nm",
+		Role:   "gentle-ai-verify",
+		Cwd:    repoDir,
+		Prompt: "Risk: item 2 (verify)\nprobe node_modules",
+	})
+	if err != nil {
+		t.Fatalf("RunTask failed: %v res=%+v", err, res)
+	}
+	if res.ScratchDir == "" {
+		t.Fatalf("expected non-empty ScratchDir")
+	}
+	if _, statErr := os.Stat(res.ScratchDir); !os.IsNotExist(statErr) {
+		t.Fatalf("scratchDir %q must be removed on cleanup, stat err=%v", res.ScratchDir, statErr)
+	}
+
+	scratchCache := filepath.Join(eval(res.ScratchDir), ".gentle-odd-cache")
+	for _, want := range []string{
+		"root=root-sentinel",
+		"fe=fe-sentinel",
+		"ui=ui-sentinel",
+		"sub=sub-sentinel",
+		"deep=absent",
+		"dist=absent",
+		"esc=absent",
+		"filenm=absent",
+		"tkeep=head-keep",
+		"tlink=no",
+		"cdir=yes",
+		"xdg=" + scratchCache,
+		"npm=" + filepath.Join(scratchCache, "npm"),
+		"pnpm=" + filepath.Join(scratchCache, "pnpm"),
+	} {
+		if !strings.Contains(res.Output, want) {
+			t.Errorf("output missing %q:\n%s", want, res.Output)
+		}
+	}
+
+	// Verify cleanup did NOT delete or mutate origRepoRoot's node_modules files.
+	for rel, wantContent := range untrackedNM {
+		got, rerr := os.ReadFile(filepath.Join(repoDir, filepath.FromSlash(rel)))
+		if rerr != nil || string(got) != wantContent {
+			t.Fatalf("origRepoRoot %s was mutated or deleted after scratch cleanup: err=%v got=%q want=%q", rel, rerr, got, wantContent)
+		}
+	}
+
+	// Untrusted symlink frontend/node_modules -> outsideDir in origRepoRoot must be skipped fail-safe.
+	symRepo := committedWorkspace(t)
+	if err := os.MkdirAll(filepath.Join(symRepo, "frontend"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symRepo, "frontend", "package.json"), []byte(`{"name":"fe"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "frontend/package.json"},
+		{"commit", "-m", "add frontend"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = symRepo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "node_modules"), filepath.Join(symRepo, "frontend", "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	scratchDir, _, cleanup, err := prepareVerifierScratch(context.Background(), symRepo, TaskSpec{
+		Role:   "gentle-ai-verify",
+		Cwd:    symRepo,
+		Prompt: "Risk: item 2\nprobe",
+	})
+	if err != nil {
+		t.Fatalf("prepareVerifierScratch failed: %v", err)
+	}
+	defer cleanup()
+	if _, lerr := os.Lstat(filepath.Join(scratchDir, "frontend", "node_modules")); !os.IsNotExist(lerr) {
+		t.Fatalf("untrusted symlink frontend/node_modules in origRepoRoot must NOT be linked, lstat err=%v", lerr)
+	}
+
+	// Verify .gentle-odd-cache is created with 0700 mode when KeepScratch preserves scratchDir.
+	resKeep, err := RunTask(context.Background(), TaskSpec{
+		ID:          "v-nm-keep",
+		Role:        "gentle-ai-verify",
+		Cwd:         symRepo,
+		KeepScratch: true,
+		Prompt:      "Risk: item 2 (verify)\ncheck cache mode",
+	})
+	if err != nil {
+		t.Fatalf("RunTask KeepScratch failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(resKeep.ScratchDir) })
+	cacheInfo, err := os.Stat(filepath.Join(resKeep.ScratchDir, ".gentle-odd-cache"))
+	if err != nil {
+		t.Fatalf("stat .gentle-odd-cache: %v", err)
+	}
+	if cacheInfo.Mode().Perm() != 0o700 {
+		t.Fatalf(".gentle-odd-cache mode = %o, want 0700", cacheInfo.Mode().Perm())
+	}
+}
+
+func TestTaskSpecSurfaceAliasesAndConflictRejection(t *testing.T) {
+	dir := organicWorkspace(t, "")
+
+	aliasCases := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "surfaces",
+			raw:  `{"role":"gentle-ai-worker","surfaces":["src/a/**"]}`,
+			want: []string{"src/a/**"},
+		},
+		{
+			name: "allowed_surfaces",
+			raw:  `{"role":"gentle-ai-worker","allowed_surfaces":["src/b/**"]}`,
+			want: []string{"src/b/**"},
+		},
+		{
+			name: "allowed_edit_surfaces",
+			raw:  `{"role":"gentle-ai-worker","allowed_edit_surfaces":["src/c/**"]}`,
+			want: []string{"src/c/**"},
+		},
+		{
+			name: "allowedSurfaces",
+			raw:  `{"role":"gentle-ai-worker","allowedSurfaces":["src/d/**"]}`,
+			want: []string{"src/d/**"},
+		},
+		{
+			name: "allowedEditSurfaces",
+			raw:  `{"role":"gentle-ai-worker","allowedEditSurfaces":["src/e/**"]}`,
+			want: []string{"src/e/**"},
+		},
+		{
+			name: "empty surfaces with non-empty alias",
+			raw:  `{"role":"gentle-ai-worker","surfaces":[],"allowed_surfaces":["src/f/**"]}`,
+			want: []string{"src/f/**"},
+		},
+		{
+			name: "non-empty surfaces with empty alias",
+			raw:  `{"role":"gentle-ai-worker","surfaces":["src/g/**"],"allowed_edit_surfaces":[]}`,
+			want: []string{"src/g/**"},
+		},
+	}
+	for _, tc := range aliasCases {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			var spec TaskSpec
+			if err := json.Unmarshal([]byte(tc.raw), &spec); err != nil {
+				t.Fatalf("Unmarshal failed: %v", err)
+			}
+			if !slices.Equal(spec.Surfaces, tc.want) {
+				t.Fatalf("Surfaces = %v, want %v", spec.Surfaces, tc.want)
+			}
+		})
+	}
+
+	conflictCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "surfaces and allowed_surfaces",
+			raw:  `{"role":"gentle-ai-worker","surfaces":["a/**"],"allowed_surfaces":["b/**"]}`,
+		},
+		{
+			name: "surfaces and allowed_edit_surfaces",
+			raw:  `{"role":"gentle-ai-worker","surfaces":["a/**"],"allowed_edit_surfaces":["b/**"]}`,
+		},
+		{
+			name: "allowed_surfaces and allowedSurfaces",
+			raw:  `{"role":"gentle-ai-worker","allowed_surfaces":["a/**"],"allowedSurfaces":["b/**"]}`,
+		},
+		{
+			name: "allowed_edit_surfaces and allowedEditSurfaces",
+			raw:  `{"role":"gentle-ai-worker","allowed_edit_surfaces":["a/**"],"allowedEditSurfaces":["b/**"]}`,
+		},
+	}
+	for _, tc := range conflictCases {
+		t.Run("conflict/"+tc.name, func(t *testing.T) {
+			var spec TaskSpec
+			err := json.Unmarshal([]byte(tc.raw), &spec)
+			if err == nil || !strings.Contains(err.Error(), "conflicting surface fields") {
+				t.Fatalf("expected conflicting surface fields error, got err=%v spec=%+v", err, spec)
+			}
+		})
+	}
+
+	// ValidateParallelSpecs accepts disjoint writers parsed via allowed_surfaces and rejects overlapping ones.
+	disjointSpecs, err := parseParallelSpecData([]byte(`[
+		{"id":"w1","role":"gentle-ai-worker","cwd":"`+dir+`","allowed_surfaces":["src/auth/**"],"prompt":"work 1"},
+		{"id":"w2","role":"gentle-ai-worker","cwd":"`+dir+`","allowedEditSurfaces":["src/billing/**"],"prompt":"work 2"}
+	]`), ParallelDefaults{})
+	if err != nil {
+		t.Fatalf("parseParallelSpecData failed: %v", err)
+	}
+	if err := ValidateParallelSpecs(disjointSpecs); err != nil {
+		t.Fatalf("ValidateParallelSpecs disjoint aliases failed: %v", err)
+	}
+
+	overlapSpecs, err := parseParallelSpecData([]byte(`[
+		{"id":"w1","role":"gentle-ai-worker","cwd":"`+dir+`","allowed_surfaces":["src/auth/**"],"prompt":"work 1"},
+		{"id":"w2","role":"gentle-ai-worker","cwd":"`+dir+`","allowed_edit_surfaces":["src/auth/login.go"],"prompt":"work 2"}
+	]`), ParallelDefaults{})
+	if err != nil {
+		t.Fatalf("parseParallelSpecData overlap setup failed: %v", err)
+	}
+	if err := ValidateParallelSpecs(overlapSpecs); err == nil {
+		t.Fatalf("ValidateParallelSpecs must reject overlapping writers parsed via aliases")
+	}
+}
+
 
 
