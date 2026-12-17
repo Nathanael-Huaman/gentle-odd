@@ -182,3 +182,59 @@ func TestRun_SidebarHelpDocumentsFlagsAndHotkeys(t *testing.T) {
 		}
 	}
 }
+
+func TestRun_AgentHelpDocumentsNewFlags(t *testing.T) {
+	origStdout := os.Stdout
+	origStderr := os.Stderr
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "agent_run_help",
+			args: []string{"agent", "run", "--help"},
+			want: []string{"--scratch", "--keep-scratch", "--telemetry-cwd", "--timeout"},
+		},
+		{
+			name: "agent_run_parallel_help",
+			args: []string{"agent", "run-parallel", "--help"},
+			want: []string{"--spec", "--cwd", "--telemetry-cwd", "--timeout", "--concurrency"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outR, outW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			errR, errW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stdout = outW
+			os.Stderr = errW
+			var runStderr bytes.Buffer
+			code := run(tc.args, &runStderr)
+			_ = outW.Close()
+			_ = errW.Close()
+			os.Stdout = origStdout
+			os.Stderr = origStderr
+
+			outB, _ := io.ReadAll(outR)
+			errB, _ := io.ReadAll(errR)
+			_ = outR.Close()
+			_ = errR.Close()
+
+			if code != 0 {
+				t.Fatalf("%v exit code = %d, want 0 (stderr=%q)", tc.args, code, runStderr.String())
+			}
+			helpText := string(outB) + string(errB)
+			for _, w := range tc.want {
+				if !strings.Contains(helpText, strings.TrimPrefix(w, "--")) {
+					t.Errorf("%v help missing %q:\n%s", tc.args, w, helpText)
+				}
+			}
+		})
+	}
+}
+

@@ -1,14 +1,18 @@
 package runner
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -34,6 +38,9 @@ const (
 	EnvAllowedSurfaces = "GENTLE_ODD_ALLOWED_SURFACES"
 	EnvDepth           = "GENTLE_ODD_DEPTH"
 	EnvAgyBin          = "GENTLE_ODD_AGY_BIN"
+
+	DefaultTimeoutSec = 600
+	DefaultTimeout    = DefaultTimeoutSec * time.Second
 )
 
 var (
@@ -54,21 +61,38 @@ var (
 )
 
 // TaskSpec describes one bounded child invocation.
-// Supports both camelCase (telemetryCwd, promptFile, jsonSchema, timeoutSeconds) and
-// snake_case (telemetry_cwd, prompt_file, json_schema, timeout_seconds) keys in JSON specs.
+// Supports both camelCase (telemetryCwd, promptFile, jsonSchema, timeoutSeconds, isolateScratch, keepScratch) and
+// snake_case (telemetry_cwd, prompt_file, json_schema, timeout_seconds, isolate_scratch, keep_scratch) keys in JSON specs.
 type TaskSpec struct {
-	ID           string        `json:"id,omitempty"`
-	Role         string        `json:"role"`
-	Cwd          string        `json:"cwd,omitempty"`
-	TelemetryCwd string        `json:"telemetry_cwd,omitempty"`
-	Prompt       string        `json:"prompt,omitempty"`
-	PromptFile   string        `json:"promptFile,omitempty"`
-	Model        string        `json:"model,omitempty"`
-	Effort       string        `json:"effort,omitempty"`
-	Surfaces     []string      `json:"surfaces,omitempty"`
-	JSONSchema   string        `json:"jsonSchema,omitempty"`
-	Timeout      time.Duration `json:"-"`
-	TimeoutSec   int           `json:"timeoutSeconds,omitempty"`
+	ID             string        `json:"id,omitempty"`
+	Role           string        `json:"role"`
+	Cwd            string        `json:"cwd,omitempty"`
+	TelemetryCwd   string        `json:"telemetry_cwd,omitempty"`
+	Prompt         string        `json:"prompt,omitempty"`
+	PromptFile     string        `json:"promptFile,omitempty"`
+	Model          string        `json:"model,omitempty"`
+	Effort         string        `json:"effort,omitempty"`
+	Surfaces       []string      `json:"surfaces,omitempty"`
+	JSONSchema     string        `json:"jsonSchema,omitempty"`
+	Timeout        time.Duration `json:"-"`
+	TimeoutSec     int           `json:"timeoutSeconds,omitempty"`
+	IsolateScratch bool          `json:"isolate_scratch,omitempty"`
+	KeepScratch    bool          `json:"keep_scratch,omitempty"`
+}
+
+// ParallelDefaults supplies CLI-level fallback defaults for `agent run-parallel`.
+type ParallelDefaults struct {
+	Cwd          string
+	TelemetryCwd string
+	TimeoutSec   int
+}
+
+// ParallelSpecFile describes the object spec format supported by `agent run-parallel --spec`.
+type ParallelSpecFile struct {
+	Cwd          string     `json:"cwd,omitempty"`
+	TelemetryCwd string     `json:"telemetry_cwd,omitempty"`
+	TimeoutSec   int        `json:"timeout_seconds,omitempty"`
+	Tasks        []TaskSpec `json:"tasks"`
 }
 
 func expandHomePath(p string) string {
@@ -86,10 +110,13 @@ func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 	type Alias TaskSpec
 	var raw struct {
 		Alias
-		TelemetryCwdCamel string `json:"telemetryCwd,omitempty"`
-		PromptFileSnake   string `json:"prompt_file,omitempty"`
-		JSONSchemaSnake   string `json:"json_schema,omitempty"`
-		TimeoutSecSnake   int    `json:"timeout_seconds,omitempty"`
+		TelemetryCwdCamel   string `json:"telemetryCwd,omitempty"`
+		PromptFileSnake     string `json:"prompt_file,omitempty"`
+		JSONSchemaSnake     string `json:"json_schema,omitempty"`
+		TimeoutSecSnake     int    `json:"timeout_seconds,omitempty"`
+		IsolateScratchCamel bool   `json:"isolateScratch,omitempty"`
+		Scratch             bool   `json:"scratch,omitempty"`
+		KeepScratchCamel    bool   `json:"keepScratch,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -106,6 +133,15 @@ func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 	}
 	if t.TimeoutSec == 0 && raw.TimeoutSecSnake > 0 {
 		t.TimeoutSec = raw.TimeoutSecSnake
+	}
+	if !t.IsolateScratch && (raw.IsolateScratchCamel || raw.Scratch) {
+		t.IsolateScratch = true
+	}
+	if !t.KeepScratch && raw.KeepScratchCamel {
+		t.KeepScratch = true
+	}
+	if strings.TrimSpace(t.Cwd) != "" {
+		t.Cwd = expandHomePath(t.Cwd)
 	}
 	t.TelemetryCwd = expandHomePath(t.TelemetryCwd)
 	t.PromptFile = expandHomePath(t.PromptFile)
@@ -136,6 +172,7 @@ type RunResult struct {
 	Error          string         `json:"error,omitempty"`
 	DeniedActions  []DeniedAction `json:"deniedActions,omitempty"`
 	AllowedSurface []string       `json:"allowedSurfaces,omitempty"`
+	ScratchDir     string         `json:"scratch_dir,omitempty"`
 }
 
 type stringList []string
@@ -457,6 +494,309 @@ func stripEnvPrefixes(environ []string, keys ...string) []string {
 	return out
 }
 
+// resolveJSONSchemaArg validates spec.JSONSchema before spawning any child.
+// Inline schemas (starting with `{`) are validated with json.Valid.
+// Path-like schemas are resolved (expanding ~/ and relative to cwd) and checked
+// to exist as a non-directory file.
+func resolveJSONSchemaArg(cwd, rawSchema string) (string, error) {
+	trimmed := strings.TrimSpace(rawSchema)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		if !json.Valid([]byte(trimmed)) {
+			return "", fmt.Errorf("invalid inline json_schema: malformed JSON")
+		}
+		return trimmed, nil
+	}
+	expanded := expandHomePath(trimmed)
+	resolved := expanded
+	if !filepath.IsAbs(resolved) && strings.TrimSpace(cwd) != "" {
+		resolved = filepath.Join(cwd, resolved)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("json_schema file %q not accessible: %w", rawSchema, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("json_schema path %q is a directory, expected a JSON schema file", rawSchema)
+	}
+	return resolved, nil
+}
+
+func hasDisjointExternalRepoRoot(origCwd string, spec TaskSpec) bool {
+	if !guard.IsTempSubdir(origCwd) {
+		return false
+	}
+	for _, candidate := range []string{spec.TelemetryCwd, os.Getenv(EnvTelemetryCwd), os.Getenv(EnvRepoRoot)} {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		resolved := resolveDirOrGitTop(candidate)
+		if resolved == "" {
+			continue
+		}
+		if !isPathInsideOrEqual(resolved, origCwd) && !isPathInsideOrEqual(origCwd, resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateSafeTarRelPath(raw string, allowRootDot bool) (string, error) {
+	if raw == "" || strings.ContainsRune(raw, '\x00') || strings.ContainsRune(raw, '\\') {
+		return "", fmt.Errorf("invalid tar entry path %q", raw)
+	}
+	if strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("absolute tar entry path %q is forbidden", raw)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("path traversal tar entry %q is forbidden", raw)
+		}
+	}
+	trimmed := strings.TrimSuffix(raw, "/")
+	if trimmed == "" {
+		if allowRootDot {
+			return ".", nil
+		}
+		return "", fmt.Errorf("empty tar entry path %q", raw)
+	}
+	cleanRel := path.Clean(trimmed)
+	if cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || path.IsAbs(cleanRel) {
+		return "", fmt.Errorf("unsafe tar entry path %q", raw)
+	}
+	if cleanRel == "." && !allowRootDot {
+		return "", fmt.Errorf("non-directory tar entry at root %q is forbidden", raw)
+	}
+	return cleanRel, nil
+}
+
+func ensureSafeParentDirs(destRoot, targetPath string) error {
+	rel, err := filepath.Rel(destRoot, filepath.Dir(targetPath))
+	if err != nil {
+		return err
+	}
+	if rel == "." {
+		return nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("path %q escapes scratch root %q", targetPath, destRoot)
+	}
+	cur := destRoot
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, lerr := os.Lstat(cur)
+		if lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to traverse symlink directory %q", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("parent path %q is not a directory", cur)
+			}
+			continue
+		}
+		if !os.IsNotExist(lerr) {
+			return lerr
+		}
+		if mkErr := os.Mkdir(cur, 0o755); mkErr != nil {
+			return mkErr
+		}
+	}
+	return nil
+}
+
+// extractTarSafely extracts a tar stream into destDir without relying on external tar,
+// failing closed on path traversal, absolute paths, symlink escapes, or traversing symlinks.
+func extractTarSafely(r io.Reader, destDir string) error {
+	destRoot, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	if eval, err := filepath.EvalSymlinks(destRoot); err == nil {
+		destRoot = eval
+	}
+	destRoot = filepath.Clean(destRoot)
+
+	tr := tar.NewReader(r)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
+		cleanRel, err := validateSafeTarRelPath(hdr.Name, hdr.Typeflag == tar.TypeDir)
+		if err != nil {
+			return err
+		}
+		if cleanRel == "." {
+			continue
+		}
+		targetPath := filepath.Join(destRoot, filepath.FromSlash(cleanRel))
+		relToRoot, err := filepath.Rel(destRoot, targetPath)
+		if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relToRoot) {
+			return fmt.Errorf("tar entry %q escapes scratch root", hdr.Name)
+		}
+
+		if err := ensureSafeParentDirs(destRoot, targetPath); err != nil {
+			return err
+		}
+		if existing, lerr := os.Lstat(targetPath); lerr == nil && existing.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %q", cleanRel)
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if info, lerr := os.Lstat(targetPath); lerr == nil {
+				if !info.IsDir() {
+					return fmt.Errorf("existing non-directory at %q blocks directory entry", cleanRel)
+				}
+				continue
+			} else if !os.IsNotExist(lerr) {
+				return lerr
+			}
+			mode := (fs.FileMode(hdr.Mode) & 0o777) | 0o700
+			if err := os.Mkdir(targetPath, mode); err != nil {
+				return err
+			}
+
+		case tar.TypeReg, tar.TypeRegA:
+			mode := fs.FileMode(hdr.Mode) & 0o777
+			if mode == 0 {
+				mode = 0o644
+			}
+			mode |= 0o600
+			f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(f, tr)
+			closeErr := f.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+
+		case tar.TypeSymlink:
+			link := hdr.Linkname
+			if link == "" || strings.ContainsRune(link, '\x00') || strings.ContainsRune(link, '\\') ||
+				strings.HasPrefix(link, "/") || filepath.IsAbs(link) {
+				return fmt.Errorf("unsafe symlink target %q for %q", link, cleanRel)
+			}
+			resolved := path.Clean(path.Join(path.Dir(cleanRel), link))
+			if resolved == ".." || strings.HasPrefix(resolved, "../") || path.IsAbs(resolved) {
+				return fmt.Errorf("symlink %q -> %q escapes scratch root", cleanRel, link)
+			}
+			if err := os.Symlink(link, targetPath); err != nil {
+				return err
+			}
+
+		case tar.TypeLink:
+			cleanLink, err := validateSafeTarRelPath(hdr.Linkname, false)
+			if err != nil {
+				return fmt.Errorf("unsafe hardlink target %q: %w", hdr.Linkname, err)
+			}
+			linkTarget := filepath.Join(destRoot, filepath.FromSlash(cleanLink))
+			if err := ensureSafeParentDirs(destRoot, linkTarget); err != nil {
+				return err
+			}
+			info, lerr := os.Lstat(linkTarget)
+			if lerr != nil || !info.Mode().IsRegular() {
+				return fmt.Errorf("hardlink target %q is missing or not a regular file", cleanLink)
+			}
+			if err := os.Link(linkTarget, targetPath); err != nil {
+				return err
+			}
+
+		default:
+			return fmt.Errorf("unsupported tar entry type %q for %q", hdr.Typeflag, hdr.Name)
+		}
+	}
+	return nil
+}
+
+func populateScratchFromGitHead(ctx context.Context, origRepoRoot, scratchDir string) error {
+	cmd := exec.CommandContext(ctx, "git", "-C", origRepoRoot, "archive", "--format=tar", "HEAD")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	extractErr := extractTarSafely(stdout, scratchDir)
+	waitErr := cmd.Wait()
+	if extractErr != nil {
+		return fmt.Errorf("extract git archive HEAD from %q: %w", origRepoRoot, extractErr)
+	}
+	if waitErr != nil {
+		return fmt.Errorf("git archive HEAD in %q failed: %w (%s)", origRepoRoot, waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func prepareVerifierScratch(ctx context.Context, origCwd string, spec TaskSpec) (string, string, func(), error) {
+	if spec.IsolateScratch && spec.Role != "gentle-ai-verify" {
+		return "", "", nil, fmt.Errorf("--scratch / isolate_scratch is only supported for role gentle-ai-verify")
+	}
+	if spec.Role != "gentle-ai-verify" {
+		return "", "", nil, nil
+	}
+	top, topErr := gitutil.RunGit(origCwd, "rev-parse", "--show-toplevel")
+	top = strings.TrimSpace(top)
+	hasHead := false
+	if topErr == nil && top != "" {
+		if _, headErr := gitutil.RunGit(top, "rev-parse", "--verify", "HEAD"); headErr == nil {
+			hasHead = true
+		}
+	}
+	if spec.IsolateScratch {
+		if topErr != nil || top == "" {
+			return "", "", nil, fmt.Errorf("--scratch requires a git repository working directory (got %q): %v", origCwd, topErr)
+		}
+		if !hasHead {
+			return "", "", nil, fmt.Errorf("--scratch requires a valid HEAD commit in %q", top)
+		}
+	} else {
+		if topErr != nil || top == "" || !hasHead {
+			return "", "", nil, nil
+		}
+		if !isPathInsideOrEqual(top, origCwd) || hasDisjointExternalRepoRoot(origCwd, spec) {
+			return "", "", nil, nil
+		}
+	}
+
+	rawScratch, err := os.MkdirTemp("", "gentle-odd-verify-*")
+	if err != nil {
+		return "", "", nil, fmt.Errorf("create verifier scratch dir: %w", err)
+	}
+	scratchDir := rawScratch
+	if eval, err := filepath.EvalSymlinks(rawScratch); err == nil {
+		scratchDir = eval
+	}
+	if err := populateScratchFromGitHead(ctx, top, scratchDir); err != nil {
+		_ = os.RemoveAll(scratchDir)
+		return "", "", nil, err
+	}
+	cleanup := func() {}
+	if !spec.KeepScratch {
+		cleanup = func() { _ = os.RemoveAll(scratchDir) }
+	}
+	return scratchDir, top, cleanup, nil
+}
+
 // RunTask executes a single bounded child agent with fallback chain support.
 func RunTask(ctx context.Context, spec TaskSpec) (RunResult, error) {
 	return runTask(ctx, spec, false)
@@ -478,13 +818,21 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		err := fmt.Errorf("prompt is required")
 		return RunResult{ID: spec.ID, Role: spec.Role, ExitCode: 1, Error: err.Error()}, err
 	}
-	cwd := strings.TrimSpace(spec.Cwd)
+	cwd := expandHomePath(strings.TrimSpace(spec.Cwd))
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
 	absCwd, err := filepath.Abs(cwd)
 	if err == nil {
 		cwd = absCwd
+	}
+
+	resolvedSchema, err := resolveJSONSchemaArg(cwd, spec.JSONSchema)
+	if err != nil {
+		return RunResult{ID: spec.ID, Role: spec.Role, ExitCode: 1, Error: err.Error()}, err
+	}
+	if resolvedSchema != "" {
+		spec.JSONSchema = resolvedSchema
 	}
 
 	if err := checkOrganicAdmission(cwd, spec, parallelBatch); err != nil {
@@ -516,7 +864,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		if spec.TimeoutSec > 0 {
 			timeout = time.Duration(spec.TimeoutSec) * time.Second
 		} else {
-			timeout = 10 * time.Minute
+			timeout = DefaultTimeout
 		}
 	}
 
@@ -526,22 +874,6 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			surfacesJSON = string(b)
 		}
 	}
-
-	repoRootEnv := cwd
-	if spec.Role == "gentle-ai-verify" {
-		repoRootEnv = resolveVerifierRepoRoot(cwd)
-	}
-	childEnv := append(stripEnvPrefixes(os.Environ(),
-		telemetry.EnvSessionScope,
-		telemetry.EnvAntigravityConversationID,
-		"ANTIGRAVITY_ROOT_CONVERSATION_ID",
-	),
-		EnvChild+"=1",
-		EnvRole+"="+spec.Role,
-		EnvRepoRoot+"="+repoRootEnv,
-		EnvAllowedSurfaces+"="+surfacesJSON,
-		EnvDepth+"="+strconv.Itoa(currentDepth()+1),
-	)
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return RunResult{
@@ -555,7 +887,48 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		}, ctxErr
 	}
 
-	telemetryRoot := resolveTelemetryRepoRoot(cwd, spec.TelemetryCwd, repoRootEnv)
+	scratchDir, origRepoRoot, cleanupScratch, err := prepareVerifierScratch(ctx, cwd, spec)
+	if err != nil {
+		return RunResult{
+			ID:             spec.ID,
+			Role:           spec.Role,
+			Model:          resolved.Model,
+			Effort:         resolved.Effort,
+			ExitCode:       1,
+			Error:          err.Error(),
+			AllowedSurface: validatedSurfaces,
+		}, err
+	}
+	if cleanupScratch != nil {
+		defer cleanupScratch()
+	}
+	cmdCwd := cwd
+	if scratchDir != "" {
+		cmdCwd = scratchDir
+		spec.Cwd = scratchDir
+	}
+
+	repoRootEnv := cmdCwd
+	if spec.Role == "gentle-ai-verify" {
+		if origRepoRoot != "" {
+			repoRootEnv = origRepoRoot
+		} else {
+			repoRootEnv = resolveVerifierRepoRoot(cmdCwd)
+		}
+	}
+	childEnv := append(stripEnvPrefixes(os.Environ(),
+		telemetry.EnvSessionScope,
+		telemetry.EnvAntigravityConversationID,
+		"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+	),
+		EnvChild+"=1",
+		EnvRole+"="+spec.Role,
+		EnvRepoRoot+"="+repoRootEnv,
+		EnvAllowedSurfaces+"="+surfacesJSON,
+		EnvDepth+"="+strconv.Itoa(currentDepth()+1),
+	)
+
+	telemetryRoot := resolveTelemetryRepoRoot(cmdCwd, spec.TelemetryCwd, repoRootEnv)
 	sessionID := telemetry.ActiveSessionIDFromEnv()
 	if scopeID := telemetry.ActiveScopeIDFromEnv(); scopeID != "" && sessionID != "" {
 		_ = telemetry.BindScope(scopeID, telemetryRoot, sessionID)
@@ -589,6 +962,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 					ExitCode:       1,
 					Error:          ctxErr.Error(),
 					AllowedSurface: validatedSurfaces,
+					ScratchDir:     scratchDir,
 				}
 			}
 			finishTelemetry(lastResult, lastRawOutput, ctxErr)
@@ -599,7 +973,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 
 		runCtx, cancel := context.WithTimeout(ctx, timeout)
 		cmd := exec.CommandContext(runCtx, AgyBinary(), args...)
-		cmd.Dir = cwd
+		cmd.Dir = cmdCwd
 		cmd.Env = childEnv
 
 		var stdout, stderr bytes.Buffer
@@ -636,6 +1010,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			Stderr:         strings.TrimSpace(stderr.String()),
 			Error:          errMsg,
 			AllowedSurface: validatedSurfaces,
+			ScratchDir:     scratchDir,
 		}
 		parsed := parseAgyOutput(rawOutput)
 		if len(parsed.DeniedActions) > 0 {
@@ -789,21 +1164,24 @@ func parallelTaskLabel(idx int, spec TaskSpec) string {
 }
 
 // ValidateParallelSpecs checks preflight invariants before spawning any parallel children,
-// including strict disjointness of Allowed edit surfaces across writer tasks
-// and the organic admission gates (a batch of >=2 disjoint writers is admitted
-// without Spec:; a single writer or a verifier still needs Spec:/Risk:).
+// including strict disjointness of Allowed edit surfaces across writer tasks,
+// preflight JSONSchema validation, and the organic admission gates (a batch of >=2 disjoint
+// writers is admitted without Spec:; a single writer or a verifier still needs Spec:/Risk:).
 func ValidateParallelSpecs(specs []TaskSpec) error {
 	if len(specs) == 0 {
 		return fmt.Errorf("parallel spec list must not be empty")
 	}
 	parallelBatch := countWriters(specs) >= 2
 	for i, s := range specs {
-		cwd := strings.TrimSpace(s.Cwd)
+		cwd := expandHomePath(strings.TrimSpace(s.Cwd))
 		if cwd == "" {
 			cwd, _ = os.Getwd()
 		}
 		if absCwd, err := filepath.Abs(cwd); err == nil {
 			cwd = absCwd
+		}
+		if _, err := resolveJSONSchemaArg(cwd, s.JSONSchema); err != nil {
+			return fmt.Errorf("task %s (%s): %w", parallelTaskLabel(i, s), s.Role, err)
 		}
 		// PromptFile tasks resolve their prompt before the gate, mirroring RunTask.
 		prompt := s.Prompt
@@ -842,6 +1220,116 @@ func ValidateParallelSpecs(specs []TaskSpec) error {
 		}
 	}
 	return nil
+}
+
+func parseParallelSpecData(data []byte, cliDefaults ParallelDefaults) ([]TaskSpec, error) {
+	if cliDefaults.TimeoutSec < 0 {
+		return nil, fmt.Errorf("--timeout must be >= 0")
+	}
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("parse spec file: empty JSON")
+	}
+
+	var specs []TaskSpec
+	var fileSpec ParallelSpecFile
+
+	switch trimmed[0] {
+	case '[':
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&specs); err != nil {
+			return nil, fmt.Errorf("parse spec file: %w", err)
+		}
+		var extra any
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("parse spec file: unexpected trailing JSON data")
+		}
+		if len(specs) == 0 {
+			return nil, fmt.Errorf("parallel spec list must not be empty")
+		}
+
+	case '{':
+		var raw struct {
+			Cwd               string     `json:"cwd"`
+			TelemetryCwd      string     `json:"telemetry_cwd"`
+			TelemetryCwdCamel string     `json:"telemetryCwd"`
+			TimeoutSec        int        `json:"timeout_seconds"`
+			TimeoutSecCamel   int        `json:"timeoutSeconds"`
+			Tasks             []TaskSpec `json:"tasks"`
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("parse spec file: %w", err)
+		}
+		var extra any
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("parse spec file: unexpected trailing JSON data")
+		}
+		if raw.TimeoutSec < 0 || raw.TimeoutSecCamel < 0 {
+			return nil, fmt.Errorf("parse spec file: timeoutSeconds must be >= 0")
+		}
+		fileSpec = ParallelSpecFile{
+			Cwd:          expandHomePath(strings.TrimSpace(raw.Cwd)),
+			TelemetryCwd: expandHomePath(strings.TrimSpace(raw.TelemetryCwd)),
+			TimeoutSec:   raw.TimeoutSec,
+			Tasks:        raw.Tasks,
+		}
+		if fileSpec.TelemetryCwd == "" && strings.TrimSpace(raw.TelemetryCwdCamel) != "" {
+			fileSpec.TelemetryCwd = expandHomePath(strings.TrimSpace(raw.TelemetryCwdCamel))
+		}
+		if fileSpec.TimeoutSec == 0 && raw.TimeoutSecCamel > 0 {
+			fileSpec.TimeoutSec = raw.TimeoutSecCamel
+		}
+		if len(fileSpec.Tasks) == 0 {
+			return nil, fmt.Errorf("parse spec file: tasks must not be empty")
+		}
+		specs = fileSpec.Tasks
+
+	default:
+		return nil, fmt.Errorf("parse spec file: expected JSON array []TaskSpec or object {cwd, tasks}")
+	}
+
+	defaultCwd := fileSpec.Cwd
+	if defaultCwd == "" {
+		defaultCwd = expandHomePath(strings.TrimSpace(cliDefaults.Cwd))
+	}
+	if defaultCwd == "" {
+		defaultCwd, _ = os.Getwd()
+	}
+
+	defaultTelemetryCwd := fileSpec.TelemetryCwd
+	if defaultTelemetryCwd == "" {
+		defaultTelemetryCwd = expandHomePath(strings.TrimSpace(cliDefaults.TelemetryCwd))
+	}
+
+	defaultTimeoutSec := fileSpec.TimeoutSec
+	if defaultTimeoutSec <= 0 {
+		defaultTimeoutSec = cliDefaults.TimeoutSec
+	}
+	if defaultTimeoutSec <= 0 {
+		defaultTimeoutSec = DefaultTimeoutSec
+	}
+
+	for i := range specs {
+		if specs[i].TimeoutSec < 0 {
+			return nil, fmt.Errorf("task %s (%s): timeoutSeconds must be >= 0", parallelTaskLabel(i, specs[i]), specs[i].Role)
+		}
+		if strings.TrimSpace(specs[i].Cwd) == "" {
+			specs[i].Cwd = defaultCwd
+		} else {
+			specs[i].Cwd = expandHomePath(specs[i].Cwd)
+		}
+		if strings.TrimSpace(specs[i].TelemetryCwd) == "" {
+			specs[i].TelemetryCwd = defaultTelemetryCwd
+		} else {
+			specs[i].TelemetryCwd = expandHomePath(specs[i].TelemetryCwd)
+		}
+		if specs[i].Timeout <= 0 && specs[i].TimeoutSec <= 0 {
+			specs[i].TimeoutSec = defaultTimeoutSec
+		}
+	}
+	return specs, nil
 }
 
 // RunParallel executes multiple TaskSpecs concurrently with bounded concurrency.
@@ -933,7 +1421,9 @@ func RunCLI(args []string) error {
 		model := fs.String("model", "", "override model id")
 		effort := fs.String("effort", "", "override effort level")
 		schema := fs.String("json-schema", "", "optional json schema string or file path")
-		timeoutSec := fs.Int("timeout", 600, "timeout in seconds")
+		timeoutSec := fs.Int("timeout", DefaultTimeoutSec, "timeout in seconds")
+		isolateScratch := fs.Bool("scratch", false, "provision an isolated git archive HEAD scratch directory for gentle-ai-verify")
+		keepScratch := fs.Bool("keep-scratch", false, "preserve auto-created verifier scratch directory after exit")
 		var surfaces stringList
 		fs.Var(&surfaces, "surface", "allowed edit surface (repeatable; required for writers)")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
@@ -945,16 +1435,18 @@ func RunCLI(args []string) error {
 			return err
 		}
 		spec := TaskSpec{
-			Role:         *role,
-			Cwd:          *cwd,
-			TelemetryCwd: *telemetryCwd,
-			Prompt:       *prompt,
-			PromptFile:   *promptFile,
-			Model:        *model,
-			Effort:       *effort,
-			Surfaces:     surfaces,
-			JSONSchema:   *schema,
-			TimeoutSec:   *timeoutSec,
+			Role:           *role,
+			Cwd:            *cwd,
+			TelemetryCwd:   *telemetryCwd,
+			Prompt:         *prompt,
+			PromptFile:     *promptFile,
+			Model:          *model,
+			Effort:         *effort,
+			Surfaces:       surfaces,
+			JSONSchema:     *schema,
+			TimeoutSec:     *timeoutSec,
+			IsolateScratch: *isolateScratch,
+			KeepScratch:    *keepScratch,
 		}
 		res, runErr := RunTask(context.Background(), spec)
 		if pretty {
@@ -966,7 +1458,10 @@ func RunCLI(args []string) error {
 
 	case "run-parallel":
 		fs := flag.NewFlagSet("agent run-parallel", flag.ContinueOnError)
-		specPath := fs.String("spec", "", "JSON file with array of task specs")
+		specPath := fs.String("spec", "", "JSON file with task specs array []TaskSpec or {cwd, telemetry_cwd, timeout_seconds, tasks} object")
+		cwd := fs.String("cwd", "", "default workspace directory for tasks omitting cwd")
+		telemetryCwd := fs.String("telemetry-cwd", "", "default repo directory for telemetry when tasks omit telemetry_cwd")
+		timeoutSec := fs.Int("timeout", 0, "default timeout in seconds for tasks omitting timeout (default 600)")
 		maxConc := fs.Int("concurrency", 4, "max concurrent children")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if helped, err := parseFlagSet(fs, rest); helped || err != nil {
@@ -976,16 +1471,23 @@ func RunCLI(args []string) error {
 		if err != nil {
 			return err
 		}
+		if *timeoutSec < 0 {
+			return fmt.Errorf("--timeout must be >= 0")
+		}
 		if strings.TrimSpace(*specPath) == "" {
 			return fmt.Errorf("--spec <json-file> is required")
 		}
-		data, err := os.ReadFile(*specPath)
+		data, err := os.ReadFile(expandHomePath(*specPath))
 		if err != nil {
 			return err
 		}
-		var specs []TaskSpec
-		if err := json.Unmarshal(data, &specs); err != nil {
-			return fmt.Errorf("parse spec file: %w", err)
+		specs, err := parseParallelSpecData(data, ParallelDefaults{
+			Cwd:          *cwd,
+			TelemetryCwd: *telemetryCwd,
+			TimeoutSec:   *timeoutSec,
+		})
+		if err != nil {
+			return err
 		}
 		results, runErr := RunParallel(context.Background(), specs, *maxConc)
 		if pretty {
@@ -1120,6 +1622,9 @@ func printAgentRun(res RunResult) {
 	}
 	if len(res.DeniedActions) > 0 {
 		rows = append(rows, cliout.Row{Label: "Denied", Value: cliout.Style(formatDeniedActions(res.DeniedActions), cliout.Amber, color)})
+	}
+	if res.ScratchDir != "" {
+		rows = append(rows, cliout.Row{Label: "Scratch", Value: cliout.SanitizeText(res.ScratchDir)})
 	}
 	if cleanErr := cliout.SanitizeText(res.Error); cleanErr != "" {
 		rows = append(rows, cliout.Row{Label: "Error", Value: cliout.Style(cleanErr, cliout.Red, color)})

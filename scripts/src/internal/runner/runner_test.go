@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2196,5 +2198,598 @@ func TestRunParallelPreCancelledSkipsTelemetryAndScopeBinding_RES003(t *testing.
 		t.Fatalf("pre-cancelled RunParallel must not bind scope, got %q", got)
 	}
 }
+
+func committedWorkspace(t *testing.T) string {
+	t.Helper()
+	dir := organicWorkspace(t, "")
+	for _, args := range [][]string{
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test User"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("head-version\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "check.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("tracked.txt", filepath.Join(dir, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	addCmd := exec.Command("git", "add", ".")
+	addCmd.Dir = dir
+	if out, err := addCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v %s", err, out)
+	}
+	commitCmd := exec.Command("git", "commit", "-m", "initial")
+	commitCmd.Dir = dir
+	if out, err := commitCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v %s", err, out)
+	}
+	return dir
+}
+
+func TestVerifierAutoIsolatedScratchFromGitHead(t *testing.T) {
+	repoDir := committedWorkspace(t)
+	eval := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(r)
+		}
+		return filepath.Clean(p)
+	}
+
+	// Dirty working tree changes must NOT leak into the git archive HEAD scratch.
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.txt"), []byte("dirty-uncommitted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "uncommitted.txt"), []byte("untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-verify-scratch.sh")
+	script := `#!/bin/sh
+PWD_REAL=$(pwd -P)
+TRACKED=$(cat tracked.txt 2>/dev/null || echo missing)
+UNCOMMITTED="absent"
+if [ -e uncommitted.txt ]; then UNCOMMITTED="present"; fi
+EXEC_OK="no"
+if [ -x bin/check.sh ]; then EXEC_OK="yes"; fi
+LINK_OK="no"
+if [ -L link.txt ]; then LINK_OK="yes"; fi
+echo "touched" > verifier-wrote.txt
+printf '{"session_id":"s-vs","status":"SUCCESS","response":"pwd=%s|repo=%s|tracked=%s|uncommitted=%s|exec=%s|link=%s","usage":{"input_tokens":50,"output_tokens":10,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":60}}\n' \
+  "$PWD_REAL" "$GENTLE_ODD_REPO_ROOT" "$TRACKED" "$UNCOMMITTED" "$EXEC_OK" "$LINK_OK"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "v-auto-scratch",
+		Role:   "gentle-ai-verify",
+		Cwd:    repoDir,
+		Prompt: "Risk: item 2 (verify)\nprobe",
+	})
+	if err != nil {
+		t.Fatalf("RunTask failed: %v res=%+v", err, res)
+	}
+	if res.ScratchDir == "" {
+		t.Fatalf("expected non-empty ScratchDir for auto-isolated verifier")
+	}
+	if eval(res.ScratchDir) == eval(repoDir) {
+		t.Fatalf("ScratchDir %q must differ from repoDir %q", res.ScratchDir, repoDir)
+	}
+	if !guard.IsTempSubdir(res.ScratchDir) {
+		t.Fatalf("ScratchDir %q must be inside OS temp dir", res.ScratchDir)
+	}
+	if _, statErr := os.Stat(res.ScratchDir); !os.IsNotExist(statErr) {
+		t.Fatalf("auto-created ScratchDir %q must be cleaned up on exit without KeepScratch (stat err=%v)", res.ScratchDir, statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(repoDir, "verifier-wrote.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("verifier write leaked into repoDir instead of scratchDir")
+	}
+	for _, want := range []string{
+		"pwd=" + eval(res.ScratchDir),
+		"repo=" + eval(repoDir),
+		"tracked=head-version",
+		"uncommitted=absent",
+		"exec=yes",
+		"link=yes",
+	} {
+		if !strings.Contains(res.Output, want) {
+			t.Errorf("output missing %q: %s", want, res.Output)
+		}
+	}
+
+	// Telemetry must be written to origRepoRoot (repoDir).
+	st, err := telemetry.LoadRepoState(repoDir)
+	if err != nil {
+		t.Fatalf("LoadRepoState(repoDir): %v", err)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].Role != "gentle-ai-verify" || st.Agents[0].Status != "done" {
+		t.Fatalf("expected telemetry in repoDir, got %+v", st.Agents)
+	}
+}
+
+func TestVerifierScratchFlagsKeepScratchAndFailClosed(t *testing.T) {
+	repoDir := committedWorkspace(t)
+	eval := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(r)
+		}
+		return filepath.Clean(p)
+	}
+
+	stubDir := t.TempDir()
+	callsFile := filepath.Join(stubDir, "calls.txt")
+	stub := filepath.Join(stubDir, "agy-verify-flags.sh")
+	script := `#!/bin/sh
+echo called >> "` + callsFile + `"
+printf '{"status":"SUCCESS","response":"pwd=%s|repo=%s"}\n' "$(pwd -P)" "$GENTLE_ODD_REPO_ROOT"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	// 1. CLI --scratch --keep-scratch preserves ScratchDir after exit.
+	subDir := filepath.Join(repoDir, "odd", "tasks")
+	raw, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{
+			"run",
+			"--role", "gentle-ai-verify",
+			"--cwd", subDir,
+			"--scratch",
+			"--keep-scratch",
+			"--prompt", "Risk: item 2 (verify)\nprobe",
+			"--json",
+		})
+	})
+	if err != nil {
+		t.Fatalf("agent run --scratch --keep-scratch failed: %v", err)
+	}
+	var res RunResult
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("unmarshal RunResult: %v\n%s", err, raw)
+	}
+	if res.ScratchDir == "" {
+		t.Fatalf("expected ScratchDir in JSON output: %s", raw)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(res.ScratchDir) })
+	if info, statErr := os.Stat(res.ScratchDir); statErr != nil || !info.IsDir() {
+		t.Fatalf("expected --keep-scratch dir %q to exist, stat err=%v", res.ScratchDir, statErr)
+	}
+	if !strings.Contains(res.Output, "pwd="+eval(res.ScratchDir)) || !strings.Contains(res.Output, "repo="+eval(repoDir)) {
+		t.Fatalf("unexpected output with --scratch on subdir: %s", res.Output)
+	}
+
+	// 2. Explicit --scratch on non-git dir fails closed without invoking agy.
+	if err := os.Remove(callsFile); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	nonGit := t.TempDir()
+	_, nonGitErr := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{
+			"run",
+			"--role", "gentle-ai-verify",
+			"--cwd", nonGit,
+			"--scratch",
+			"--prompt", "Risk: item 2 (verify)\nprobe",
+			"--json",
+		})
+	})
+	if nonGitErr == nil {
+		t.Fatalf("expected --scratch on non-git dir to fail closed")
+	}
+	if _, statErr := os.Stat(callsFile); !os.IsNotExist(statErr) {
+		t.Fatalf("agy must not be invoked when --scratch fails closed on non-git dir")
+	}
+
+	// 3. Explicit IsolateScratch on git repo with no HEAD commit fails closed.
+	noHeadRepo := organicWorkspace(t, "")
+	if _, noHeadErr := RunTask(context.Background(), TaskSpec{
+		Role:           "gentle-ai-verify",
+		Cwd:            noHeadRepo,
+		IsolateScratch: true,
+		Prompt:         "Risk: item 2 (verify)\nprobe",
+	}); noHeadErr == nil {
+		t.Fatalf("expected IsolateScratch on repo without HEAD to fail closed")
+	}
+	if _, statErr := os.Stat(callsFile); !os.IsNotExist(statErr) {
+		t.Fatalf("agy must not be invoked when IsolateScratch fails closed on repo without HEAD")
+	}
+
+	// 4. Disjoint pre-built temp scratch (even with its own .git) + telemetry-cwd preserves existing behavior.
+	preBuilt := committedWorkspace(t)
+	resPre, err := RunTask(context.Background(), TaskSpec{
+		Role:         "gentle-ai-verify",
+		Cwd:          preBuilt,
+		TelemetryCwd: repoDir,
+		Prompt:       "Risk: item 2 (verify)\nprobe",
+	})
+	if err != nil {
+		t.Fatalf("pre-built disjoint scratch RunTask failed: %v", err)
+	}
+	if resPre.ScratchDir != "" {
+		t.Fatalf("expected empty ScratchDir for pre-built disjoint scratch, got %q", resPre.ScratchDir)
+	}
+	if !strings.Contains(resPre.Output, "pwd="+eval(preBuilt)) {
+		t.Fatalf("expected child to run directly in preBuilt %q, got %s", eval(preBuilt), resPre.Output)
+	}
+	if _, statErr := os.Stat(preBuilt); statErr != nil {
+		t.Fatalf("pre-built scratch must not be deleted, stat err=%v", statErr)
+	}
+}
+
+func TestExtractTarSafelyRejectsTraversalAndSymlinkEscape(t *testing.T) {
+	buildTar := func(t *testing.T, entries []struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+		mode     int64
+	}) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for _, e := range entries {
+			var hdr *tar.Header
+			if e.typeflag == tar.TypeXGlobalHeader {
+				hdr = &tar.Header{
+					Typeflag:   tar.TypeXGlobalHeader,
+					PAXRecords: map[string]string{"comment": "deadbeef"},
+				}
+			} else {
+				mode := e.mode
+				if mode == 0 {
+					mode = 0o644
+				}
+				hdr = &tar.Header{
+					Name:     e.name,
+					Typeflag: e.typeflag,
+					Mode:     mode,
+					Size:     int64(len(e.body)),
+					Linkname: e.linkname,
+				}
+				if e.typeflag == tar.TypeDir && e.mode == 0 {
+					hdr.Mode = 0o755
+				}
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				t.Fatal(err)
+			}
+			if e.typeflag != tar.TypeXGlobalHeader && len(e.body) > 0 {
+				if _, err := tw.Write([]byte(e.body)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	malicious := []struct {
+		name    string
+		entries []struct {
+			name     string
+			typeflag byte
+			body     string
+			linkname string
+			mode     int64
+		}
+	}{
+		{
+			name: "dotdot traversal",
+			entries: []struct {
+				name     string
+				typeflag byte
+				body     string
+				linkname string
+				mode     int64
+			}{{name: "../escape.txt", typeflag: tar.TypeReg, body: "bad"}},
+		},
+		{
+			name: "nested dotdot traversal",
+			entries: []struct {
+				name     string
+				typeflag byte
+				body     string
+				linkname string
+				mode     int64
+			}{{name: "sub/../../escape.txt", typeflag: tar.TypeReg, body: "bad"}},
+		},
+		{
+			name: "absolute path",
+			entries: []struct {
+				name     string
+				typeflag byte
+				body     string
+				linkname string
+				mode     int64
+			}{{name: "/tmp/evil.txt", typeflag: tar.TypeReg, body: "bad"}},
+		},
+		{
+			name: "symlink escape relative",
+			entries: []struct {
+				name     string
+				typeflag byte
+				body     string
+				linkname string
+				mode     int64
+			}{{name: "sub/badlink", typeflag: tar.TypeSymlink, linkname: "../../outside"}},
+		},
+		{
+			name: "symlink escape absolute",
+			entries: []struct {
+				name     string
+				typeflag byte
+				body     string
+				linkname string
+				mode     int64
+			}{{name: "abslink", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"}},
+		},
+		{
+			name: "write through symlink directory",
+			entries: []struct {
+				name     string
+				typeflag byte
+				body     string
+				linkname string
+				mode     int64
+			}{
+				{name: "sub", typeflag: tar.TypeDir},
+				{name: "a", typeflag: tar.TypeSymlink, linkname: "sub"},
+				{name: "a/pwn.txt", typeflag: tar.TypeReg, body: "bad"},
+			},
+		},
+	}
+
+	for _, tc := range malicious {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := t.TempDir()
+			data := buildTar(t, tc.entries)
+			if err := extractTarSafely(bytes.NewReader(data), dest); err == nil {
+				t.Fatalf("expected extractTarSafely to reject %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("valid archive with pax header and relative symlink", func(t *testing.T) {
+		dest := t.TempDir()
+		data := buildTar(t, []struct {
+			name     string
+			typeflag byte
+			body     string
+			linkname string
+			mode     int64
+		}{
+			{name: "pax_global_header", typeflag: tar.TypeXGlobalHeader, body: "52 comment=deadbeef\n"},
+			{name: "sub/hello.txt", typeflag: tar.TypeReg, body: "hello"},
+			{name: "sub/alias.txt", typeflag: tar.TypeSymlink, linkname: "hello.txt"},
+		})
+		if err := extractTarSafely(bytes.NewReader(data), dest); err != nil {
+			t.Fatalf("expected valid tar to extract cleanly, got %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dest, "sub", "hello.txt"))
+		if err != nil || string(got) != "hello" {
+			t.Fatalf("extracted file mismatch: err=%v got=%q", err, got)
+		}
+	})
+}
+
+func TestJSONSchemaPreflightValidation(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	stubDir := t.TempDir()
+	callsFile := filepath.Join(stubDir, "calls.txt")
+	stub := filepath.Join(stubDir, "agy-schema.sh")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho called >> \""+callsFile+"\"\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	missingAbs := filepath.Join(t.TempDir(), "missing-schema.json")
+	if _, err := RunTask(context.Background(), TaskSpec{
+		Role:       "review-risk",
+		Cwd:        dir,
+		Prompt:     "audit",
+		JSONSchema: missingAbs,
+	}); err == nil || !strings.Contains(err.Error(), "missing-schema.json") {
+		t.Fatalf("expected missing schema file error, got %v", err)
+	}
+
+	if _, err := RunTask(context.Background(), TaskSpec{
+		Role:       "review-risk",
+		Cwd:        dir,
+		Prompt:     "audit",
+		JSONSchema: "rel/missing.json",
+	}); err == nil || !strings.Contains(err.Error(), "rel/missing.json") {
+		t.Fatalf("expected missing relative schema file error, got %v", err)
+	}
+
+	schemaDir := filepath.Join(dir, "schemas-dir")
+	if err := os.MkdirAll(schemaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunTask(context.Background(), TaskSpec{
+		Role:       "review-risk",
+		Cwd:        dir,
+		Prompt:     "audit",
+		JSONSchema: "schemas-dir",
+	}); err == nil {
+		t.Fatalf("expected directory JSONSchema to fail preflight")
+	}
+
+	if _, err := RunTask(context.Background(), TaskSpec{
+		Role:       "review-risk",
+		Cwd:        dir,
+		Prompt:     "audit",
+		JSONSchema: `{bad-json`,
+	}); err == nil {
+		t.Fatalf("expected malformed inline JSONSchema to fail preflight")
+	}
+
+	if err := ValidateParallelSpecs([]TaskSpec{
+		{ID: "r1", Role: "review-risk", Cwd: dir, Prompt: "audit", JSONSchema: "rel/missing.json"},
+	}); err == nil || !strings.Contains(err.Error(), "rel/missing.json") {
+		t.Fatalf("expected ValidateParallelSpecs to reject missing schema file, got %v", err)
+	}
+
+	if _, statErr := os.Stat(callsFile); !os.IsNotExist(statErr) {
+		t.Fatalf("agy must not be invoked when JSONSchema preflight fails")
+	}
+
+	// Valid relative schema file & valid inline JSON pass.
+	if err := os.WriteFile(filepath.Join(schemaDir, "lens.json"), []byte(`{"type":"object"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateParallelSpecs([]TaskSpec{
+		{ID: "r1", Role: "review-risk", Cwd: dir, Prompt: "audit", JSONSchema: "schemas-dir/lens.json"},
+		{ID: "r2", Role: "review-readability", Cwd: dir, Prompt: "read", JSONSchema: `{"type":"object"}`},
+	}); err != nil {
+		t.Fatalf("expected valid file & inline schemas to pass preflight, got %v", err)
+	}
+}
+
+func TestRunParallelObjectSpecAndCLIFlagsPrecedence(t *testing.T) {
+	repoA := organicWorkspace(t, "")
+	repoB := organicWorkspace(t, "")
+	telemA := organicWorkspace(t, "")
+	telemB := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-par-meta.sh")
+	script := `#!/bin/sh
+printf '{"status":"SUCCESS","response":"pwd=%s|role=%s"}\n' "$(pwd -P)" "$GENTLE_ODD_ROLE"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	eval := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(r)
+		}
+		return filepath.Clean(p)
+	}
+
+	// 1. ParseParallelSpec precedence: task > specFile > CLI flag > default.
+	objJSON := []byte(`{
+		"cwd": "` + repoA + `",
+		"telemetryCwd": "` + telemA + `",
+		"timeoutSeconds": 300,
+		"tasks": [
+			{"id": "w1", "role": "gentle-ai-worker", "surfaces": ["src/a/**"], "prompt": "Spec: odd/tasks/feature.md, T1\nwork"},
+			{"id": "w2", "role": "gentle-ai-worker", "cwd": "` + repoB + `", "telemetry_cwd": "` + telemB + `", "timeout_seconds": 120, "surfaces": ["src/b/**"], "prompt": "work b"}
+		]
+	}`)
+	specs, err := parseParallelSpecData(objJSON, ParallelDefaults{
+		Cwd:          repoB,
+		TelemetryCwd: telemB,
+		TimeoutSec:   900,
+	})
+	if err != nil {
+		t.Fatalf("parseParallelSpecData failed: %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("got %d specs, want 2", len(specs))
+	}
+	if eval(specs[0].Cwd) != eval(repoA) || eval(specs[0].TelemetryCwd) != eval(telemA) || specs[0].TimeoutSec != 300 {
+		t.Errorf("spec[0] precedence mismatch: %+v", specs[0])
+	}
+	if eval(specs[1].Cwd) != eval(repoB) || eval(specs[1].TelemetryCwd) != eval(telemB) || specs[1].TimeoutSec != 120 {
+		t.Errorf("spec[1] task override mismatch: %+v", specs[1])
+	}
+
+	// 2. CLI fallback applies when specFile omits fields (and for []TaskSpec arrays).
+	arrJSON := []byte(`[{"id":"w1","role":"gentle-ai-worker","surfaces":["src/**"],"prompt":"Spec: odd/tasks/feature.md, T1\nwork"}]`)
+	arrSpecs, err := parseParallelSpecData(arrJSON, ParallelDefaults{
+		Cwd:          repoA,
+		TelemetryCwd: telemA,
+		TimeoutSec:   900,
+	})
+	if err != nil {
+		t.Fatalf("parseParallelSpecData array failed: %v", err)
+	}
+	if eval(arrSpecs[0].Cwd) != eval(repoA) || eval(arrSpecs[0].TelemetryCwd) != eval(telemA) || arrSpecs[0].TimeoutSec != 900 {
+		t.Errorf("array CLI fallback mismatch: %+v", arrSpecs[0])
+	}
+
+	// 3. Reject unknown top-level keys and empty tasks.
+	if _, err := parseParallelSpecData([]byte(`{"cwd":".","unknownKey":true,"tasks":[{"role":"review-risk","prompt":"a"}]}`), ParallelDefaults{}); err == nil {
+		t.Errorf("expected unknown top-level key in ParallelSpecFile to be rejected")
+	}
+	if _, err := parseParallelSpecData([]byte(`{"cwd":".","tasks":[]}`), ParallelDefaults{}); err == nil {
+		t.Errorf("expected empty tasks in ParallelSpecFile to be rejected")
+	}
+
+	// 4. End-to-end RunCLI `run-parallel` with {cwd, telemetry_cwd, timeout_seconds, tasks} and `--cwd`/`--telemetry-cwd`/`--timeout`.
+	// Single writer in organic mode without task.cwd is admitted because specFile/CLI cwd resolves to repoA which contains odd/tasks/feature.md!
+	specPath := filepath.Join(t.TempDir(), "parallel-obj.json")
+	if err := os.WriteFile(specPath, objJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawOut, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run-parallel", "--spec", specPath, "--cwd", repoB, "--telemetry-cwd", telemB, "--timeout", "900", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("run-parallel object spec failed: %v\nout=%s", err, rawOut)
+	}
+	var parRes struct {
+		Results []RunResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(rawOut), &parRes); err != nil || len(parRes.Results) != 2 {
+		t.Fatalf("unexpected run-parallel output: err=%v out=%s", err, rawOut)
+	}
+	if !strings.Contains(parRes.Results[0].Output, "pwd="+eval(repoA)) {
+		t.Errorf("task 0 should run in specFile.cwd %q, got %q", eval(repoA), parRes.Results[0].Output)
+	}
+	if !strings.Contains(parRes.Results[1].Output, "pwd="+eval(repoB)) {
+		t.Errorf("task 1 should run in task.cwd %q, got %q", eval(repoB), parRes.Results[1].Output)
+	}
+
+	// Array spec using CLI `--cwd`, `--telemetry-cwd`, `--timeout` flags.
+	arrSpecPath := filepath.Join(t.TempDir(), "parallel-arr.json")
+	if err := os.WriteFile(arrSpecPath, arrJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawArr, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run-parallel", "--spec", arrSpecPath, "--cwd", repoA, "--telemetry-cwd", telemA, "--timeout", "900", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("run-parallel array spec with CLI flags failed: %v\nout=%s", err, rawArr)
+	}
+
+	// 5. Verify `--timeout 1` actually cancels a sleeping child in run-parallel.
+	sleepStub := filepath.Join(stubDir, "agy-sleep.sh")
+	if err := os.WriteFile(sleepStub, []byte("#!/bin/sh\nsleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, sleepStub)
+	timeoutSpecPath := filepath.Join(t.TempDir(), "parallel-timeout.json")
+	if err := os.WriteFile(timeoutSpecPath, []byte(`{"cwd":"`+repoA+`","tasks":[{"id":"t1","role":"gentle-ai-explore","prompt":"slow"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawTimeout, timeoutErr := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run-parallel", "--spec", timeoutSpecPath, "--timeout", "1", "--json"})
+	})
+	if timeoutErr == nil {
+		t.Fatalf("expected --timeout 1 to fail sleeping child, out=%s", rawTimeout)
+	}
+}
+
 
 
