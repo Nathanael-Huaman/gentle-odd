@@ -2959,7 +2959,7 @@ func TestChildSessionStartCodegraphAwareness(t *testing.T) {
 	t.Setenv(runner.EnvRole, "gentle-ai-worker")
 
 	const (
-		wantIndexLine   = "CODEGRAPH: .codegraph/ index detected. You may use codegraph_explore (read-only) to locate code, or read_file directly; NEVER run codegraph index."
+		wantIndexLine   = "CODEGRAPH: .codegraph/ index detected, but codegraph_explore is unavailable in headless mode (auto-denied). Inspect files directly with read_file; NEVER call codegraph_explore or run codegraph index."
 		wantNoIndexLine = "CODEGRAPH: This repository has NO .codegraph/ directory. Do NOT call codegraph_explore or codegraph CLI; inspect files directly with read_file."
 	)
 
@@ -3017,6 +3017,9 @@ func TestChildSessionStartCodegraphAwareness(t *testing.T) {
 			}
 			if strings.Contains(msg, tc.forbidStr) {
 				t.Errorf("did not expect %q in SystemMessage, got:\n%s", tc.forbidStr, msg)
+			}
+			if strings.Contains(msg, "You may use codegraph_explore") {
+				t.Errorf("child SessionStart must never recommend codegraph_explore, got:\n%s", msg)
 			}
 		})
 	}
@@ -4753,10 +4756,14 @@ func TestChildSessionStartMCPBoundaryNotice_S2c(t *testing.T) {
 			"codegraph_*",
 			"auto-denied",
 			"coordinator",
+			"read_file",
 		} {
 			if !strings.Contains(msg, want) {
 				t.Errorf("child SessionStart (withCodegraph=%v) missing %q in:\n%s", withCodegraph, want, msg)
 			}
+		}
+		if strings.Contains(msg, "You may use codegraph_explore") {
+			t.Errorf("child SessionStart (withCodegraph=%v) contradicts MCP BOUNDARY by recommending codegraph_explore:\n%s", withCodegraph, msg)
 		}
 	}
 
@@ -4844,5 +4851,92 @@ func TestPreToolUseChildBuildAndNodeCheck_S5(t *testing.T) {
 	}
 	if got := invoke("pnpm -C "+repo+" build", scratch); got != "deny" {
 		t.Errorf("verify in scratch targeting repoRoot = %s, want deny", got)
+	}
+}
+
+func TestChildWriterBuildCwdContainmentAndBackslash_T5a(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	outside := t.TempDir()
+	frontend := filepath.Join(repo, "frontend")
+	if err := os.MkdirAll(frontend, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	escapeCwd := filepath.Join(repo, "escape-cwd")
+	if err := os.Symlink(outside, escapeCwd); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["frontend/**"]`)
+
+	invokeWith := func(cmd, inCwd, argCwd string) string {
+		args := map[string]any{"CommandLine": cmd}
+		if argCwd != "" {
+			args["Cwd"] = argCwd
+		}
+		return HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: inCwd},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: args},
+		}).Decision
+	}
+
+	// 1. Writer with Cwd outside repoRoot (literal /outside, outside temp dir, or symlink escaping repoRoot) must be DENIED.
+	for _, tc := range []struct {
+		name   string
+		inCwd  string
+		argCwd string
+	}{
+		{name: "arg_literal_outside", inCwd: repo, argCwd: "/outside"},
+		{name: "input_literal_outside", inCwd: "/outside"},
+		{name: "arg_temp_outside", inCwd: repo, argCwd: outside},
+		{name: "arg_symlink_escape", inCwd: repo, argCwd: escapeCwd},
+	} {
+		for _, cmd := range []string{"pnpm build", "pnpm exec next build"} {
+			if got := invokeWith(cmd, tc.inCwd, tc.argCwd); got != "deny" {
+				t.Errorf("%s cmd=%q = %s, want deny", tc.name, cmd, got)
+			}
+		}
+	}
+
+	// 2. Writer with Cwd at repoRoot or contained subdirectory frontend is ALLOWED.
+	for _, goodCwd := range []string{repo, frontend} {
+		for _, cmd := range []string{"pnpm build", "pnpm exec next build"} {
+			if got := invokeWith(cmd, goodCwd, ""); got != "allow" {
+				t.Errorf("goodCwd=%q cmd=%q = %s, want allow", goodCwd, cmd, got)
+			}
+			if got := invokeWith(cmd, repo, goodCwd); got != "allow" {
+				t.Errorf("argCwd=%q cmd=%q = %s, want allow", goodCwd, cmd, got)
+			}
+		}
+	}
+
+	// 3. POSIX backslash symlink `a\b` -> outside is DENIED across pnpm/tsc/node --check.
+	if os.PathSeparator == '/' {
+		if err := os.WriteFile(filepath.Join(outside, "tsconfig.json"), []byte("{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "secret.js"), []byte("console.log(1)\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(repo, `a\b`)); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range []string{
+			`pnpm --dir 'a\b' build`,
+			`pnpm -C 'a\b' exec next build`,
+			`pnpm -C 'a\b' exec node --check secret.js`,
+			`tsc -p 'a\b/tsconfig.json'`,
+			`tsc --noEmit -p 'a\b/tsconfig.json'`,
+		} {
+			if got := invokeWith(cmd, repo, ""); got != "deny" {
+				t.Errorf("backslash symlink cmd=%q = %s, want deny", cmd, got)
+			}
+		}
 	}
 }

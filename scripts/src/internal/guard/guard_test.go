@@ -3048,3 +3048,70 @@ func TestChildPkgMgrBuildAndNextBuild_S5b(t *testing.T) {
 		}
 	}
 }
+
+func TestChildBackslashSymlinkAndWriterBuildContainment_T5a(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	frontend := filepath.Join(repo, "frontend")
+	if err := os.MkdirAll(frontend, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "tsconfig.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.js"), []byte("console.log(1)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "package.json"), []byte(`{"name":"outside"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. POSIX non-leading backslash symlink literally named `a\b` pointing outside repoRoot.
+	if os.PathSeparator == '/' {
+		if err := os.Symlink(outside, filepath.Join(repo, `a\b`)); err != nil {
+			t.Fatal(err)
+		}
+		surfaces := []string{"frontend/**"}
+		backslashBlocked := []string{
+			`pnpm --dir 'a\b' build`,
+			`pnpm -C 'a\b' exec next build`,
+			`pnpm -C 'a\b' exec node --check secret.js`,
+			`tsc -p 'a\b/tsconfig.json'`,
+			`tsc --noEmit -p 'a\b/tsconfig.json'`,
+			`tsc --noEmit --project='a\b/tsconfig.json'`,
+			`pnpm exec tsc --noEmit -p 'a\b/tsconfig.json'`,
+			`pnpm --dir='a\b' test`,
+		}
+		for _, cmd := range backslashBlocked {
+			if _, blocked := CheckChildShellMutationForRole(cmd, repo, false, surfaces, "gentle-ai-worker", repo); !blocked {
+				t.Errorf("writer should block POSIX backslash symlink escape %q", cmd)
+			}
+			if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-explore", repo); !blocked {
+				t.Errorf("read-only child should block POSIX backslash symlink escape %q", cmd)
+			}
+		}
+	}
+
+	// 2. Bounded writer `canRunChildBuild` must require cwd and effectiveDir contained inside repoRoot.
+	escapeCwd := filepath.Join(repo, "escape-cwd")
+	if err := os.Symlink(outside, escapeCwd); err != nil {
+		t.Fatal(err)
+	}
+	surfaces := []string{"frontend/**"}
+
+	for _, badCwd := range []string{"/outside", outside, escapeCwd, ""} {
+		for _, cmd := range []string{"pnpm build", "pnpm run build", "pnpm exec next build", "pnpm -C " + repo + " build"} {
+			if _, blocked := CheckChildShellMutationForRole(cmd, repo, false, surfaces, "gentle-ai-worker", badCwd); !blocked {
+				t.Errorf("writer with cwd=%q should block %q", badCwd, cmd)
+			}
+		}
+	}
+
+	for _, goodCwd := range []string{repo, frontend} {
+		for _, cmd := range []string{"pnpm build", "pnpm run build", "pnpm exec next build"} {
+			if reason, blocked := CheckChildShellMutationForRole(cmd, repo, false, surfaces, "gentle-ai-worker", goodCwd); blocked {
+				t.Errorf("writer with cwd=%q should allow %q, blocked: %s", goodCwd, cmd, reason)
+			}
+		}
+	}
+}

@@ -339,7 +339,7 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 		childLines = append(childLines, "MCP BOUNDARY: MCP tools (gentle_design*, mem_*, codegraph_*) are unavailable and auto-denied in headless mode — do NOT call MCP tools; report any needed MCP actions back to the coordinator in your handoff.")
 		cwd := resolveWorkingDir(in)
 		if hasCodegraphIndex(cwd) {
-			childLines = append(childLines, "CODEGRAPH: .codegraph/ index detected. You may use codegraph_explore (read-only) to locate code, or read_file directly; NEVER run codegraph index.")
+			childLines = append(childLines, "CODEGRAPH: .codegraph/ index detected, but codegraph_explore is unavailable in headless mode (auto-denied). Inspect files directly with read_file; NEVER call codegraph_explore or run codegraph index.")
 		} else {
 			childLines = append(childLines, "CODEGRAPH: This repository has NO .codegraph/ directory. Do NOT call codegraph_explore or codegraph CLI; inspect files directly with read_file.")
 		}

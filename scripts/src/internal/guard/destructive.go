@@ -3763,6 +3763,9 @@ func hasSafeLiteralChildPathSyntax(w parsedWord, val string) bool {
 	if strings.ContainsAny(val, "$`*?[{}\r\n") {
 		return false
 	}
+	if os.PathSeparator == '/' && strings.ContainsRune(val, '\\') {
+		return false
+	}
 	norm := strings.ReplaceAll(val, `\`, "/")
 	for _, part := range strings.Split(norm, "/") {
 		if part == ".." {
@@ -3793,6 +3796,9 @@ func isContainedChildPath(baseDir, rawVal, cwd, repoRoot string, allowAbs bool) 
 		}
 	}
 
+	if os.PathSeparator == '/' && strings.ContainsRune(rawVal, '\\') {
+		return false
+	}
 	normVal := strings.ReplaceAll(rawVal, `\`, "/")
 	if filepath.IsAbs(rawVal) || filepath.IsAbs(normVal) || strings.HasPrefix(normVal, "/") {
 		// Fail closed on non-absolute paths (e.g. leading backslash `\escape` on POSIX) so ResolveRepoRelative cannot reinterpret them as repoRoot-relative.
@@ -3846,7 +3852,23 @@ func isSafePkgMgrDir(dirWord parsedWord, rawVal, cwd, repoRoot string) bool {
 
 func canRunChildBuild(readOnly bool, role, effectiveDir, cwd, repoRoot string) bool {
 	if !readOnly {
-		return strings.TrimSpace(cwd) != "" && filepath.IsAbs(cwd)
+		trimCwd := strings.TrimSpace(cwd)
+		trimEffective := strings.TrimSpace(effectiveDir)
+		if trimCwd == "" || !filepath.IsAbs(trimCwd) || trimEffective == "" || !filepath.IsAbs(trimEffective) {
+			return false
+		}
+		if strings.TrimSpace(repoRoot) != "" {
+			if !filepath.IsAbs(repoRoot) {
+				return false
+			}
+			if _, err := ResolveRepoRelative(repoRoot, trimCwd); err != nil {
+				return false
+			}
+			if _, err := ResolveRepoRelative(repoRoot, trimEffective); err != nil {
+				return false
+			}
+		}
+		return true
 	}
 	if role != "gentle-ai-verify" {
 		return false
@@ -3898,7 +3920,13 @@ func checkChildPkgMgrCommand(head string, args []parsedWord, readOnly bool, role
 		}
 		seenDirFlag = true
 		idx = nextIdx
-		normDir := strings.ReplaceAll(dirVal, `\`, "/")
+		if os.PathSeparator == '/' && strings.ContainsRune(dirVal, '\\') {
+			return fmt.Sprintf("Gentle ODD child safety blocked unsafe or escaping %s directory %q.", head, dirVal), true
+		}
+		normDir := dirVal
+		if os.PathSeparator != '/' {
+			normDir = strings.ReplaceAll(dirVal, `\`, "/")
+		}
 		if filepath.IsAbs(dirVal) || filepath.IsAbs(normDir) || strings.HasPrefix(normDir, "/") {
 			effectiveDir = filepath.Clean(dirVal)
 		} else {
@@ -3906,7 +3934,11 @@ func checkChildPkgMgrCommand(head string, args []parsedWord, readOnly bool, role
 			if rerr != nil {
 				return fmt.Sprintf("Gentle ODD child safety blocked unsafe or escaping %s directory %q.", head, dirVal), true
 			}
-			effectiveDir = filepath.Join(resolvedCwd, filepath.FromSlash(normDir))
+			if os.PathSeparator == '/' {
+				effectiveDir = filepath.Join(resolvedCwd, dirVal)
+			} else {
+				effectiveDir = filepath.Join(resolvedCwd, filepath.FromSlash(normDir))
+			}
 		}
 	}
 
