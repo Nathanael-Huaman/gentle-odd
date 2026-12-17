@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2943,6 +2944,252 @@ printf '{"status":"SUCCESS","response":"pwd=%s|role=%s"}\n' "$(pwd -P)" "$GENTLE
 	if timeoutErr == nil {
 		t.Fatalf("expected --timeout 1 to fail sleeping child, out=%s", rawTimeout)
 	}
+}
+
+func TestPopulateScratchFromGitHeadNoDeadlockOnEarlyExtractFailure_R1001(t *testing.T) {
+	repoDir := committedWorkspace(t)
+
+	// Add an alphabetically-first invalid symlink and a >512 KB file so git archive
+	// blocks on the OS pipe buffer if stdout is not closed / process is not cancelled/killed.
+	if err := os.Symlink("/etc/passwd", filepath.Join(repoDir, "a_evil")); err != nil {
+		t.Fatal(err)
+	}
+	largePayload := bytes.Repeat([]byte("0123456789ABCDEF"), 32*1024) // 512 KB
+	if err := os.WriteFile(filepath.Join(repoDir, "z_large.bin"), largePayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "a_evil", "z_large.bin"},
+		{"commit", "-m", "add early evil symlink and large file"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+
+	scratchDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- populateScratchFromGitHead(ctx, repoDir, scratchDir)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatalf("expected populateScratchFromGitHead to reject unsafe symlink a_evil")
+		}
+		if !strings.Contains(err.Error(), "unsafe symlink target") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		cancel()
+		<-errCh
+		t.Fatalf("populateScratchFromGitHead deadlocked >1.5s on early extractTarSafely failure")
+	}
+}
+
+func TestTaskSpecScratchAliasesAndNonVerifierRejection_R3002(t *testing.T) {
+	t.Run("JSON aliases", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			raw         string
+			wantIsolate bool
+			wantKeep    bool
+		}{
+			{"isolate_scratch", `{"role":"gentle-ai-verify","isolate_scratch":true}`, true, false},
+			{"isolateScratch", `{"role":"gentle-ai-verify","isolateScratch":true}`, true, false},
+			{"scratch", `{"role":"gentle-ai-verify","scratch":true}`, true, false},
+			{"keep_scratch", `{"role":"gentle-ai-verify","keep_scratch":true}`, false, true},
+			{"keepScratch", `{"role":"gentle-ai-verify","keepScratch":true}`, false, true},
+			{"scratch and keepScratch", `{"role":"gentle-ai-verify","scratch":true,"keepScratch":true}`, true, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var spec TaskSpec
+				if err := json.Unmarshal([]byte(tc.raw), &spec); err != nil {
+					t.Fatalf("Unmarshal failed: %v", err)
+				}
+				if spec.IsolateScratch != tc.wantIsolate || spec.KeepScratch != tc.wantKeep {
+					t.Fatalf("got (IsolateScratch=%v, KeepScratch=%v), want (%v, %v)",
+						spec.IsolateScratch, spec.KeepScratch, tc.wantIsolate, tc.wantKeep)
+				}
+			})
+		}
+	})
+
+	t.Run("non-verifier IsolateScratch rejected", func(t *testing.T) {
+		dir := committedWorkspace(t)
+		clearRunnerChildAndOutputEnv(t)
+
+		stubDir := t.TempDir()
+		callsFile := filepath.Join(stubDir, "calls.txt")
+		stub := filepath.Join(stubDir, "agy-scratch-reject.sh")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\necho called >> \""+callsFile+"\"\necho ok\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvAgyBin, stub)
+
+		for _, role := range []string{"gentle-ai-worker", "gentle-ai-explore", "review-risk"} {
+			t.Run(role, func(t *testing.T) {
+				spec := TaskSpec{
+					ID:             "non-verify-" + role,
+					Role:           role,
+					Cwd:            dir,
+					Prompt:         "Spec: odd/tasks/feature.md, T1\nwork",
+					Surfaces:       []string{"tracked.txt"},
+					IsolateScratch: true,
+				}
+				if _, _, _, err := prepareVerifierScratch(context.Background(), dir, spec); err == nil || !strings.Contains(err.Error(), "gentle-ai-verify") {
+					t.Fatalf("prepareVerifierScratch(%s) err = %v, want gentle-ai-verify error", role, err)
+				}
+				res, err := RunTask(context.Background(), spec)
+				if err == nil || !strings.Contains(err.Error(), "gentle-ai-verify") {
+					t.Fatalf("RunTask(%s) err = %v (res=%+v), want gentle-ai-verify error", role, err, res)
+				}
+			})
+		}
+		if _, statErr := os.Stat(callsFile); !os.IsNotExist(statErr) {
+			t.Fatalf("agy must not be invoked when non-verifier IsolateScratch is rejected")
+		}
+	})
+}
+
+func TestExtractTarSafelyHardlinksSymlinkOverwriteAndUnsupportedTypes_R3003(t *testing.T) {
+	type tarEntry struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+	}
+	buildTar := func(t *testing.T, entries []tarEntry) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for _, e := range entries {
+			mode := int64(0o644)
+			if e.typeflag == tar.TypeDir {
+				mode = 0o755
+			}
+			hdr := &tar.Header{
+				Name:     e.name,
+				Typeflag: e.typeflag,
+				Mode:     mode,
+				Size:     int64(len(e.body)),
+				Linkname: e.linkname,
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				t.Fatal(err)
+			}
+			if len(e.body) > 0 {
+				if _, err := tw.Write([]byte(e.body)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	t.Run("hardlink to existing regular file inside destRoot is allowed", func(t *testing.T) {
+		dest := t.TempDir()
+		data := buildTar(t, []tarEntry{
+			{name: "src/orig.txt", typeflag: tar.TypeReg, body: "shared-content"},
+			{name: "src/hard.txt", typeflag: tar.TypeLink, linkname: "src/orig.txt"},
+		})
+		if err := extractTarSafely(bytes.NewReader(data), dest); err != nil {
+			t.Fatalf("expected valid hardlink to extract cleanly, got %v", err)
+		}
+		origInfo, err := os.Stat(filepath.Join(dest, "src", "orig.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hardInfo, err := os.Stat(filepath.Join(dest, "src", "hard.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(origInfo, hardInfo) {
+			t.Fatalf("expected src/hard.txt to be a hardlink to src/orig.txt")
+		}
+		got, err := os.ReadFile(filepath.Join(dest, "src", "hard.txt"))
+		if err != nil || string(got) != "shared-content" {
+			t.Fatalf("hardlink content mismatch: err=%v got=%q", err, got)
+		}
+	})
+
+	t.Run("hardlink to missing file is rejected", func(t *testing.T) {
+		dest := t.TempDir()
+		data := buildTar(t, []tarEntry{
+			{name: "hard.txt", typeflag: tar.TypeLink, linkname: "missing.txt"},
+		})
+		if err := extractTarSafely(bytes.NewReader(data), dest); err == nil {
+			t.Fatalf("expected hardlink to missing file to fail")
+		}
+	})
+
+	t.Run("hardlink to symlink is rejected", func(t *testing.T) {
+		dest := t.TempDir()
+		data := buildTar(t, []tarEntry{
+			{name: "orig.txt", typeflag: tar.TypeReg, body: "ok"},
+			{name: "sym.txt", typeflag: tar.TypeSymlink, linkname: "orig.txt"},
+			{name: "hard.txt", typeflag: tar.TypeLink, linkname: "sym.txt"},
+		})
+		if err := extractTarSafely(bytes.NewReader(data), dest); err == nil {
+			t.Fatalf("expected hardlink to symlink to fail")
+		}
+	})
+
+	t.Run("hardlink escaping destRoot is rejected", func(t *testing.T) {
+		for _, linkTarget := range []string{"../outside.txt", "sub/../../outside.txt", "/etc/passwd"} {
+			t.Run(linkTarget, func(t *testing.T) {
+				dest := t.TempDir()
+				data := buildTar(t, []tarEntry{
+					{name: "hard.txt", typeflag: tar.TypeLink, linkname: linkTarget},
+				})
+				if err := extractTarSafely(bytes.NewReader(data), dest); err == nil {
+					t.Fatalf("expected escaping hardlink target %q to fail", linkTarget)
+				}
+			})
+		}
+	})
+
+	t.Run("regular file overwriting existing symlink is rejected", func(t *testing.T) {
+		dest := t.TempDir()
+		data := buildTar(t, []tarEntry{
+			{name: "safe.txt", typeflag: tar.TypeReg, body: "original"},
+			{name: "link.txt", typeflag: tar.TypeSymlink, linkname: "safe.txt"},
+			{name: "link.txt", typeflag: tar.TypeReg, body: "overwritten"},
+		})
+		err := extractTarSafely(bytes.NewReader(data), dest)
+		if err == nil || !strings.Contains(err.Error(), "refusing to overwrite symlink") {
+			t.Fatalf("expected symlink overwrite refusal, got %v", err)
+		}
+		got, rerr := os.ReadFile(filepath.Join(dest, "safe.txt"))
+		if rerr != nil || string(got) != "original" {
+			t.Fatalf("safe.txt was modified: err=%v got=%q", rerr, got)
+		}
+	})
+
+	t.Run("unsupported tar entry types are rejected", func(t *testing.T) {
+		for _, tf := range []byte{tar.TypeFifo, tar.TypeChar} {
+			t.Run(fmt.Sprintf("type_%c", tf), func(t *testing.T) {
+				dest := t.TempDir()
+				data := buildTar(t, []tarEntry{
+					{name: "special", typeflag: tf},
+				})
+				err := extractTarSafely(bytes.NewReader(data), dest)
+				if err == nil || !strings.Contains(err.Error(), "unsupported tar entry type") {
+					t.Fatalf("expected unsupported tar entry type error, got %v", err)
+				}
+			})
+		}
+	})
 }
 
 

@@ -3115,3 +3115,25 @@ func TestChildBackslashSymlinkAndWriterBuildContainment_T5a(t *testing.T) {
 		}
 	}
 }
+
+func TestWriterBuildRequiresValidAbsRepoRoot_R1002_R3001(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	surfaces := []string{"apps/web/**"}
+
+	for _, badRepoRoot := range []string{"", "   ", "relative/repo", "."} {
+		for _, cmd := range []string{
+			"pnpm build",
+			"pnpm run build",
+			"pnpm exec next build",
+			"pnpm -C apps/web build",
+			"pnpm -C apps/web exec next build",
+		} {
+			if _, blocked := CheckChildShellMutationForRole(cmd, badRepoRoot, false, surfaces, "gentle-ai-worker", repo); !blocked {
+				t.Errorf("writer build with repoRoot=%q should be DENIED for %q", badRepoRoot, cmd)
+			}
+		}
+	}
+}

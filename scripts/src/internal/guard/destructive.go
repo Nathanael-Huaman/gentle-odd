@@ -3854,19 +3854,17 @@ func canRunChildBuild(readOnly bool, role, effectiveDir, cwd, repoRoot string) b
 	if !readOnly {
 		trimCwd := strings.TrimSpace(cwd)
 		trimEffective := strings.TrimSpace(effectiveDir)
-		if trimCwd == "" || !filepath.IsAbs(trimCwd) || trimEffective == "" || !filepath.IsAbs(trimEffective) {
+		trimRepo := strings.TrimSpace(repoRoot)
+		if trimRepo == "" || !filepath.IsAbs(trimRepo) ||
+			trimCwd == "" || !filepath.IsAbs(trimCwd) ||
+			trimEffective == "" || !filepath.IsAbs(trimEffective) {
 			return false
 		}
-		if strings.TrimSpace(repoRoot) != "" {
-			if !filepath.IsAbs(repoRoot) {
-				return false
-			}
-			if _, err := ResolveRepoRelative(repoRoot, trimCwd); err != nil {
-				return false
-			}
-			if _, err := ResolveRepoRelative(repoRoot, trimEffective); err != nil {
-				return false
-			}
+		if _, err := ResolveRepoRelative(trimRepo, trimCwd); err != nil {
+			return false
+		}
+		if _, err := ResolveRepoRelative(trimRepo, trimEffective); err != nil {
+			return false
 		}
 		return true
 	}

@@ -806,7 +806,10 @@ func extractTarSafely(r io.Reader, destDir string) error {
 }
 
 func populateScratchFromGitHead(ctx context.Context, origRepoRoot, scratchDir string) error {
-	cmd := exec.CommandContext(ctx, "git", "-C", origRepoRoot, "archive", "--format=tar", "HEAD")
+	archiveCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(archiveCtx, "git", "-C", origRepoRoot, "archive", "--format=tar", "HEAD")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -817,11 +820,16 @@ func populateScratchFromGitHead(ctx context.Context, origRepoRoot, scratchDir st
 		return err
 	}
 	extractErr := extractTarSafely(stdout, scratchDir)
-	waitErr := cmd.Wait()
 	if extractErr != nil {
+		cancel()
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
 		return fmt.Errorf("extract git archive HEAD from %q: %w", origRepoRoot, extractErr)
 	}
-	if waitErr != nil {
+	if waitErr := cmd.Wait(); waitErr != nil {
 		return fmt.Errorf("git archive HEAD in %q failed: %w (%s)", origRepoRoot, waitErr, strings.TrimSpace(stderr.String()))
 	}
 	return nil
