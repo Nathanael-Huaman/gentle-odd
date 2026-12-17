@@ -500,6 +500,255 @@ func TestParseFeatureTasksParenthesizedFormats(t *testing.T) {
 	}
 }
 
+func TestParseTaskLineRealWorldMarkdownAndTableFormats(t *testing.T) {
+	cases := []struct {
+		name       string
+		line       string
+		wantOK     bool
+		wantID     string
+		wantTitle  string
+		wantStatus string
+	}{
+		// Format A (audit-v163-improvements.md style)
+		{
+			name:       "format_a_backtick_id_surfaces_fallback_commit_sha",
+			line:       "- `T1` (`S1`, `S2`) | route: `delegated` | status: `done` | surfaces: `runner/runner.go`, `runner/runner_test.go` | commit: `05e0f1b`",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "`runner/runner.go`, `runner/runner_test.go`",
+			wantStatus: "done",
+		},
+		{
+			name:       "format_a_backtick_spec_range_in_progress",
+			line:       "- `T3` (`S1`–`S3`) | route: `inline + delegated (gentle-ai-verify)` | status: `in_progress` | full `-race` suite, `CGO_ENABLED=0` build | evidence: pending",
+			wantOK:     true,
+			wantID:     "T3",
+			wantTitle:  "full `-race` suite, `CGO_ENABLED=0` build",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "format_a_finding_ranges_done",
+			line:       "- `T5` (`R1-001`–`R1-003`, `R3-001`–`R3-002`) | route: `delegated` | status: `done` | closed all 5 RDD 4R findings | commit: `a1b8bfb`",
+			wantOK:     true,
+			wantID:     "T5",
+			wantTitle:  "closed all 5 RDD 4R findings",
+			wantStatus: "done",
+		},
+		{
+			name:       "format_a_parenthesized_release_label_pending",
+			line:       "- `T7` (Release `v1.6.4`) | route: `inline + delegated (bump & verify)` | status: `pending` | `rdd ack`, ff-merge to `main` | evidence: pending",
+			wantOK:     true,
+			wantID:     "T7",
+			wantTitle:  "(Release `v1.6.4`)",
+			wantStatus: "pending",
+		},
+
+		// Format B (cad-fullscreen-ux-fixes.md style)
+		{
+			name:       "format_b_middle_dot_done_with_sha",
+			line:       "- `T1` (`S1, S2, S3`) · `delegated` · `done` · `96ee446` · Fullscreen shell, horizontal-scroll top pills",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Fullscreen shell, horizontal-scroll top pills",
+			wantStatus: "done",
+		},
+		{
+			name:       "format_b_middle_dot_alphanumeric_id_in_progress",
+			line:       "- `T2a` (`S1, S4`) · `delegated` · `in_progress` · `e597e9b` · Block 3D perspective raycast camera sync",
+			wantOK:     true,
+			wantID:     "T2a",
+			wantTitle:  "Block 3D perspective raycast camera sync",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "format_b_middle_dot_alphanumeric_finding_refs_pending",
+			line:       "- `T6c` (`R2-006, R3-001`) · `delegated` · `pending` · Shared E2E fixture helper",
+			wantOK:     true,
+			wantID:     "T6c",
+			wantTitle:  "Shared E2E fixture helper",
+			wantStatus: "pending",
+		},
+
+		// Format C (emahusa-joints-assembly.md style)
+		{
+			name:       "format_c_t0_backticked_pipe_sha_plus_note",
+			line:       "- `T0` | S3 | delegated | done | `8dab583` (UX Gate 4 artboards)",
+			wantOK:     true,
+			wantID:     "T0",
+			wantTitle:  "`8dab583` (UX Gate 4 artboards)",
+			wantStatus: "done",
+		},
+		{
+			name:       "format_c_spec_range_endash",
+			line:       "- `T4` | S1–S5 | delegated | done | Applied 3 polish fixes",
+			wantOK:     true,
+			wantID:     "T4",
+			wantTitle:  "Applied 3 polish fixes",
+			wantStatus: "done",
+		},
+
+		// Format D (Bold & nested Markdown wrappers)
+		{
+			name:       "format_d_bold_id_and_status",
+			line:       "- **T1** (S1): Build auth | status: **done**",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Build auth",
+			wantStatus: "done",
+		},
+		{
+			name:       "format_d_nested_bold_backtick_id_and_status",
+			line:       "- **`T2b`** | route: **inline** | status: **`in_progress`** | Wire sidebar",
+			wantOK:     true,
+			wantID:     "T2b",
+			wantTitle:  "Wire sidebar",
+			wantStatus: "in_progress",
+		},
+
+		// Format E (Markdown table rows)
+		{
+			name:       "format_e_table_row_done",
+			line:       "| `T1` | `S1` | `delegated` | `done` | Parse backtick IDs |",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Parse backtick IDs",
+			wantStatus: "done",
+		},
+		{
+			name:       "format_e_table_row_alphanumeric_in_progress",
+			line:       "| `T2a` | `S2` | `inline` | `in_progress` | Support table rows |",
+			wantOK:     true,
+			wantID:     "T2a",
+			wantTitle:  "Support table rows",
+			wantStatus: "in_progress",
+		},
+
+		// Negative / safety boundaries
+		{
+			name:   "safety_non_task_total_bullet_ignored",
+			line:   "- Total: 5 items",
+			wantOK: false,
+		},
+		{
+			name:   "safety_non_task_the_bullet_ignored",
+			line:   "- The parser skips prose",
+			wantOK: false,
+		},
+		{
+			name:   "safety_non_task_todo_backtick_ignored",
+			line:   "- `TODO` not a task ID",
+			wantOK: false,
+		},
+		{
+			name:   "safety_table_header_ignored",
+			line:   "| ID | Status |",
+			wantOK: false,
+		},
+		{
+			name:   "safety_table_separator_ignored",
+			line:   "| --- | --- |",
+			wantOK: false,
+		},
+		{
+			name:       "safety_checkbox_without_task_id_done",
+			line:       "- [x] Fix login bug",
+			wantOK:     true,
+			wantID:     "Fix",
+			wantTitle:  "login bug",
+			wantStatus: "done",
+		},
+		{
+			name:       "safety_checkbox_without_task_id_pending",
+			line:       "- [ ] Add docs",
+			wantOK:     true,
+			wantID:     "Add",
+			wantTitle:  "docs",
+			wantStatus: "pending",
+		},
+		{
+			name:       "alphanumeric_dotted_and_hyphenated_task_ids",
+			line:       "- `T1.1a` (`B1`–`B3`, `F1`–`F4`) | `delegated` | `in_progress` | Subtask parsing",
+			wantOK:     true,
+			wantID:     "T1.1a",
+			wantTitle:  "Subtask parsing",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "bold_colon_inside_and_evidence_fallback",
+			line:       "- **T2-1:** | route: **inline** | status: `_in_progress_` | commit: `abc1234` | evidence: 12 tests pass",
+			wantOK:     true,
+			wantID:     "T2-1",
+			wantTitle:  "12 tests pass",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "only_pending_evidence_and_sha_falls_back_to_id",
+			line:       "- `T9` | `delegated` | `done` | commit: `05e0f1b` | evidence: pending",
+			wantOK:     true,
+			wantID:     "T9",
+			wantTitle:  "T9",
+			wantStatus: "done",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseTaskLine(tc.line)
+			if ok != tc.wantOK {
+				t.Fatalf("parseTaskLine(%q) ok=%v, want %v (got=%+v)", tc.line, ok, tc.wantOK, got)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if got.ID != tc.wantID || got.Title != tc.wantTitle || got.Status != tc.wantStatus {
+				t.Fatalf("parseTaskLine(%q) = %+v, want {ID:%q Title:%q Status:%q}", tc.line, got, tc.wantID, tc.wantTitle, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestParseFeatureTasksTableFormat(t *testing.T) {
+	root := t.TempDir()
+	tasksDir := filepath.Join(root, "odd", "tasks")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := `# Feature Table
+
+## Specs
+- S1: table parsing
+
+## Tasks
+
+| ID | Specs | Route | Status | Description |
+| --- | --- | --- | --- | --- |
+| ` + "`T1`" + ` | ` + "`S1`" + ` | ` + "`delegated`" + ` | ` + "`done`" + ` | Parse backtick IDs |
+| ` + "`T2a`" + ` | ` + "`S2`" + ` | ` + "`inline`" + ` | ` + "`in_progress`" + ` | Support table rows |
+
+## Log
+- L1: created
+`
+	if err := os.WriteFile(filepath.Join(tasksDir, "table.md"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ft := ParseFeatureTasks(root)
+	if ft == nil {
+		t.Fatal("ParseFeatureTasks returned nil")
+	}
+	if ft.Done != 1 || ft.Total != 2 || len(ft.Items) != 2 {
+		t.Fatalf("got done=%d total=%d items=%+v, want done=1 total=2", ft.Done, ft.Total, ft.Items)
+	}
+	want := []TaskItem{
+		{ID: "T1", Title: "Parse backtick IDs", Status: "done"},
+		{ID: "T2a", Title: "Support table rows", Status: "in_progress"},
+	}
+	for i, w := range want {
+		if ft.Items[i] != w {
+			t.Errorf("item[%d] = %+v, want %+v", i, ft.Items[i], w)
+		}
+	}
+}
+
 func TestSidebarCommandsHelpReturnsNil(t *testing.T) {
 	for _, helpArg := range []string{"-h", "--help"} {
 		if err := RunCLI([]string{helpArg}); err != nil {

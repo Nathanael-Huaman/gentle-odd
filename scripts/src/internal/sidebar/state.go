@@ -33,9 +33,12 @@ const (
 )
 
 var (
-	specRefRe        = regexp.MustCompile(`(?i)^s\d+(?:\s*[,;/]\s*s\d+)*$`)
-	oddTaskIDRe      = regexp.MustCompile(`(?i)^t\d+(?:[.-]\d+)*$`)
-	engramHTTPClient = &http.Client{Timeout: engramTimeout}
+	singleSpecOrFindingRe = regexp.MustCompile(`(?i)^(?:[sbf]\d+|r\d+-\d+)$`)
+	specRefRe             = regexp.MustCompile(`(?i)^(?:[sbf]\d+|r\d+-\d+)(?:\s*[-–—]\s*(?:[sbf]\d+|r\d+-\d+))?(?:\s*[,;/]\s*(?:[sbf]\d+|r\d+-\d+)(?:\s*[-–—]\s*(?:[sbf]\d+|r\d+-\d+))?)*$`)
+	oddTaskIDRe           = regexp.MustCompile(`(?i)^t\d+[a-z]?(?:[.-]\d+[a-z]?)*$`)
+	bareGitSHARe          = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+	inlineStatusMarkerRe  = regexp.MustCompile("(?i)\\bstatus:\\s*[`*_]*(in_progress|in-progress|done|skipped|failed|pending)\\b")
+	engramHTTPClient      = &http.Client{Timeout: engramTimeout}
 )
 
 // TaskItem represents one parsed task line from odd/tasks/*.md.
@@ -777,9 +780,20 @@ func parseTasksMarkdown(raw string) []TaskItem {
 func parseTaskLine(line string) (TaskItem, bool) {
 	var isCheckbox bool
 	var doneBox bool
+	var isTable bool
+	var segments []string
 	var rest string
 
 	switch {
+	case strings.HasPrefix(line, "|"):
+		isTable = true
+		inner := strings.TrimPrefix(line, "|")
+		inner = strings.TrimSuffix(inner, "|")
+		segments = strings.Split(inner, "|")
+		if len(segments) == 0 || isMarkdownTableSeparatorRow(segments) {
+			return TaskItem{}, false
+		}
+		rest = inner
 	case strings.HasPrefix(line, "- [x] "), strings.HasPrefix(line, "- [X] "),
 		strings.HasPrefix(line, "* [x] "), strings.HasPrefix(line, "* [X] "):
 		isCheckbox = true
@@ -795,19 +809,29 @@ func parseTaskLine(line string) (TaskItem, bool) {
 	default:
 		return TaskItem{}, false
 	}
-	if rest == "" {
+	if strings.TrimSpace(rest) == "" {
 		return TaskItem{}, false
 	}
 
-	segments := strings.Split(rest, "|")
+	if !isTable {
+		if strings.Contains(rest, "|") {
+			segments = strings.Split(rest, "|")
+		} else if strings.Contains(rest, "·") {
+			segments = strings.Split(rest, "·")
+		} else {
+			segments = []string{rest}
+		}
+	}
+
 	firstSeg := strings.TrimSpace(segments[0])
 	fields := strings.Fields(firstSeg)
 	if len(fields) == 0 {
 		return TaskItem{}, false
 	}
 
-	id := strings.TrimRight(fields[0], ":.-")
-	if !isCheckbox && !oddTaskIDRe.MatchString(id) {
+	rawID := stripInlineMarkdown(fields[0])
+	id := stripInlineMarkdown(strings.TrimRight(rawID, ":.-"))
+	if (!isCheckbox || isTable) && !oddTaskIDRe.MatchString(id) {
 		return TaskItem{}, false
 	}
 
@@ -827,9 +851,10 @@ func parseTaskLine(line string) (TaskItem, bool) {
 			}
 		}
 		if status == "pending" {
-			lowRest := strings.ToLower(rest)
-			if strings.Contains(lowRest, "status: in_progress") || strings.Contains(lowRest, "status:in_progress") {
-				status = "in_progress"
+			if m := inlineStatusMarkerRe.FindStringSubmatch(rest); len(m) == 2 {
+				if st, ok := parseStatusMarker(m[1]); ok {
+					status = st
+				}
 			}
 		}
 	}
@@ -846,6 +871,9 @@ func parseTaskLine(line string) (TaskItem, bool) {
 		}
 	}
 	if title == "" {
+		title = fallbackMetadataTitle(segments[1:])
+	}
+	if title == "" {
 		title = id
 	}
 
@@ -854,6 +882,178 @@ func parseTaskLine(line string) (TaskItem, bool) {
 		Title:  title,
 		Status: status,
 	}, true
+}
+
+func isMarkdownTableSeparatorRow(segments []string) bool {
+	hasDash := false
+	for _, seg := range segments {
+		trimmed := strings.TrimSpace(seg)
+		for i := 0; i < len(trimmed); i++ {
+			switch trimmed[i] {
+			case '-':
+				hasDash = true
+			case ':', ' ', '\t':
+			default:
+				return false
+			}
+		}
+	}
+	return hasDash
+}
+
+// stripInlineMarkdown trims whitespace and iteratively unwraps balanced outer
+// Markdown code/emphasis delimiters (`...`, **...**, __...__, *...*, _..._)
+// that wrap the entire token, without stripping underscores inside identifiers.
+func stripInlineMarkdown(s string) string {
+	cur := strings.TrimSpace(s)
+	for len(cur) >= 2 {
+		next := unwrapOneMarkdownLayer(cur)
+		if next == cur {
+			break
+		}
+		cur = strings.TrimSpace(next)
+	}
+	return cur
+}
+
+func unwrapOneMarkdownLayer(s string) string {
+	if len(s) >= 2 && strings.HasPrefix(s, "`") && strings.HasSuffix(s, "`") {
+		inner := s[1 : len(s)-1]
+		if inner != "" && !strings.Contains(inner, "`") {
+			return inner
+		}
+	}
+	for _, delim := range []string{"**", "__"} {
+		if len(s) > 2*len(delim) && strings.HasPrefix(s, delim) && strings.HasSuffix(s, delim) {
+			inner := s[len(delim) : len(s)-len(delim)]
+			if !strings.Contains(inner, delim) {
+				return inner
+			}
+		}
+	}
+	if len(s) > 2 && strings.HasPrefix(s, "*") && strings.HasSuffix(s, "*") &&
+		!strings.HasPrefix(s, "**") && !strings.HasSuffix(s, "**") {
+		inner := s[1 : len(s)-1]
+		if !strings.Contains(inner, "*") {
+			return inner
+		}
+	}
+	if len(s) > 2 && strings.HasPrefix(s, "_") && strings.HasSuffix(s, "_") &&
+		!strings.HasPrefix(s, "__") && !strings.HasSuffix(s, "__") {
+		inner := s[1 : len(s)-1]
+		if !hasBoundaryUnderscore(inner) {
+			return inner
+		}
+	}
+	return s
+}
+
+func hasBoundaryUnderscore(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '_' {
+			continue
+		}
+		prevAlnum := i > 0 && isASCIIAlnum(s[i-1])
+		nextAlnum := i+1 < len(s) && isASCIIAlnum(s[i+1])
+		if !prevAlnum || !nextAlnum {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isSpecOrFindingRef(tok string) bool {
+	unwrapped := stripInlineMarkdown(tok)
+	if unwrapped == "" {
+		return false
+	}
+	if specRefRe.MatchString(unwrapped) {
+		return true
+	}
+	for _, sep := range []string{"–", "—"} {
+		if strings.Contains(unwrapped, sep) {
+			parts := strings.Split(unwrapped, sep)
+			if len(parts) == 2 {
+				return singleSpecOrFindingRe.MatchString(stripInlineMarkdown(parts[0])) &&
+					singleSpecOrFindingRe.MatchString(stripInlineMarkdown(parts[1]))
+			}
+			return false
+		}
+	}
+	if parts := strings.Split(unwrapped, "-"); len(parts) == 2 {
+		return singleSpecOrFindingRe.MatchString(stripInlineMarkdown(parts[0])) &&
+			singleSpecOrFindingRe.MatchString(stripInlineMarkdown(parts[1]))
+	}
+	return false
+}
+
+func isSpecOrFindingList(s string) bool {
+	unwrapped := stripInlineMarkdown(s)
+	if unwrapped == "" {
+		return false
+	}
+	fields := strings.FieldsFunc(unwrapped, func(r rune) bool {
+		return r == ',' || r == ';' || r == '/'
+	})
+	if len(fields) == 0 {
+		return false
+	}
+	for _, f := range fields {
+		if !isSpecOrFindingRef(f) {
+			return false
+		}
+	}
+	return true
+}
+
+func fallbackMetadataTitle(segs []string) string {
+	for _, seg := range segs {
+		if val, ok := extractMetadataValue(seg, "surfaces:"); ok && isDescriptiveMetadataValue(val) {
+			return val
+		}
+	}
+	for _, seg := range segs {
+		for _, prefix := range []string{"evidence:", "commit:"} {
+			if val, ok := extractMetadataValue(seg, prefix); ok && isDescriptiveMetadataValue(val) {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func extractMetadataValue(seg, prefix string) (string, bool) {
+	clean := strings.TrimSpace(seg)
+	if strings.HasPrefix(strings.ToLower(clean), prefix) {
+		return strings.TrimSpace(clean[len(prefix):]), true
+	}
+	unwrapped := stripInlineMarkdown(clean)
+	if strings.HasPrefix(strings.ToLower(unwrapped), prefix) {
+		return strings.TrimSpace(unwrapped[len(prefix):]), true
+	}
+	return "", false
+}
+
+func isDescriptiveMetadataValue(val string) bool {
+	unwrapped := stripInlineMarkdown(val)
+	if unwrapped == "" {
+		return false
+	}
+	switch strings.ToLower(unwrapped) {
+	case "pending", "none", "n/a", "-", "tbd":
+		return false
+	}
+	if _, ok := parseStatusMarker(unwrapped); ok {
+		return false
+	}
+	if bareGitSHARe.MatchString(unwrapped) {
+		return false
+	}
+	return true
 }
 
 // parseTaskBracketHeader strips leading metadata/status bracket or parenthesized tags
@@ -965,16 +1165,17 @@ func parseParenMetadataTag(tag string) (string, bool) {
 	if trimmed == "" {
 		return "", false
 	}
-	if specRefRe.MatchString(trimmed) {
+	if isSpecOrFindingList(trimmed) {
 		return "", true
 	}
+	unwrapped := stripInlineMarkdown(trimmed)
 	status := ""
-	for _, part := range strings.Split(trimmed, ",") {
+	for _, part := range strings.Split(unwrapped, ",") {
 		tok := strings.TrimSpace(part)
 		if tok == "" {
 			return "", false
 		}
-		if specRefRe.MatchString(tok) || isParenRouteToken(tok) {
+		if isSpecOrFindingRef(tok) || isParenRouteToken(tok) {
 			continue
 		}
 		if st, ok := parseStatusMarker(tok); ok {
@@ -989,14 +1190,19 @@ func parseParenMetadataTag(tag string) (string, bool) {
 var taskRouteTokens = []string{
 	"inline+verify",
 	"delegated+verify",
+	"inline + verify",
+	"delegated + verify",
+	"inline + delegated",
 	"inline",
 	"delegated",
 }
 
 func isParenRouteToken(tok string) bool {
-	low := strings.ToLower(strings.TrimSpace(tok))
+	cleaned := stripInlineMarkdown(tok)
+	low := strings.ToLower(cleaned)
 	if strings.HasPrefix(low, "route:") {
-		low = strings.TrimSpace(strings.TrimPrefix(low, "route:"))
+		val := strings.TrimSpace(cleaned[len("route:"):])
+		low = strings.ToLower(stripInlineMarkdown(val))
 	}
 	for _, rt := range taskRouteTokens {
 		if low == rt {
@@ -1056,12 +1262,14 @@ func matchesTokenWithDelimiter(low, token string) bool {
 }
 
 func parseStatusMarker(seg string) (string, bool) {
-	low := strings.ToLower(strings.TrimSpace(seg))
+	cleaned := stripInlineMarkdown(seg)
+	low := strings.ToLower(cleaned)
 	if low == "" {
 		return "", false
 	}
 	if strings.HasPrefix(low, "status:") {
-		low = strings.TrimSpace(strings.TrimPrefix(low, "status:"))
+		val := strings.TrimSpace(cleaned[len("status:"):])
+		low = strings.ToLower(stripInlineMarkdown(val))
 	}
 	for _, cand := range taskStatusCandidates {
 		if matchesTokenWithDelimiter(low, cand.prefix) {
@@ -1072,14 +1280,15 @@ func parseStatusMarker(seg string) (string, bool) {
 }
 
 func isMetadataSegment(seg string) bool {
-	low := strings.ToLower(strings.TrimSpace(seg))
+	unwrapped := stripInlineMarkdown(seg)
+	low := strings.ToLower(unwrapped)
 	if low == "" {
 		return true
 	}
-	if specRefRe.MatchString(low) || isParenRouteToken(low) {
+	if isSpecOrFindingList(unwrapped) || isParenRouteToken(unwrapped) {
 		return true
 	}
-	if _, ok := parseStatusMarker(low); ok {
+	if _, ok := parseStatusMarker(unwrapped); ok {
 		return true
 	}
 	for _, rt := range taskRouteTokens {
@@ -1087,5 +1296,14 @@ func isMetadataSegment(seg string) bool {
 			return true
 		}
 	}
-	return strings.HasPrefix(low, "status:") || strings.HasPrefix(low, "route:")
+	if bareGitSHARe.MatchString(unwrapped) {
+		return true
+	}
+	return strings.HasPrefix(low, "status:") ||
+		strings.HasPrefix(low, "route:") ||
+		strings.HasPrefix(low, "commit:") ||
+		strings.HasPrefix(low, "evidence:") ||
+		strings.HasPrefix(low, "spec:") ||
+		strings.HasPrefix(low, "specs:") ||
+		strings.HasPrefix(low, "surfaces:")
 }
