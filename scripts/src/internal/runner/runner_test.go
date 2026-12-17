@@ -3279,12 +3279,16 @@ func TestVerifierScratchNodeModulesLinkingAndCacheIsolation(t *testing.T) {
 
 	// Host cache env vars must be overridden inside verifier scratch.
 	t.Setenv("XDG_CACHE_HOME", "/host/xdg-cache")
-	t.Setenv("npm_config_cache", "/host/npm-cache")
+	t.Setenv("NPM_CONFIG_CACHE", "/host/upper-npm-cache")
+	t.Setenv("YARN_CACHE_FOLDER", "/host/yarn-cache")
+	t.Setenv("CACHE_DIR", "/host/find-cache-dir")
 	t.Setenv("PNPM_HOME", "/host/pnpm-home")
 
 	stubDir := t.TempDir()
+	envOutFile := filepath.Join(stubDir, "child_env.txt")
 	stub := filepath.Join(stubDir, "agy-verify-nm.sh")
 	script := `#!/bin/sh
+env > "` + envOutFile + `"
 PWD_REAL=$(pwd -P)
 ROOT_NM=$(cat node_modules/root-pkg/index.js 2>/dev/null || echo missing)
 FE_NM=$(cat frontend/node_modules/fe-pkg/index.js 2>/dev/null || echo missing)
@@ -3301,11 +3305,15 @@ if [ -e file_nm/node_modules ]; then FILE_NM="present"; fi
 TRACKED_KEEP=$(cat tracked_nm/node_modules/keep 2>/dev/null || echo missing)
 TRACKED_LINK="no"
 if [ -L tracked_nm/node_modules ]; then TRACKED_LINK="yes"; fi
-CACHE_DIR_OK="no"
-if [ -d "$PWD_REAL/.gentle-odd-cache" ]; then CACHE_DIR_OK="yes"; fi
-printf '{"status":"SUCCESS","response":"pwd=%s|root=%s|fe=%s|ui=%s|sub=%s|deep=%s|dist=%s|esc=%s|filenm=%s|tkeep=%s|tlink=%s|cdir=%s|xdg=%s|npm=%s|pnpm=%s"}\n' \
-  "$PWD_REAL" "$ROOT_NM" "$FE_NM" "$UI_NM" "$SUB_NM" "$DEEP_NM" "$DIST_NM" "$ESC_NM" "$FILE_NM" "$TRACKED_KEEP" "$TRACKED_LINK" "$CACHE_DIR_OK" \
-  "$XDG_CACHE_HOME" "$npm_config_cache" "$PNPM_HOME"
+SCRATCH_CACHE_ABSENT="yes"
+if [ -e "$PWD_REAL/.gentle-odd-cache" ]; then SCRATCH_CACHE_ABSENT="no"; fi
+CACHE_PERM_OK="no"
+case "$(ls -ld "$XDG_CACHE_HOME" 2>/dev/null)" in
+  drwx------*) CACHE_PERM_OK="yes" ;;
+esac
+printf '{"status":"SUCCESS","response":"pwd=%s|root=%s|fe=%s|ui=%s|sub=%s|deep=%s|dist=%s|esc=%s|filenm=%s|tkeep=%s|tlink=%s|scabsent=%s|cperm=%s|xdg=%s|npm=%s|yarn=%s|cdir=%s|pnpm=%s"}\n' \
+  "$PWD_REAL" "$ROOT_NM" "$FE_NM" "$UI_NM" "$SUB_NM" "$DEEP_NM" "$DIST_NM" "$ESC_NM" "$FILE_NM" "$TRACKED_KEEP" "$TRACKED_LINK" "$SCRATCH_CACHE_ABSENT" "$CACHE_PERM_OK" \
+  "$XDG_CACHE_HOME" "$npm_config_cache" "$YARN_CACHE_FOLDER" "$CACHE_DIR" "$PNPM_HOME"
 `
 	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -3328,7 +3336,46 @@ printf '{"status":"SUCCESS","response":"pwd=%s|root=%s|fe=%s|ui=%s|sub=%s|deep=%
 		t.Fatalf("scratchDir %q must be removed on cleanup, stat err=%v", res.ScratchDir, statErr)
 	}
 
-	scratchCache := filepath.Join(eval(res.ScratchDir), ".gentle-odd-cache")
+	envRaw, err := os.ReadFile(envOutFile)
+	if err != nil {
+		t.Fatalf("read envOutFile: %v", err)
+	}
+	var childXDG string
+	keyCounts := map[string]int{}
+	for _, line := range strings.Split(strings.TrimSpace(string(envRaw)), "\n") {
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := line[:eq]
+		v := line[eq+1:]
+		for _, target := range []string{"XDG_CACHE_HOME", "npm_config_cache", "YARN_CACHE_FOLDER", "CACHE_DIR", "PNPM_HOME"} {
+			if strings.EqualFold(k, target) {
+				keyCounts[target]++
+				if strings.Contains(v, "/host/") {
+					t.Errorf("host env leak for %s=%q", k, v)
+				}
+				if target == "XDG_CACHE_HOME" {
+					childXDG = v
+				}
+			}
+		}
+	}
+	for _, target := range []string{"XDG_CACHE_HOME", "npm_config_cache", "YARN_CACHE_FOLDER", "CACHE_DIR", "PNPM_HOME"} {
+		if keyCounts[target] != 1 {
+			t.Errorf("expected exactly 1 env entry for %s, got %d:\n%s", target, keyCounts[target], string(envRaw))
+		}
+	}
+	if childXDG == "" {
+		t.Fatalf("child XDG_CACHE_HOME was empty")
+	}
+	if isPathInsideOrEqual(eval(res.ScratchDir), eval(childXDG)) {
+		t.Fatalf("cacheDir %q must be outside scratchDir %q", childXDG, res.ScratchDir)
+	}
+	if _, statErr := os.Stat(childXDG); !os.IsNotExist(statErr) {
+		t.Fatalf("cacheDir %q must be cleaned up on exit, stat err=%v", childXDG, statErr)
+	}
+
 	for _, want := range []string{
 		"root=root-sentinel",
 		"fe=fe-sentinel",
@@ -3340,10 +3387,13 @@ printf '{"status":"SUCCESS","response":"pwd=%s|root=%s|fe=%s|ui=%s|sub=%s|deep=%
 		"filenm=absent",
 		"tkeep=head-keep",
 		"tlink=no",
-		"cdir=yes",
-		"xdg=" + scratchCache,
-		"npm=" + filepath.Join(scratchCache, "npm"),
-		"pnpm=" + filepath.Join(scratchCache, "pnpm"),
+		"scabsent=yes",
+		"cperm=yes",
+		"xdg=" + childXDG,
+		"npm=" + filepath.Join(childXDG, "npm"),
+		"yarn=" + filepath.Join(childXDG, "yarn"),
+		"cdir=" + filepath.Join(childXDG, "cache"),
+		"pnpm=" + filepath.Join(childXDG, "pnpm"),
 	} {
 		if !strings.Contains(res.Output, want) {
 			t.Errorf("output missing %q:\n%s", want, res.Output)
@@ -3392,24 +3442,181 @@ printf '{"status":"SUCCESS","response":"pwd=%s|root=%s|fe=%s|ui=%s|sub=%s|deep=%
 		t.Fatalf("untrusted symlink frontend/node_modules in origRepoRoot must NOT be linked, lstat err=%v", lerr)
 	}
 
-	// Verify .gentle-odd-cache is created with 0700 mode when KeepScratch preserves scratchDir.
+	// Verify KeepScratch preserves scratchDir while still cleaning up the separate cacheDir on exit.
 	resKeep, err := RunTask(context.Background(), TaskSpec{
 		ID:          "v-nm-keep",
 		Role:        "gentle-ai-verify",
 		Cwd:         symRepo,
 		KeepScratch: true,
-		Prompt:      "Risk: item 2 (verify)\ncheck cache mode",
+		Prompt:      "Risk: item 2 (verify)\ncheck cache cleanup with KeepScratch",
 	})
 	if err != nil {
 		t.Fatalf("RunTask KeepScratch failed: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(resKeep.ScratchDir) })
-	cacheInfo, err := os.Stat(filepath.Join(resKeep.ScratchDir, ".gentle-odd-cache"))
-	if err != nil {
-		t.Fatalf("stat .gentle-odd-cache: %v", err)
+	if _, err := os.Stat(resKeep.ScratchDir); err != nil {
+		t.Fatalf("KeepScratch scratchDir %q must exist, stat err=%v", resKeep.ScratchDir, err)
 	}
-	if cacheInfo.Mode().Perm() != 0o700 {
-		t.Fatalf(".gentle-odd-cache mode = %o, want 0700", cacheInfo.Mode().Perm())
+	if _, err := os.Lstat(filepath.Join(resKeep.ScratchDir, ".gentle-odd-cache")); !os.IsNotExist(err) {
+		t.Fatalf(".gentle-odd-cache must NOT be created inside scratchDir, lstat err=%v", err)
+	}
+	envKeepRaw, err := os.ReadFile(envOutFile)
+	if err != nil {
+		t.Fatalf("read envOutFile for KeepScratch: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(envKeepRaw)), "\n") {
+		if strings.HasPrefix(line, "XDG_CACHE_HOME=") {
+			keepCacheDir := strings.TrimPrefix(line, "XDG_CACHE_HOME=")
+			if _, statErr := os.Stat(keepCacheDir); !os.IsNotExist(statErr) {
+				t.Fatalf("sibling cacheDir %q must be removed on exit even when KeepScratch=true", keepCacheDir)
+			}
+		}
+	}
+}
+
+func TestVerifierScratchTrackedSymlinkAliasingAndEnvStrip_R1001_R1002(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearRunnerChildAndOutputEnv(t)
+
+	// R1-001: stripEnvPrefixes matches keys case-insensitively without touching distinct keys.
+	stripped := stripEnvPrefixes([]string{
+		"PATH=/usr/bin",
+		"NPM_CONFIG_CACHE=/host/upper",
+		"Npm_Config_Cache=/host/mixed",
+		"npm_config_cache=/host/lower",
+		"npm_config_cache_other=/keep/me",
+		"YARN_CACHE_FOLDER=/host/yarn",
+		"yarn_cache_folder=/host/yarn-lower",
+		"CACHE_DIR=/host/cache",
+		"PNPM_HOME=/host/pnpm",
+		"XDG_CACHE_HOME=/host/xdg",
+		"NO_EQUALS_ENTRY",
+	}, "XDG_CACHE_HOME", "npm_config_cache", "YARN_CACHE_FOLDER", "CACHE_DIR", "PNPM_HOME")
+	wantRemaining := []string{
+		"PATH=/usr/bin",
+		"npm_config_cache_other=/keep/me",
+		"NO_EQUALS_ENTRY",
+	}
+	if !slices.Equal(stripped, wantRemaining) {
+		t.Fatalf("stripEnvPrefixes() = %v, want %v", stripped, wantRemaining)
+	}
+
+	// R1-002: tracked symlinks `.gentle-odd-cache -> node_modules` and `alias_nm -> node_modules/pkg`
+	// must NOT hijack cacheDir or allow symlink resolution into origRepoRoot/node_modules.
+	repoDir := committedWorkspace(t)
+	if err := os.WriteFile(filepath.Join(repoDir, "package.json"), []byte(`{"name":"root"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "sub", "package.json"), []byte(`{"name":"sub"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("node_modules", filepath.Join(repoDir, ".gentle-odd-cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("node_modules/pkg", filepath.Join(repoDir, "alias_nm")); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "."},
+		{"commit", "-m", "commit symlinks aliasing node_modules"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+
+	// Create untracked real node_modules in root and sub/.
+	if err := os.MkdirAll(filepath.Join(repoDir, "node_modules", "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "node_modules", "pkg", "index.js"), []byte("orig-pkg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "sub", "node_modules", "sub-pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "sub", "node_modules", "sub-pkg", "index.js"), []byte("sub-pkg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("NPM_CONFIG_CACHE", "/host/upper-npm")
+	t.Setenv("YARN_CACHE_FOLDER", "/host/yarn")
+	t.Setenv("CACHE_DIR", "/host/cache")
+
+	stubDir := t.TempDir()
+	envOutFile := filepath.Join(stubDir, "env.txt")
+	stub := filepath.Join(stubDir, "agy-alias-test.sh")
+	script := `#!/bin/sh
+env > "` + envOutFile + `"
+mkdir -p "$XDG_CACHE_HOME" "$npm_config_cache" "$YARN_CACHE_FOLDER" "$CACHE_DIR" "$PNPM_HOME"
+echo "isolated" > "$XDG_CACHE_HOME/marker.txt"
+echo "isolated" > "$npm_config_cache/marker.txt"
+ROOT_NM="absent"
+if [ -e node_modules ]; then ROOT_NM="present"; fi
+SUB_NM="absent"
+if [ -e sub/node_modules/sub-pkg/index.js ]; then SUB_NM="present"; fi
+ALIAS_TARGET="absent"
+if [ -e alias_nm ]; then ALIAS_TARGET="present"; fi
+printf '{"status":"SUCCESS","response":"root_nm=%s|sub_nm=%s|alias=%s|xdg=%s"}\n' \
+  "$ROOT_NM" "$SUB_NM" "$ALIAS_TARGET" "$XDG_CACHE_HOME"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "v-alias",
+		Role:   "gentle-ai-verify",
+		Cwd:    repoDir,
+		Prompt: "Risk: item 2 (verify)\nprobe aliasing",
+	})
+	if err != nil {
+		t.Fatalf("RunTask failed: %v res=%+v", err, res)
+	}
+
+	for _, want := range []string{"root_nm=absent", "sub_nm=present", "alias=absent"} {
+		if !strings.Contains(res.Output, want) {
+			t.Errorf("expected %q in output, got:\n%s", want, res.Output)
+		}
+	}
+
+	// Ensure origRepoRoot/node_modules received zero cache writes.
+	if _, statErr := os.Stat(filepath.Join(repoDir, "node_modules", "marker.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("cache write leaked into origRepoRoot/node_modules/marker.txt")
+	}
+	if _, statErr := os.Stat(filepath.Join(repoDir, "node_modules", "npm")); !os.IsNotExist(statErr) {
+		t.Fatalf("npm cache write leaked into origRepoRoot/node_modules/npm")
+	}
+
+	// Ensure cacheDir was outside scratchDir and was cleaned up on exit.
+	envRaw, err := os.ReadFile(envOutFile)
+	if err != nil {
+		t.Fatalf("read envOutFile: %v", err)
+	}
+	var xdgVal string
+	for _, line := range strings.Split(strings.TrimSpace(string(envRaw)), "\n") {
+		if strings.HasPrefix(line, "XDG_CACHE_HOME=") {
+			xdgVal = strings.TrimPrefix(line, "XDG_CACHE_HOME=")
+		}
+		if strings.Contains(line, "/host/") {
+			for _, key := range []string{"XDG_CACHE_HOME", "NPM_CONFIG_CACHE", "YARN_CACHE_FOLDER", "CACHE_DIR", "PNPM_HOME"} {
+				if strings.HasPrefix(strings.ToUpper(line), key+"=") {
+					t.Errorf("host env leak in child env: %s", line)
+				}
+			}
+		}
+	}
+	if xdgVal == "" {
+		t.Fatalf("missing XDG_CACHE_HOME in child env")
+	}
+	if _, statErr := os.Stat(xdgVal); !os.IsNotExist(statErr) {
+		t.Fatalf("cacheDir %q was not cleaned up on exit", xdgVal)
 	}
 }
 

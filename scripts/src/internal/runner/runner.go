@@ -501,15 +501,17 @@ func resolveTelemetryRepoRoot(cwd, telemetryCwd, repoRootEnv string) string {
 }
 
 func stripEnvPrefixes(environ []string, keys ...string) []string {
-	prefixes := make([]string, len(keys))
-	for i, k := range keys {
-		prefixes[i] = k + "="
-	}
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			out = append(out, entry)
+			continue
+		}
+		envKey := entry[:eq]
 		stripped := false
-		for _, prefix := range prefixes {
-			if strings.HasPrefix(entry, prefix) {
+		for _, k := range keys {
+			if strings.EqualFold(envKey, k) {
 				stripped = true
 				break
 			}
@@ -896,11 +898,92 @@ func resolveSafeOrigDir(canonOrigRoot, slashRel string) (string, bool) {
 	return cur, true
 }
 
+type verifierNodeModulesCandidate struct {
+	scratchNM string
+	evalNM    string
+}
+
+func collectScratchSymlinks(canonScratch string) ([]string, error) {
+	var symlinks []string
+	err := filepath.WalkDir(canonScratch, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink == 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(canonScratch, p)
+		if err != nil {
+			return err
+		}
+		symlinks = append(symlinks, filepath.ToSlash(rel))
+		return nil
+	})
+	return symlinks, err
+}
+
+func traceSymlinkCandidateHits(canonScratch, relSymlink string, candidateSet, tainted map[string]bool) error {
+	cur := canonScratch
+	queue := strings.Split(filepath.ToSlash(relSymlink), "/")
+	symlinksFollowed := 0
+
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			if !isLexicallyInsideOrEqual(canonScratch, cur) {
+				return nil
+			}
+		default:
+			next := filepath.Clean(filepath.Join(cur, seg))
+			if candidateSet[next] {
+				tainted[next] = true
+			}
+			info, err := os.Lstat(next)
+			if err != nil {
+				if os.IsNotExist(err) {
+					cur = next
+					continue
+				}
+				return err
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				symlinksFollowed++
+				if symlinksFollowed > maxSymlinkHops {
+					return fmt.Errorf("symlink %q exceeds max resolution depth", relSymlink)
+				}
+				link, rerr := os.Readlink(next)
+				if rerr != nil {
+					return rerr
+				}
+				if err := validateSafeSymlinkTarget(link, relSymlink); err != nil {
+					return nil
+				}
+				expanded := strings.Split(filepath.ToSlash(link), "/")
+				queue = append(expanded, queue...)
+				continue
+			}
+			cur = next
+		}
+	}
+	return nil
+}
+
 func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
 	canonOrigRoot := normalizeCleanPath(origRepoRoot)
 	canonScratch := normalizeCleanPath(scratchDir)
 
-	return filepath.WalkDir(canonScratch, func(p string, d fs.DirEntry, walkErr error) error {
+	preExistingSymlinks, err := collectScratchSymlinks(canonScratch)
+	if err != nil {
+		return err
+	}
+
+	var candidates []verifierNodeModulesCandidate
+	err = filepath.WalkDir(canonScratch, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -923,7 +1006,7 @@ func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
 			}
 		}
 
-		scratchNM := filepath.Join(p, "node_modules")
+		scratchNM := filepath.Clean(filepath.Join(p, "node_modules"))
 		if _, lerr := os.Lstat(scratchNM); lerr == nil || !os.IsNotExist(lerr) {
 			if depth >= 3 {
 				return filepath.SkipDir
@@ -937,9 +1020,10 @@ func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
 				if evalNM, eerr := filepath.EvalSymlinks(origNM); eerr == nil {
 					evalNM = filepath.Clean(evalNM)
 					if isPathInsideOrEqual(canonOrigRoot, evalNM) && evalNM != canonOrigRoot {
-						if symErr := os.Symlink(evalNM, scratchNM); symErr != nil {
-							return symErr
-						}
+						candidates = append(candidates, verifierNodeModulesCandidate{
+							scratchNM: scratchNM,
+							evalNM:    evalNM,
+						})
 					}
 				}
 			}
@@ -950,6 +1034,48 @@ func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
 		}
 		return nil
 	})
+	if err != nil || len(candidates) == 0 {
+		return err
+	}
+
+	candidateSet := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		candidateSet[c.scratchNM] = true
+	}
+	tainted := make(map[string]bool)
+	for _, relSym := range preExistingSymlinks {
+		if traceErr := traceSymlinkCandidateHits(canonScratch, relSym, candidateSet, tainted); traceErr != nil {
+			return traceErr
+		}
+	}
+
+	var created []verifierNodeModulesCandidate
+	for _, c := range candidates {
+		if tainted[c.scratchNM] {
+			continue
+		}
+		if symErr := os.Symlink(c.evalNM, c.scratchNM); symErr != nil {
+			return symErr
+		}
+		created = append(created, c)
+	}
+
+	// Defense-in-depth: remove any linked node_modules if a pre-existing symlink still resolves into origRepoRoot.
+	for _, relSym := range preExistingSymlinks {
+		evalTarget, eerr := filepath.EvalSymlinks(filepath.Join(canonScratch, filepath.FromSlash(relSym)))
+		if eerr != nil {
+			continue
+		}
+		evalTarget = filepath.Clean(evalTarget)
+		if isPathInsideOrEqual(canonOrigRoot, evalTarget) {
+			for _, c := range created {
+				if isPathInsideOrEqual(c.evalNM, evalTarget) {
+					_ = os.Remove(c.scratchNM)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func prepareVerifierScratch(ctx context.Context, origCwd string, spec TaskSpec) (string, string, func(), error) {
@@ -1136,8 +1262,8 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	}
 	var cacheEnv []string
 	if scratchDir != "" {
-		cacheDir := filepath.Join(scratchDir, ".gentle-odd-cache")
-		if mkErr := os.MkdirAll(cacheDir, 0o700); mkErr != nil {
+		rawCacheDir, mkErr := os.MkdirTemp("", "gentle-odd-verify-cache-*")
+		if mkErr != nil {
 			return RunResult{
 				ID:             spec.ID,
 				Role:           spec.Role,
@@ -1149,10 +1275,17 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 				ScratchDir:     scratchDir,
 			}, mkErr
 		}
-		stripKeys = append(stripKeys, "XDG_CACHE_HOME", "npm_config_cache", "PNPM_HOME")
+		cacheDir := rawCacheDir
+		if eval, evalErr := filepath.EvalSymlinks(rawCacheDir); evalErr == nil {
+			cacheDir = eval
+		}
+		defer func() { _ = os.RemoveAll(cacheDir) }()
+		stripKeys = append(stripKeys, "XDG_CACHE_HOME", "npm_config_cache", "YARN_CACHE_FOLDER", "CACHE_DIR", "PNPM_HOME")
 		cacheEnv = append(cacheEnv,
 			"XDG_CACHE_HOME="+cacheDir,
 			"npm_config_cache="+filepath.Join(cacheDir, "npm"),
+			"YARN_CACHE_FOLDER="+filepath.Join(cacheDir, "yarn"),
+			"CACHE_DIR="+filepath.Join(cacheDir, "cache"),
 			"PNPM_HOME="+filepath.Join(cacheDir, "pnpm"),
 		)
 	}

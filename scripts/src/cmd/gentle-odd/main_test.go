@@ -245,8 +245,12 @@ func TestRun_AgentHelpDocumentsNewFlags(t *testing.T) {
 			}
 			helpText := string(outB) + string(errB)
 			for _, w := range tc.want {
-				if !strings.Contains(helpText, strings.TrimPrefix(w, "--")) {
-					t.Errorf("%v help missing %q:\n%s", tc.args, w, helpText)
+				needle := w
+				if strings.HasPrefix(w, "--") {
+					needle = "-" + strings.TrimPrefix(w, "--")
+				}
+				if !strings.Contains(helpText, needle) {
+					t.Errorf("%v help missing %q (expected %q):\n%s", tc.args, w, needle, helpText)
 				}
 			}
 		})
