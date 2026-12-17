@@ -1695,3 +1695,146 @@ func runRawGentleAI(t *testing.T, bin string, stdin []byte, args ...string) []by
 	}
 	return stdout.Bytes()
 }
+
+func TestParseOrTranslateLensPayloadS3ResilientAndStrict(t *testing.T) {
+	validFinding := `{"id":"R3-001","lens":"review-reliability","location":"internal/rdd/engine.go:250","severity":"WARNING","claim":"Missing edge case test for trailing prose","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["internal/rdd/engine.go:250"]}`
+	validCompact := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected internal/rdd/engine.go:248-287"]}]}}`
+	validCompactFinding := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[` + validFinding + `],"evidence":["Inspected internal/rdd/engine.go:248-287"]}]}}`
+	validNativeClean := `{"evidence":["Inspected internal/rdd/engine.go:248-287"],"findings":[],"inspection":{"paths":["internal/rdd/engine.go"],"status":"completed"}}`
+	validNativeFinding := `{"evidence":["Inspected internal/rdd/engine.go:248-287"],"findings":[` + validFinding + `],"inspection":{"paths":["internal/rdd/engine.go"],"status":"completed"}}`
+
+	t.Run("accepted shapes", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			raw          []byte
+			wantFindings int
+		}{
+			{
+				name: "compact-v2 with trailing prose",
+				raw:  []byte(validCompact + "\nAll checks verified."),
+			},
+			{
+				name:         "compact-v2 in json markdown fence with UTF-8 BOM",
+				raw:          append([]byte("\xef\xbb\xbf```json\n"), []byte(validCompactFinding+"\n```")...),
+				wantFindings: 1,
+			},
+			{
+				name: "unwrapped clean payload",
+				raw:  []byte(`{"lens":"review-reliability","findings":[],"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name:         "unwrapped finding payload",
+				raw:          []byte(`{"lens":"review-reliability","findings":[` + validFinding + `],"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+				wantFindings: 1,
+			},
+			{
+				name: "native payload clean with BOM and trailing prose",
+				raw:  append([]byte("\xef\xbb\xbf"), []byte(validNativeClean+"\nTrailing summary.")...),
+			},
+			{
+				name:         "native payload with valid finding",
+				raw:          []byte(validNativeFinding),
+				wantFindings: 1,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				lr, out, err := parseOrTranslateLensPayload("review-reliability", tc.raw, []string{"internal/rdd/engine.go"})
+				if err != nil {
+					t.Fatalf("expected parseOrTranslateLensPayload to succeed, got %v", err)
+				}
+				if lr.Lens != "review-reliability" || len(lr.Findings) != tc.wantFindings {
+					t.Fatalf("unexpected LensResult: %+v", lr)
+				}
+				var parsed gentleAIReviewerPayload
+				if err := json.Unmarshal(out, &parsed); err != nil {
+					t.Fatalf("translated/extracted output must be pure valid JSON, got %v\nraw:\n%s", err, string(out))
+				}
+				if parsed.Inspection.Status != "completed" || len(parsed.Evidence) == 0 {
+					t.Fatalf("unexpected translated payload: %+v", parsed)
+				}
+			})
+		}
+	})
+
+	t.Run("rejected fail-closed shapes", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			raw     []byte
+			wantErr string
+		}{
+			{
+				name: "unwrapped mismatched lens",
+				raw:  []byte(`{"lens":"review-risk","findings":[],"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name: "unwrapped missing findings",
+				raw:  []byte(`{"lens":"review-reliability","evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name: "unwrapped non-array findings",
+				raw:  []byte(`{"lens":"review-reliability","findings":"none","evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name:    "ambiguous 2-line NDJSON",
+				raw:     []byte(`{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"","claim":"c","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"evidence":["a"]}]}}` + "\n" + validCompact),
+				wantErr: "ambiguous multi-object lens payload",
+			},
+			{
+				name: "compact-v2 empty severity",
+				raw:  []byte(`{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"","claim":"missing test","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"evidence":["Inspected engine.go:1"]}]}}`),
+			},
+			{
+				name: "native empty severity",
+				raw:  []byte(`{"evidence":["Inspected engine.go:1"],"findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"","claim":"missing test","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"inspection":{"paths":["engine.go"],"status":"completed"}}`),
+			},
+			{
+				name: "native invalid severity",
+				raw:  []byte(`{"evidence":["Inspected engine.go:1"],"findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"LOW","claim":"missing test","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"inspection":{"paths":["engine.go"],"status":"completed"}}`),
+			},
+			{
+				name: "native invalid evidence_class",
+				raw:  []byte(`{"evidence":["Inspected engine.go:1"],"findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"WARNING","claim":"missing test","evidence_class":"guess","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"inspection":{"paths":["engine.go"],"status":"completed"}}`),
+			},
+			{
+				name: "native invalid causal_disposition",
+				raw:  []byte(`{"evidence":["Inspected engine.go:1"],"findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"WARNING","claim":"missing test","evidence_class":"deterministic","causal_disposition":"unrelated","proof_refs":["engine.go:1"]}],"inspection":{"paths":["engine.go"],"status":"completed"}}`),
+			},
+			{
+				name: "native missing location",
+				raw:  []byte(`{"evidence":["Inspected engine.go:1"],"findings":[{"id":"R3-001","lens":"review-reliability","location":"   ","severity":"WARNING","claim":"missing test","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"inspection":{"paths":["engine.go"],"status":"completed"}}`),
+			},
+			{
+				name: "native missing claim",
+				raw:  []byte(`{"evidence":["Inspected engine.go:1"],"findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"WARNING","claim":"","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"inspection":{"paths":["engine.go"],"status":"completed"}}`),
+			},
+			{
+				name: "native empty proof_refs",
+				raw:  []byte(`{"evidence":["Inspected engine.go:1"],"findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"WARNING","claim":"missing test","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":[]}],"inspection":{"paths":["engine.go"],"status":"completed"}}`),
+			},
+			{
+				name: "native invalid proof_ref",
+				raw:  []byte(`{"evidence":["Inspected engine.go:1"],"findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"WARNING","claim":"missing test","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["prose without line"]}],"inspection":{"paths":["engine.go"],"status":"completed"}}`),
+			},
+			{
+				name: "native missing findings array",
+				raw:  []byte(`{"evidence":["Inspected engine.go:1"],"inspection":{"paths":["engine.go"],"status":"completed"}}`),
+			},
+			{
+				name: "non-lens empty object",
+				raw:  []byte(`{}`),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, _, err := parseOrTranslateLensPayload("review-reliability", tc.raw, []string{"internal/rdd/engine.go"}); err == nil {
+					t.Fatalf("expected payload %q to be rejected", string(tc.raw))
+				} else if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+			})
+		}
+	})
+}

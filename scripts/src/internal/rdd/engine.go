@@ -1,6 +1,7 @@
 package rdd
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -245,10 +246,247 @@ func loadReceipt(cwd, lineageID string) (*Receipt, string, error) {
 	return bestRec, bestPath, nil
 }
 
+func stripUTF8BOMAndSpace(b []byte) []byte {
+	b = bytes.TrimSpace(b)
+	b = bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})
+	return bytes.TrimSpace(b)
+}
+
+func stripOptionalMarkdownFence(b []byte) []byte {
+	if !bytes.HasPrefix(b, []byte("```")) {
+		return b
+	}
+	if nl := bytes.IndexByte(b, '\n'); nl != -1 {
+		tag := strings.TrimSpace(string(b[3:nl]))
+		if tag == "" || strings.EqualFold(tag, "json") {
+			rest := bytes.TrimSpace(b[nl+1:])
+			if bytes.HasSuffix(rest, []byte("```")) {
+				return stripUTF8BOMAndSpace(rest[:len(rest)-3])
+			}
+		}
+		return b
+	}
+	if bytes.HasSuffix(b, []byte("```")) && len(b) >= 6 {
+		inner := b[3 : len(b)-3]
+		if len(inner) >= 4 && strings.EqualFold(string(inner[:4]), "json") && (len(inner) == 4 || inner[4] == ' ' || inner[4] == '\t') {
+			inner = inner[4:]
+		}
+		return stripUTF8BOMAndSpace(inner)
+	}
+	return b
+}
+
+func isCandidateLensTopMap(top map[string]json.RawMessage) bool {
+	if len(top) == 0 {
+		return false
+	}
+	if _, ok := top["review_result"]; ok {
+		return true
+	}
+	if _, ok := top["inspection"]; ok {
+		return true
+	}
+	if _, ok := top["findings"]; ok {
+		return true
+	}
+	return false
+}
+
+func findBalancedJSONObjectEnd(data []byte, start int) (int, bool) {
+	depth := 0
+	inString := false
+	escaped := false
+	for i := start; i < len(data); i++ {
+		b := data[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+				continue
+			}
+			if b == '"' {
+				inString = false
+				continue
+			}
+			if b == '\n' || b == '\r' {
+				return 0, false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func scanCandidateLensObjects(data []byte) [][]byte {
+	var candidates [][]byte
+	for i := 0; i < len(data); i++ {
+		if data[i] != '{' {
+			continue
+		}
+		end, ok := findBalancedJSONObjectEnd(data, i)
+		if !ok {
+			continue
+		}
+		slice := data[i : end+1]
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(slice, &top); err == nil {
+			if isCandidateLensTopMap(top) {
+				candidates = append(candidates, slice)
+			}
+			i = end
+		}
+	}
+	return candidates
+}
+
+// extractLensPayloadObject deterministically extracts a single lens payload JSON object
+// from raw output, stripping UTF-8 BOM, whitespace, and an optional markdown code fence,
+// and failing closed on 0 or >1 candidate lens objects.
+func extractLensPayloadObject(raw []byte) ([]byte, error) {
+	trimmed := stripOptionalMarkdownFence(stripUTF8BOMAndSpace(raw))
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("empty lens payload")
+	}
+	if trimmed[0] == '{' {
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &top); err == nil {
+			return trimmed, nil
+		}
+	}
+	candidates := scanCandidateLensObjects(trimmed)
+	switch len(candidates) {
+	case 0:
+		return nil, fmt.Errorf("no lens JSON object found (expected object with review_result, inspection, or findings)")
+	case 1:
+		return candidates[0], nil
+	default:
+		return nil, fmt.Errorf("ambiguous multi-object lens payload: found %d lens JSON objects (expected exactly 1)", len(candidates))
+	}
+}
+
+func normalizeUnwrappedCompactV2(expectedLens string, extracted []byte, top map[string]json.RawMessage) ([]byte, error) {
+	_, hasReviewResult := top["review_result"]
+	_, hasInspection := top["inspection"]
+	if hasReviewResult || hasInspection {
+		return extracted, nil
+	}
+	rawFindings, hasFindings := top["findings"]
+	if !hasFindings {
+		return nil, fmt.Errorf("lens payload missing review_result, inspection, or findings")
+	}
+	trimmedFindings := bytes.TrimSpace(rawFindings)
+	if len(trimmedFindings) == 0 || trimmedFindings[0] != '[' {
+		return nil, fmt.Errorf("unwrapped lens payload findings must be a JSON array")
+	}
+
+	var lensRaw json.RawMessage
+	if rl, hasLens := top["lens"]; hasLens {
+		var ls string
+		if err := json.Unmarshal(rl, &ls); err != nil {
+			return nil, fmt.Errorf("unwrapped lens payload invalid lens field: %w", err)
+		}
+		lensRaw = bytes.TrimSpace(rl)
+	} else {
+		b, err := json.Marshal(expectedLens)
+		if err != nil {
+			return nil, err
+		}
+		lensRaw = b
+	}
+
+	evRaw := json.RawMessage("[]")
+	if re, hasEv := top["evidence"]; hasEv {
+		trimmedEv := bytes.TrimSpace(re)
+		if len(trimmedEv) > 0 && string(trimmedEv) != "null" {
+			if trimmedEv[0] != '[' {
+				return nil, fmt.Errorf("unwrapped lens payload evidence must be a JSON array")
+			}
+			evRaw = trimmedEv
+		}
+	}
+
+	type rawLensResult struct {
+		Lens     json.RawMessage `json:"lens"`
+		Findings json.RawMessage `json:"findings"`
+		Evidence json.RawMessage `json:"evidence"`
+	}
+	type rawCompactV2Envelope struct {
+		ReviewResult struct {
+			LensResults []rawLensResult `json:"lens_results"`
+		} `json:"review_result"`
+	}
+	var env rawCompactV2Envelope
+	env.ReviewResult.LensResults = []rawLensResult{
+		{
+			Lens:     lensRaw,
+			Findings: trimmedFindings,
+			Evidence: evRaw,
+		},
+	}
+	normalized, err := json.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	return normalized, nil
+}
+
+func validateFindings(findings []LensFinding) error {
+	for i, f := range findings {
+		if strings.TrimSpace(f.Location) == "" || strings.TrimSpace(f.Claim) == "" {
+			return fmt.Errorf("finding %d missing location or claim", i)
+		}
+		if !validSeverities[f.Severity] {
+			return fmt.Errorf("finding %d invalid severity %q", i, f.Severity)
+		}
+		if !validEvidenceClasses[f.EvidenceClass] {
+			return fmt.Errorf("finding %d invalid evidence_class %q", i, f.EvidenceClass)
+		}
+		if !validDispositions[f.CausalDisposition] {
+			return fmt.Errorf("finding %d invalid causal_disposition %q", i, f.CausalDisposition)
+		}
+		if len(f.ProofRefs) == 0 {
+			return fmt.Errorf("finding %d missing proof_refs", i)
+		}
+		for _, pr := range f.ProofRefs {
+			if !isValidProofRef(pr) {
+				return fmt.Errorf("finding %d invalid proof_ref %q", i, pr)
+			}
+		}
+	}
+	return nil
+}
+
 // ValidateCompactV2 validates one reviewer lens output against the gentle-shell compact-v2 contract.
 func ValidateCompactV2(expectedLens string, raw []byte) (LensResult, error) {
+	extracted, err := extractLensPayloadObject(raw)
+	if err != nil {
+		return LensResult{}, err
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(extracted, &top); err != nil {
+		return LensResult{}, fmt.Errorf("malformed compact-v2 JSON: %w", err)
+	}
+	normalized, err := normalizeUnwrappedCompactV2(expectedLens, extracted, top)
+	if err != nil {
+		return LensResult{}, err
+	}
+
 	var env CompactV2Envelope
-	if err := json.Unmarshal(raw, &env); err != nil {
+	if err := json.Unmarshal(normalized, &env); err != nil {
 		return LensResult{}, fmt.Errorf("malformed compact-v2 JSON: %w", err)
 	}
 	if len(env.ReviewResult.LensResults) != 1 {
@@ -261,27 +499,8 @@ func ValidateCompactV2(expectedLens string, raw []byte) (LensResult, error) {
 	if len(lr.Findings) == 0 && len(lr.Evidence) == 0 {
 		return LensResult{}, fmt.Errorf("clean lens result must include non-empty evidence array")
 	}
-	for i, f := range lr.Findings {
-		if strings.TrimSpace(f.Location) == "" || strings.TrimSpace(f.Claim) == "" {
-			return LensResult{}, fmt.Errorf("finding %d missing location or claim", i)
-		}
-		if !validSeverities[f.Severity] {
-			return LensResult{}, fmt.Errorf("finding %d invalid severity %q", i, f.Severity)
-		}
-		if !validEvidenceClasses[f.EvidenceClass] {
-			return LensResult{}, fmt.Errorf("finding %d invalid evidence_class %q", i, f.EvidenceClass)
-		}
-		if !validDispositions[f.CausalDisposition] {
-			return LensResult{}, fmt.Errorf("finding %d invalid causal_disposition %q", i, f.CausalDisposition)
-		}
-		if len(f.ProofRefs) == 0 {
-			return LensResult{}, fmt.Errorf("finding %d missing proof_refs", i)
-		}
-		for _, pr := range f.ProofRefs {
-			if !isValidProofRef(pr) {
-				return LensResult{}, fmt.Errorf("finding %d invalid proof_ref %q", i, pr)
-			}
-		}
+	if err := validateFindings(lr.Findings); err != nil {
+		return LensResult{}, err
 	}
 	return lr, nil
 }

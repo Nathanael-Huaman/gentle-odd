@@ -1425,3 +1425,136 @@ func TestRDDHelpExitsNil(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateCompactV2ExtractionAndNormalizationS3(t *testing.T) {
+	validFinding := `{"id":"R3-001","lens":"review-reliability","location":"internal/rdd/engine.go:250","severity":"WARNING","claim":"Missing edge case test for trailing prose","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["internal/rdd/engine.go:250"]}`
+	validCompact := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected internal/rdd/engine.go:248-287"]}]}}`
+	validCompactWithFinding := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[` + validFinding + `],"evidence":["Inspected internal/rdd/engine.go:248-287"]}]}}`
+
+	t.Run("accepted shapes", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			raw          []byte
+			wantFindings int
+		}{
+			{
+				name: "valid compact-v2 with trailing prose",
+				raw:  []byte(validCompact + "\n\nSummary: review complete, no blocking issues."),
+			},
+			{
+				name: "valid compact-v2 preceded by non-lens status line and trailing prose",
+				raw:  []byte("{\"event\":\"started\"}\n" + validCompact + "\nDone."),
+			},
+			{
+				name: "valid compact-v2 in json markdown fence with UTF-8 BOM",
+				raw:  append([]byte("\xef\xbb\xbf```json\n"), []byte(validCompactWithFinding+"\n```\n")...),
+				wantFindings: 1,
+			},
+			{
+				name: "valid compact-v2 in plain markdown fence with UTF-8 BOM",
+				raw:  append([]byte("\xef\xbb\xbf```\n"), []byte(validCompact+"\n```")...),
+			},
+			{
+				name: "unwrapped clean lens payload normalized",
+				raw:  []byte(`{"lens":"review-reliability","findings":[],"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name:         "unwrapped lens payload with valid finding normalized",
+				raw:          []byte(`{"lens":"review-reliability","findings":[` + validFinding + `],"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+				wantFindings: 1,
+			},
+			{
+				name: "unwrapped clean payload omitting lens defaults to expectedLens",
+				raw:  []byte(`{"findings":[],"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				lr, err := ValidateCompactV2("review-reliability", tc.raw)
+				if err != nil {
+					t.Fatalf("expected payload to pass, got error: %v", err)
+				}
+				if lr.Lens != "review-reliability" {
+					t.Fatalf("expected lens review-reliability, got %q", lr.Lens)
+				}
+				if len(lr.Findings) != tc.wantFindings {
+					t.Fatalf("expected %d findings, got %d", tc.wantFindings, len(lr.Findings))
+				}
+			})
+		}
+	})
+
+	t.Run("rejected fail-closed shapes", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			raw     []byte
+			wantErr string
+		}{
+			{
+				name: "unwrapped mismatched lens",
+				raw:  []byte(`{"lens":"review-risk","findings":[],"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name: "unwrapped short R3 lens rejected as mismatch",
+				raw:  []byte(`{"lens":"R3","findings":[],"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name: "unwrapped clean without evidence",
+				raw:  []byte(`{"lens":"review-reliability","findings":[]}`),
+			},
+			{
+				name: "unwrapped findings not an array",
+				raw:  []byte(`{"lens":"review-reliability","findings":{},"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name: "unwrapped findings null",
+				raw:  []byte(`{"lens":"review-reliability","findings":null,"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name: "unwrapped missing findings key",
+				raw:  []byte(`{"lens":"review-reliability","evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
+			},
+			{
+				name:    "ambiguous 2-line NDJSON with empty severity on line 1 and valid line 2",
+				raw:     []byte(`{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"","claim":"c","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"evidence":["a"]}]}}` + "\n" + validCompact),
+				wantErr: "ambiguous multi-object lens payload",
+			},
+			{
+				name:    "ambiguous 2-line NDJSON with unwrapped object and compact-v2 object",
+				raw:     []byte(`{"lens":"review-reliability","findings":[],"evidence":["a"]}` + "\n" + validCompact),
+				wantErr: "ambiguous multi-object lens payload",
+			},
+			{
+				name: "compact-v2 finding with empty severity",
+				raw:  []byte(`{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"","claim":"missing test","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"evidence":["Inspected engine.go:1"]}]}}`),
+			},
+			{
+				name: "non-lens empty object",
+				raw:  []byte(`{}`),
+			},
+			{
+				name: "non-lens arbitrary object",
+				raw:  []byte(`{"hello":"world"}`),
+			},
+			{
+				name: "empty payload",
+				raw:  []byte("   \n\t "),
+			},
+			{
+				name: "prose without JSON",
+				raw:  []byte("No findings to report."),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := ValidateCompactV2("review-reliability", tc.raw); err == nil {
+					t.Fatalf("expected payload %q to be rejected", string(tc.raw))
+				} else if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+			})
+		}
+	})
+}

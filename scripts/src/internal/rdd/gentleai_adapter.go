@@ -1477,12 +1477,20 @@ func TranslateCompactV2ToGentleAI(lr LensResult, lens string, inspectedPaths []s
 }
 
 func parseOrTranslateLensPayload(lens string, rawJSON []byte, changedPaths []string) (LensResult, []byte, error) {
+	extracted, err := extractLensPayloadObject(rawJSON)
+	if err != nil {
+		return LensResult{}, nil, err
+	}
 	var top map[string]json.RawMessage
-	if err := json.Unmarshal(rawJSON, &top); err != nil {
+	if err := json.Unmarshal(extracted, &top); err != nil {
 		return LensResult{}, nil, fmt.Errorf("malformed lens JSON: %w", err)
 	}
-	if _, hasCompact := top["review_result"]; hasCompact {
-		lr, err := ValidateCompactV2(lens, rawJSON)
+	_, hasCompact := top["review_result"]
+	_, hasInspection := top["inspection"]
+	_, hasFindings := top["findings"]
+
+	if hasCompact || (!hasInspection && hasFindings) {
+		lr, err := ValidateCompactV2(lens, extracted)
 		if err != nil {
 			return LensResult{}, nil, err
 		}
@@ -1493,9 +1501,20 @@ func parseOrTranslateLensPayload(lens string, rawJSON []byte, changedPaths []str
 		return lr, translated, nil
 	}
 
+	if !hasInspection {
+		return LensResult{}, nil, fmt.Errorf("lens payload missing review_result, inspection, or findings")
+	}
+
 	// Native gentle-ai reviewer JSON ({evidence, findings, inspection})
+	rawFindings, ok := top["findings"]
+	if !ok {
+		return LensResult{}, nil, fmt.Errorf("native gentle-ai reviewer payload missing findings array")
+	}
+	if trimmedFindings := bytes.TrimSpace(rawFindings); len(trimmedFindings) == 0 || trimmedFindings[0] != '[' {
+		return LensResult{}, nil, fmt.Errorf("native gentle-ai reviewer payload findings must be a JSON array")
+	}
 	var native gentleAIReviewerPayload
-	if err := json.Unmarshal(rawJSON, &native); err != nil {
+	if err := json.Unmarshal(extracted, &native); err != nil {
 		return LensResult{}, nil, fmt.Errorf("malformed gentle-ai reviewer JSON: %w", err)
 	}
 	validEv := filterNonPlaceholderEvidence(native.Evidence)
@@ -1518,12 +1537,15 @@ func parseOrTranslateLensPayload(lens string, rawJSON []byte, changedPaths []str
 			ProofRefs:         f.ProofRefs,
 		})
 	}
+	if err := validateFindings(findings); err != nil {
+		return LensResult{}, nil, err
+	}
 	lr := LensResult{
 		Lens:     lens,
 		Findings: findings,
 		Evidence: validEv,
 	}
-	return lr, rawJSON, nil
+	return lr, extracted, nil
 }
 
 func lookupGentleAISubject(subjects []gentleAIArtifactSubject, lens string) (gentleAIArtifactSubject, bool) {
