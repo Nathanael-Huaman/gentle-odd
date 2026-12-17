@@ -2554,6 +2554,45 @@ func TestExtractTarSafelyRejectsTraversalAndSymlinkEscape(t *testing.T) {
 				{name: "a/pwn.txt", typeflag: tar.TypeReg, body: "bad"},
 			},
 		},
+		{
+			name: "chained relative symlink escape to etc/passwd",
+			entries: []struct {
+				name     string
+				typeflag byte
+				body     string
+				linkname string
+				mode     int64
+			}{
+				{name: "a/b", typeflag: tar.TypeSymlink, linkname: ".."},
+				{name: "a/escape", typeflag: tar.TypeSymlink, linkname: "b/../../etc/passwd"},
+			},
+		},
+		{
+			name: "chained relative symlink escape reverse entry order",
+			entries: []struct {
+				name     string
+				typeflag byte
+				body     string
+				linkname string
+				mode     int64
+			}{
+				{name: "a/escape", typeflag: tar.TypeSymlink, linkname: "b/../../nonexistent/secret"},
+				{name: "a/b", typeflag: tar.TypeSymlink, linkname: ".."},
+			},
+		},
+		{
+			name: "symlink loop two-node",
+			entries: []struct {
+				name     string
+				typeflag byte
+				body     string
+				linkname string
+				mode     int64
+			}{
+				{name: "x", typeflag: tar.TypeSymlink, linkname: "y"},
+				{name: "y", typeflag: tar.TypeSymlink, linkname: "x"},
+			},
+		},
 	}
 
 	for _, tc := range malicious {
@@ -2566,7 +2605,45 @@ func TestExtractTarSafelyRejectsTraversalAndSymlinkEscape(t *testing.T) {
 		})
 	}
 
-	t.Run("valid archive with pax header and relative symlink", func(t *testing.T) {
+	t.Run("chained relative symlink escape to existing and nonexistent outside targets removes offending symlink", func(t *testing.T) {
+		parent := t.TempDir()
+		existingOutside := filepath.Join(parent, "outside-secret.txt")
+		if err := os.WriteFile(existingOutside, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name     string
+			linkname string
+		}{
+			{name: "existing outside target", linkname: "b/../outside-secret.txt"},
+			{name: "nonexistent outside target", linkname: "b/../nonexistent-outside.txt"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dest := filepath.Join(parent, "scratch-"+strings.ReplaceAll(tc.name, " ", "-"))
+				if err := os.MkdirAll(dest, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				data := buildTar(t, []struct {
+					name     string
+					typeflag byte
+					body     string
+					linkname string
+					mode     int64
+				}{
+					{name: "a/b", typeflag: tar.TypeSymlink, linkname: ".."},
+					{name: "a/escape", typeflag: tar.TypeSymlink, linkname: tc.linkname},
+				})
+				if err := extractTarSafely(bytes.NewReader(data), dest); err == nil {
+					t.Fatalf("expected extractTarSafely to reject chained symlink escape (%s)", tc.name)
+				}
+				if _, lerr := os.Lstat(filepath.Join(dest, "a", "escape")); !os.IsNotExist(lerr) {
+					t.Fatalf("expected offending symlink a/escape to be removed on failure, lstat err=%v", lerr)
+				}
+			})
+		}
+	})
+
+	t.Run("valid archive with pax header and contained relative symlinks", func(t *testing.T) {
 		dest := t.TempDir()
 		data := buildTar(t, []struct {
 			name     string
@@ -2576,6 +2653,8 @@ func TestExtractTarSafelyRejectsTraversalAndSymlinkEscape(t *testing.T) {
 			mode     int64
 		}{
 			{name: "pax_global_header", typeflag: tar.TypeXGlobalHeader, body: "52 comment=deadbeef\n"},
+			{name: "README.md", typeflag: tar.TypeReg, body: "hello readme"},
+			{name: "a/link", typeflag: tar.TypeSymlink, linkname: "../README.md"},
 			{name: "sub/hello.txt", typeflag: tar.TypeReg, body: "hello"},
 			{name: "sub/alias.txt", typeflag: tar.TypeSymlink, linkname: "hello.txt"},
 		})
@@ -2586,7 +2665,82 @@ func TestExtractTarSafelyRejectsTraversalAndSymlinkEscape(t *testing.T) {
 		if err != nil || string(got) != "hello" {
 			t.Fatalf("extracted file mismatch: err=%v got=%q", err, got)
 		}
+		readmeGot, err := os.ReadFile(filepath.Join(dest, "a", "link"))
+		if err != nil || string(readmeGot) != "hello readme" {
+			t.Fatalf("contained relative symlink read mismatch: err=%v got=%q", err, readmeGot)
+		}
 	})
+}
+
+func TestNegativeTimeoutsFailClosed(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearRunnerChildAndOutputEnv(t)
+
+	dir := organicWorkspace(t, "")
+	stubDir := t.TempDir()
+	callsFile := filepath.Join(stubDir, "calls.txt")
+	stub := filepath.Join(stubDir, "agy-timeout.sh")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho called >> \""+callsFile+"\"\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	// 1. TaskSpec.UnmarshalJSON rejects negative timeout_seconds and timeoutSeconds.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "snake_case negative", raw: `{"role":"review-risk","prompt":"audit","timeout_seconds":-10}`},
+		{name: "camelCase negative", raw: `{"role":"review-risk","prompt":"audit","timeoutSeconds":-10}`},
+		{name: "mixed positive camel negative snake", raw: `{"role":"review-risk","prompt":"audit","timeoutSeconds":30,"timeout_seconds":-10}`},
+		{name: "mixed negative camel positive snake", raw: `{"role":"review-risk","prompt":"audit","timeoutSeconds":-10,"timeout_seconds":30}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var spec TaskSpec
+			err := json.Unmarshal([]byte(tc.raw), &spec)
+			if err == nil {
+				t.Fatalf("expected UnmarshalJSON to fail closed on %s, got spec=%+v", tc.name, spec)
+			}
+			if !strings.Contains(err.Error(), ">= 0") {
+				t.Errorf("expected clear >= 0 error, got: %v", err)
+			}
+		})
+	}
+
+	// 2. parseParallelSpecData rejects negative task timeouts in both array and object specs.
+	if _, err := parseParallelSpecData([]byte(`[{"role":"review-risk","prompt":"audit","timeout_seconds":-10}]`), ParallelDefaults{}); err == nil {
+		t.Errorf("expected parseParallelSpecData to reject negative task timeout_seconds")
+	}
+	if _, err := parseParallelSpecData([]byte(`{"tasks":[{"role":"review-risk","prompt":"audit","timeoutSeconds":-10}]}`), ParallelDefaults{}); err == nil {
+		t.Errorf("expected parseParallelSpecData to reject negative task timeoutSeconds")
+	}
+
+	// 3. RunTask fails closed on negative TimeoutSec and negative Timeout.
+	if _, err := RunTask(context.Background(), TaskSpec{
+		Role:       "review-risk",
+		Cwd:        dir,
+		Prompt:     "audit",
+		TimeoutSec: -10,
+	}); err == nil || !strings.Contains(err.Error(), ">= 0") {
+		t.Fatalf("expected RunTask to fail closed on negative TimeoutSec, got %v", err)
+	}
+	if _, err := RunTask(context.Background(), TaskSpec{
+		Role:    "review-risk",
+		Cwd:     dir,
+		Prompt:  "audit",
+		Timeout: -5 * time.Second,
+	}); err == nil || !strings.Contains(err.Error(), ">= 0") {
+		t.Fatalf("expected RunTask to fail closed on negative Timeout, got %v", err)
+	}
+
+	// 4. `agent run --timeout -5` fails closed without invoking agy.
+	if err := RunCLI([]string{"run", "--role", "review-risk", "--cwd", dir, "--prompt", "audit", "--timeout", "-5", "--json"}); err == nil || !strings.Contains(err.Error(), ">= 0") {
+		t.Fatalf("expected RunCLI agent run --timeout -5 to fail closed with clear error, got %v", err)
+	}
+
+	if _, statErr := os.Stat(callsFile); !os.IsNotExist(statErr) {
+		t.Fatalf("agy must not be invoked when timeout is negative")
+	}
 }
 
 func TestJSONSchemaPreflightValidation(t *testing.T) {

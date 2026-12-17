@@ -131,7 +131,10 @@ func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 	if strings.TrimSpace(t.JSONSchema) == "" && strings.TrimSpace(raw.JSONSchemaSnake) != "" {
 		t.JSONSchema = raw.JSONSchemaSnake
 	}
-	if t.TimeoutSec == 0 && raw.TimeoutSecSnake > 0 {
+	if raw.TimeoutSecSnake < 0 || t.TimeoutSec < 0 {
+		return fmt.Errorf("timeoutSeconds/timeout_seconds must be >= 0")
+	}
+	if t.TimeoutSec == 0 && raw.TimeoutSecSnake != 0 {
 		t.TimeoutSec = raw.TimeoutSecSnake
 	}
 	if !t.IsolateScratch && (raw.IsolateScratchCamel || raw.Scratch) {
@@ -609,6 +612,74 @@ func ensureSafeParentDirs(destRoot, targetPath string) error {
 	return nil
 }
 
+const maxSymlinkHops = 64
+
+func isLexicallyInsideOrEqual(root, candidate string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func validateSafeSymlinkTarget(link, relPath string) error {
+	if link == "" || strings.ContainsRune(link, '\x00') || strings.ContainsRune(link, '\\') ||
+		strings.HasPrefix(link, "/") || filepath.IsAbs(link) {
+		return fmt.Errorf("unsafe symlink target %q for %q", link, relPath)
+	}
+	return nil
+}
+
+// verifyExtractedSymlink resolves relSymlink component-by-component from canonical destRoot,
+// following chained symlinks (including dangling targets) while rejecting symlink loops and escapes outside destRoot.
+func verifyExtractedSymlink(destRoot, relSymlink string) error {
+	cur := destRoot
+	queue := strings.Split(filepath.ToSlash(relSymlink), "/")
+	symlinksFollowed := 0
+
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			if !isLexicallyInsideOrEqual(destRoot, cur) {
+				return fmt.Errorf("symlink %q escapes scratch root", relSymlink)
+			}
+		default:
+			next := filepath.Join(cur, seg)
+			info, err := os.Lstat(next)
+			if err != nil {
+				if os.IsNotExist(err) {
+					cur = next
+					continue
+				}
+				return fmt.Errorf("verify symlink %q: %w", relSymlink, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				symlinksFollowed++
+				if symlinksFollowed > maxSymlinkHops {
+					return fmt.Errorf("symlink %q exceeds max resolution depth (possible symlink loop)", relSymlink)
+				}
+				link, rerr := os.Readlink(next)
+				if rerr != nil {
+					return fmt.Errorf("read symlink %q: %w", relSymlink, rerr)
+				}
+				if err := validateSafeSymlinkTarget(link, relSymlink); err != nil {
+					return err
+				}
+				expanded := strings.Split(filepath.ToSlash(link), "/")
+				queue = append(expanded, queue...)
+				continue
+			}
+			cur = next
+		}
+	}
+	if !isLexicallyInsideOrEqual(destRoot, cur) {
+		return fmt.Errorf("symlink %q escapes scratch root", relSymlink)
+	}
+	return nil
+}
+
 // extractTarSafely extracts a tar stream into destDir without relying on external tar,
 // failing closed on path traversal, absolute paths, symlink escapes, or traversing symlinks.
 func extractTarSafely(r io.Reader, destDir string) error {
@@ -621,6 +692,7 @@ func extractTarSafely(r io.Reader, destDir string) error {
 	}
 	destRoot = filepath.Clean(destRoot)
 
+	var extractedSymlinks []string
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -689,9 +761,8 @@ func extractTarSafely(r io.Reader, destDir string) error {
 
 		case tar.TypeSymlink:
 			link := hdr.Linkname
-			if link == "" || strings.ContainsRune(link, '\x00') || strings.ContainsRune(link, '\\') ||
-				strings.HasPrefix(link, "/") || filepath.IsAbs(link) {
-				return fmt.Errorf("unsafe symlink target %q for %q", link, cleanRel)
+			if err := validateSafeSymlinkTarget(link, cleanRel); err != nil {
+				return err
 			}
 			resolved := path.Clean(path.Join(path.Dir(cleanRel), link))
 			if resolved == ".." || strings.HasPrefix(resolved, "../") || path.IsAbs(resolved) {
@@ -700,6 +771,7 @@ func extractTarSafely(r io.Reader, destDir string) error {
 			if err := os.Symlink(link, targetPath); err != nil {
 				return err
 			}
+			extractedSymlinks = append(extractedSymlinks, cleanRel)
 
 		case tar.TypeLink:
 			cleanLink, err := validateSafeTarRelPath(hdr.Linkname, false)
@@ -720,6 +792,14 @@ func extractTarSafely(r io.Reader, destDir string) error {
 
 		default:
 			return fmt.Errorf("unsupported tar entry type %q for %q", hdr.Typeflag, hdr.Name)
+		}
+	}
+	for _, rel := range extractedSymlinks {
+		if err := verifyExtractedSymlink(destRoot, rel); err != nil {
+			for _, sym := range extractedSymlinks {
+				_ = os.Remove(filepath.Join(destRoot, filepath.FromSlash(sym)))
+			}
+			return err
 		}
 	}
 	return nil
@@ -806,6 +886,10 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	if currentDepth() >= 1 {
 		return RunResult{ID: spec.ID, Role: spec.Role, ExitCode: 1, Error: "child subagents cannot spawn nested subagents (max depth 1)"},
 			fmt.Errorf("child subagents cannot spawn nested subagents")
+	}
+	if spec.Timeout < 0 || spec.TimeoutSec < 0 {
+		err := fmt.Errorf("timeout must be >= 0")
+		return RunResult{ID: spec.ID, Role: spec.Role, ExitCode: 1, Error: err.Error()}, err
 	}
 	if strings.TrimSpace(spec.Prompt) == "" && strings.TrimSpace(spec.PromptFile) != "" {
 		data, err := os.ReadFile(expandHomePath(spec.PromptFile))
@@ -1173,6 +1257,9 @@ func ValidateParallelSpecs(specs []TaskSpec) error {
 	}
 	parallelBatch := countWriters(specs) >= 2
 	for i, s := range specs {
+		if s.Timeout < 0 || s.TimeoutSec < 0 {
+			return fmt.Errorf("task %s (%s): timeout must be >= 0", parallelTaskLabel(i, s), s.Role)
+		}
 		cwd := expandHomePath(strings.TrimSpace(s.Cwd))
 		if cwd == "" {
 			cwd, _ = os.Getwd()
@@ -1204,6 +1291,9 @@ func ValidateParallelSpecs(specs []TaskSpec) error {
 	}
 	var writers []writerInfo
 	for i, s := range specs {
+		if s.Timeout < 0 || s.TimeoutSec < 0 {
+			return fmt.Errorf("task %s (%s): timeout must be >= 0", parallelTaskLabel(i, s), s.Role)
+		}
 		if WriterRoles[s.Role] {
 			validated, err := guard.ValidateSurfaces(s.Surfaces)
 			if err != nil {
@@ -1433,6 +1523,9 @@ func RunCLI(args []string) error {
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
 		if err != nil {
 			return err
+		}
+		if *timeoutSec < 0 {
+			return fmt.Errorf("--timeout must be >= 0")
 		}
 		spec := TaskSpec{
 			Role:           *role,
