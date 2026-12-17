@@ -659,7 +659,6 @@ func TestCheckChildShellMutation_JDB001(t *testing.T) {
 		"tsc",
 		`agy -p "hello"`,
 		"npm install",
-		"npm run build",
 		"cargo build",
 		"cargo run",
 		// Mutating or unsafe git commands
@@ -738,6 +737,12 @@ func TestCheckChildShellMutation_JDB001(t *testing.T) {
 		if _, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); !isBlocked {
 			t.Errorf("writer child should also block %q via strict allowlist", cmd)
 		}
+	}
+	if _, isBlocked := CheckChildShellMutation("npm run build", repo, true, nil); !isBlocked {
+		t.Errorf("read-only child should block %q", "npm run build")
+	}
+	if reason, isBlocked := CheckChildShellMutation("npm run build", repo, false, surfaces); isBlocked {
+		t.Errorf("writer child should allow %q, blocked: %s", "npm run build", reason)
 	}
 
 	allowed := []string{
@@ -2359,8 +2364,6 @@ func TestChildPkgMgrDirFlagsAndExecAllowlist_S1(t *testing.T) {
 		"pnpm install",
 		"pnpm remove lodash",
 		"pnpm publish",
-		"pnpm build",
-		"pnpm run build",
 		"npm run dev",
 		"yarn add foo",
 		"bun install",
@@ -2376,6 +2379,14 @@ func TestChildPkgMgrDirFlagsAndExecAllowlist_S1(t *testing.T) {
 		}
 		if _, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); !blocked {
 			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+	for _, cmd := range []string{"pnpm build", "pnpm run build"} {
+		if _, blocked := CheckChildShellMutation(cmd, repo, true, nil); !blocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if reason, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); blocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
 		}
 	}
 }
@@ -2743,5 +2754,297 @@ func TestChildGuardT8_RISK005(t *testing.T) {
 	}
 	if reason, isBlocked := CheckChildShellMutationForRole("pnpm -C frontend test", repo, true, nil, "gentle-ai-verify", scratch); isBlocked {
 		t.Errorf("RISK-005 disjoint scratch verifier should allow relative frontend dir, blocked: %s", reason)
+	}
+}
+
+func TestChildNodeCheckContainment_S5a(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	scratch := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(repo, "src", "auth"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "web", "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "src", "auth", "a.js"), []byte("console.log(1)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "apps", "web", "src", "index.mjs"), []byte("export {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "evil.js"), []byte("console.log('evil')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "evil.js"), filepath.Join(repo, "escape.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-outside-dir/evil.js", filepath.Join(repo, "dangling.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "evil.js"), filepath.Join(repo, "apps", "web", "escape-sub.js")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(scratch, "app.js"), []byte("console.log(2)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "evil.js"), filepath.Join(scratch, "escape.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repo, filepath.Join(scratch, "repo-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	surfaces := []string{"apps/web/**"}
+
+	allowedRepo := []string{
+		"node --check src/auth/a.js",
+		"node -c src/auth/a.js",
+		"node --no-warnings --check src/auth/a.js apps/web/src/index.mjs",
+		"node --no-warnings -c apps/web/src/index.mjs",
+		"pnpm exec node --check src/auth/a.js",
+		"pnpm exec -- node --no-warnings -c src/auth/a.js",
+		"pnpm -C apps/web exec node --check src/index.mjs",
+		"npm exec -- node -c src/auth/a.js",
+		"yarn exec node --no-warnings --check src/auth/a.js",
+		"pnpm --dir=apps/web exec node -c src/index.mjs",
+	}
+	for _, cmd := range allowedRepo {
+		if reason, blocked := CheckChildShellMutation(cmd, repo, true, nil); blocked {
+			t.Errorf("read-only child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); blocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+
+	allowedScratch := []string{
+		"node --check app.js",
+		"node -c ./app.js",
+		"node --no-warnings -c app.js",
+		"pnpm exec node --no-warnings -c app.js",
+	}
+	for _, cmd := range allowedScratch {
+		if reason, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); blocked {
+			t.Errorf("scratch verifier should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+
+	blockedAll := []string{
+		"node --check",
+		"node -c",
+		"node --no-warnings --check",
+		"node --no-warnings -c",
+		"pnpm exec node --check",
+		"npm exec -- node -c",
+		"node --check ../evil.js",
+		"node -c apps/../../evil.js",
+		"pnpm -C apps/web exec node --check ../auth/a.js",
+		"pnpm -C apps/web exec node -c ../../evil.js",
+		"node --check /etc/passwd",
+		"node -c " + filepath.Join(outside, "evil.js"),
+		"node --check " + filepath.Join(repo, "src", "auth", "a.js"),
+		"pnpm exec node --check /tmp/x.js",
+		"node --check escape.js",
+		"node -c escape-dir/evil.js",
+		"node --check dangling.js",
+		"pnpm -C apps/web exec node --check escape-sub.js",
+		"node --check -",
+		"node -c -",
+		"node --check .",
+		"node -c ./",
+		"node --check src/",
+		"pnpm exec node --check -",
+		`node --check 'src\auth\a.js'`,
+		`node -c '..\evil.js'`,
+		`node --check '\etc\passwd'`,
+		`pnpm exec node --check 'src\auth\a.js'`,
+		`node --check -e "1"`,
+		`node -c --eval "1"`,
+		`node --check -p "1"`,
+		`node --check --print "1"`,
+		"node --check -r evil.js src/auth/a.js",
+		"node --check --require evil.js src/auth/a.js",
+		"node --check --import evil.mjs src/auth/a.js",
+		"node --check --loader evil.mjs src/auth/a.js",
+		"node --check --experimental-loader evil.mjs src/auth/a.js",
+		"node --check --test src/auth/a.js",
+		"node --check --unknown src/auth/a.js",
+		`node --no-warnings -e "1"`,
+		`node -e "process.exit(1)"`,
+		`python3 -c "print(1)"`,
+		`pnpm exec node -e "1"`,
+		"pnpm exec node --test src/auth/a.js",
+		"pnpm exec node --version",
+		"bun exec node --check src/auth/a.js",
+		"node --check $FILE",
+		"node --check {src/auth/a.js,apps/web/src/index.mjs}",
+		"node --check -- src/auth/a.js",
+	}
+	for _, cmd := range blockedAll {
+		if _, blocked := CheckChildShellMutation(cmd, repo, true, nil); !blocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); !blocked {
+			t.Errorf("writer child should block %q", cmd)
+		}
+	}
+
+	for _, cmd := range []string{
+		"node --check escape.js",
+		"node --check repo-link/src/auth/a.js",
+		"pnpm exec node --check ../evil.js",
+	} {
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); !blocked {
+			t.Errorf("scratch verifier should block %q", cmd)
+		}
+	}
+}
+
+func TestChildPkgMgrBuildAndNextBuild_S5b(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	scratch := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(scratch, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(scratch, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repo, filepath.Join(scratch, "repo-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	surfaces := []string{"apps/web/**"}
+
+	buildAllowed := []string{
+		"pnpm build",
+		"pnpm run build",
+		"npm run build",
+		"yarn build",
+		"yarn run build",
+		"bun run build",
+		"bun build",
+		"pnpm -C apps/web build",
+		"pnpm --dir=apps/web run build",
+		"npm --prefix apps/web run build",
+		"yarn --cwd apps/web build",
+		"bun --cwd=apps/web run build",
+		"pnpm build --silent",
+		"npm run build -s",
+		"pnpm exec next build",
+		"pnpm exec -- next build",
+		"pnpm -C apps/web exec next build",
+		"npm exec -- next build",
+		"yarn exec next build",
+		"pnpm exec next build --no-lint --debug --webpack --turbopack",
+	}
+
+	// 1. Bounded worker (readOnly=false) allows build and exec next build.
+	for _, cmd := range buildAllowed {
+		if reason, blocked := CheckChildShellMutationForRole(cmd, repo, false, surfaces, "gentle-ai-worker", repo); blocked {
+			t.Errorf("writer child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+
+	// 2. Disjoint scratch gentle-ai-verify allows build and exec next build.
+	for _, cmd := range buildAllowed {
+		if reason, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); blocked {
+			t.Errorf("scratch verifier should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+
+	// 3. Read-only roles in repo (and gentle-ai-verify in non-scratch / overlapping / empty repoRoot) MUST deny build and next build.
+	for _, cmd := range buildAllowed {
+		for _, roRole := range []string{"gentle-ai-explore", "review-risk", "gentle-ai-verify", ""} {
+			if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, roRole, repo); !blocked {
+				t.Errorf("read-only role=%q in repoRoot should block %q", roRole, cmd)
+			}
+		}
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-worker", scratch); !blocked {
+			t.Errorf("readOnly=true worker in scratch should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutationForRole(cmd, "", true, nil, "gentle-ai-verify", scratch); !blocked {
+			t.Errorf("gentle-ai-verify with empty repoRoot should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutationForRole(cmd, scratch, true, nil, "gentle-ai-verify", scratch); !blocked {
+			t.Errorf("gentle-ai-verify with overlapping repoRoot==scratch should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", os.TempDir()); !blocked {
+			t.Errorf("gentle-ai-verify in os.TempDir() root should block %q", cmd)
+		}
+	}
+
+	// 4. Scratch verifier MUST NOT direct build into repoRoot via -C / --dir / symlink.
+	for _, cmd := range []string{
+		"pnpm -C " + filepath.Join(repo, "apps", "web") + " build",
+		"pnpm -C " + repo + " exec next build",
+		"pnpm -C ./repo-link build",
+		"pnpm -C ./escape-dir build",
+	} {
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); !blocked {
+			t.Errorf("scratch verifier should block repo/escaping target %q", cmd)
+		}
+	}
+
+	// 5. Blocked flags, subcommands, and safety invariants for ALL roles (including writer & scratch verifier).
+	alwaysBlocked := []string{
+		"npm run build --script-shell=/bin/sh",
+		"pnpm build --script-shell=/bin/sh",
+		"pnpm build -- --watch",
+		"pnpm run build -- --outDir dist",
+		"pnpm build --watch",
+		"pnpm build extra",
+		"bun build src/index.ts --outfile=out.js",
+		"pnpm -C ../outside build",
+		"pnpm -C ./escape-dir exec next build",
+		"pnpm -C ./escape-dir/.. build",
+		"bun exec next build",
+		"next build",
+		"pnpm exec next",
+		"pnpm exec next dev",
+		"pnpm exec next start",
+		"pnpm exec next export",
+		"pnpm exec next telemetry",
+		"pnpm exec next lint",
+		"pnpm exec next info",
+		"pnpm exec next build ../outside",
+		"pnpm exec next build /tmp/out",
+		"pnpm exec next build --profile",
+		"pnpm exec next build --experimental-build-mode=compile",
+		"pnpm exec next build --outDir=dist",
+		"pnpm exec next build --config evil.js",
+		"pnpm exec next build --no-lint=false",
+		"pnpm exec next build -- --debug",
+		"pnpm exec next build $ARG",
+		"mktemp -d",
+		"tar -xf archive.tar",
+		"cp a b",
+		"git clone https://example.com/repo.git",
+		`node -e "process.exit(1)"`,
+		`python3 -c "print(1)"`,
+	}
+	for _, cmd := range alwaysBlocked {
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, false, surfaces, "gentle-ai-worker", repo); !blocked {
+			t.Errorf("writer should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); !blocked {
+			t.Errorf("scratch verifier should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-explore", repo); !blocked {
+			t.Errorf("read-only explorer should block %q", cmd)
+		}
 	}
 }

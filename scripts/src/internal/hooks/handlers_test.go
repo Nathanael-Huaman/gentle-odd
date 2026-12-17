@@ -4722,3 +4722,127 @@ func TestChildCmdCwdConflictFailClosed_RISK001(t *testing.T) {
 		t.Fatalf("native child with conflicting Cwd/cwd = %+v, want deny", nativeOut)
 	}
 }
+
+func TestChildSessionStartMCPBoundaryNotice_S2c(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	// 1. Headless child SessionStart includes MCP boundary notice alongside hygiene and codegraph lines.
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+
+	for _, withCodegraph := range []bool{false, true} {
+		repo := initHookRepo(t)
+		if withCodegraph {
+			if err := os.MkdirAll(filepath.Join(repo, ".codegraph"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		childOut := HandleSessionStart(CommonInput{Cwd: repo})
+		if len(childOut.InjectSteps) != 1 || childOut.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("expected 1 SystemMessage for child SessionStart, got %+v", childOut)
+		}
+		msg := childOut.InjectSteps[0].SystemMessage.SystemMessage
+		for _, want := range []string{
+			"MCP BOUNDARY:",
+			"gentle_design*",
+			"mem_*",
+			"codegraph_*",
+			"auto-denied",
+			"coordinator",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("child SessionStart (withCodegraph=%v) missing %q in:\n%s", withCodegraph, want, msg)
+			}
+		}
+	}
+
+	// 2. Parent SessionStart must NOT emit the child-only MCP boundary notice.
+	clearChildEnv(t)
+	parentRepo := initHookRepo(t)
+	parentOut := HandleSessionStart(CommonInput{Cwd: parentRepo})
+	if len(parentOut.InjectSteps) != 1 || parentOut.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SystemMessage for parent SessionStart, got %+v", parentOut)
+	}
+	parentMsg := parentOut.InjectSteps[0].SystemMessage.SystemMessage
+	if strings.Contains(parentMsg, "MCP BOUNDARY:") || strings.Contains(parentMsg, "HEADLESS COMMAND HYGIENE:") {
+		t.Fatalf("parent SessionStart must not emit child-only notices, got:\n%s", parentMsg)
+	}
+}
+
+func TestPreToolUseChildBuildAndNodeCheck_S5(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	scratch := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "apps", "web", "index.js"), []byte("console.log(1)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scratch, "app.js"), []byte("console.log(2)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	invoke := func(cmd, cwd string) string {
+		return HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: cwd},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		}).Decision
+	}
+
+	// 1. Bounded worker with valid surfaces allows build, exec next build, and contained node --check.
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["apps/web/**"]`)
+
+	for _, cmd := range []string{"pnpm build", "pnpm exec next build --no-lint", "node --check apps/web/index.js"} {
+		if got := invoke(cmd, repo); got != "allow" {
+			t.Errorf("worker with surfaces cmd=%q = %s, want allow", cmd, got)
+		}
+	}
+	for _, cmd := range []string{"pnpm exec next dev", "node --check ../outside.js", `node -e "1"`} {
+		if got := invoke(cmd, repo); got != "deny" {
+			t.Errorf("worker with surfaces cmd=%q = %s, want deny", cmd, got)
+		}
+	}
+
+	// 2. Worker without surfaces (readOnly=true) denies build.
+	t.Setenv(runner.EnvAllowedSurfaces, "")
+	if got := invoke("pnpm build", repo); got != "deny" {
+		t.Errorf("worker without surfaces pnpm build = %s, want deny", got)
+	}
+
+	// 3. Read-only explorer denies build/next build, allows contained node --check.
+	t.Setenv(runner.EnvRole, "gentle-ai-explore")
+	if got := invoke("pnpm build", repo); got != "deny" {
+		t.Errorf("explore pnpm build = %s, want deny", got)
+	}
+	if got := invoke("pnpm exec next build", repo); got != "deny" {
+		t.Errorf("explore next build = %s, want deny", got)
+	}
+	if got := invoke("node --check apps/web/index.js", repo); got != "allow" {
+		t.Errorf("explore node --check = %s, want allow", got)
+	}
+
+	// 4. Verifier on repoRoot denies build; verifier in disjoint temp scratch allows build/next build/node --check.
+	t.Setenv(runner.EnvRole, "gentle-ai-verify")
+	if got := invoke("pnpm build", repo); got != "deny" {
+		t.Errorf("verify on repoRoot pnpm build = %s, want deny", got)
+	}
+	for _, cmd := range []string{"pnpm build", "pnpm exec next build", "node --check app.js"} {
+		if got := invoke(cmd, scratch); got != "allow" {
+			t.Errorf("verify in disjoint scratch cmd=%q = %s, want allow", cmd, got)
+		}
+	}
+	if got := invoke("pnpm -C "+repo+" build", scratch); got != "deny" {
+		t.Errorf("verify in scratch targeting repoRoot = %s, want deny", got)
+	}
+}

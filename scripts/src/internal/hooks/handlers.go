@@ -336,6 +336,7 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 			childLines = append(childLines, "Allowed edit surfaces (enforced at runtime): "+rawSurfaces)
 		}
 		childLines = append(childLines, "HEADLESS COMMAND HYGIENE: Use read_file/edit_file/write_file for all file inspection and edits (NEVER run ls, find, grep, or cat via shell). When running tests or checks, execute ONE simple prefix-matchable command per call (e.g. 'node --test src/foo.test.js', 'npm test', 'go test ./...', 'git status --short') — NEVER chain commands with &&, ||, ;, pipes |, subshells $(...), or stderr redirections, because headless Antigravity prefix-matches single allowlisted binaries.")
+		childLines = append(childLines, "MCP BOUNDARY: MCP tools (gentle_design*, mem_*, codegraph_*) are unavailable and auto-denied in headless mode — do NOT call MCP tools; report any needed MCP actions back to the coordinator in your handoff.")
 		cwd := resolveWorkingDir(in)
 		if hasCodegraphIndex(cwd) {
 			childLines = append(childLines, "CODEGRAPH: .codegraph/ index detected. You may use codegraph_explore (read-only) to locate code, or read_file directly; NEVER run codegraph index.")

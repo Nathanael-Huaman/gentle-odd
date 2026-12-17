@@ -2195,7 +2195,7 @@ func CheckChildShellMutationForRole(command, repoRoot string, readOnly bool, all
 				return false
 			}
 		case *syntax.CallExpr:
-			if reason, blocked := checkChildCallExpr(n, role, cwd, repoRoot); blocked {
+			if reason, blocked := checkChildCallExpr(n, readOnly, role, cwd, repoRoot); blocked {
 				blockReason = reason
 				return false
 			}
@@ -2285,7 +2285,7 @@ func checkChildRedirect(r *syntax.Redirect) (string, bool) {
 	}
 }
 
-func checkChildCallExpr(call *syntax.CallExpr, role, cwd, repoRoot string) (string, bool) {
+func checkChildCallExpr(call *syntax.CallExpr, readOnly bool, role, cwd, repoRoot string) (string, bool) {
 	if len(call.Args) == 0 {
 		return "Gentle ODD child safety blocked bare variable assignment without command.", true
 	}
@@ -2335,7 +2335,7 @@ func checkChildCallExpr(call *syntax.CallExpr, role, cwd, repoRoot string) (stri
 		}
 		return "", false
 	case "node":
-		if reason, blocked := checkChildNodeCommand(args); blocked {
+		if reason, blocked := checkChildNodeCommand(args, cwd, cwd, repoRoot); blocked {
 			if role == "gentle-ai-verify" && verifierNodeScratch(args, cwd, repoRoot) {
 				return "", false
 			}
@@ -2343,7 +2343,7 @@ func checkChildCallExpr(call *syntax.CallExpr, role, cwd, repoRoot string) (stri
 		}
 		return "", false
 	case "npm", "pnpm", "yarn", "bun":
-		return checkChildPkgMgrCommand(head, args, cwd, repoRoot)
+		return checkChildPkgMgrCommand(head, args, readOnly, role, cwd, repoRoot)
 	case "cargo":
 		return checkChildCargoCommand(args)
 	case "pytest", "jest", "vitest", "mocha", "rspec", "phpunit":
@@ -3570,7 +3570,52 @@ func verifierNodeScratch(args []parsedWord, cwd, repoRoot string) bool {
 	return false
 }
 
-func checkChildNodeCommand(args []parsedWord) (string, bool) {
+func isSafeContainedNodeCheckFile(a parsedWord, baseDir, cwd, repoRoot string) bool {
+	if !literalSafePath(a) || !hasSafeLiteralChildPathSyntax(a, a.value) {
+		return false
+	}
+	if os.PathSeparator == '/' && strings.ContainsRune(a.value, '\\') {
+		return false
+	}
+	clean := filepath.Clean(filepath.FromSlash(a.value))
+	if clean == "." || strings.HasSuffix(a.value, "/") {
+		return false
+	}
+	return isContainedChildPath(baseDir, a.value, cwd, repoRoot, false)
+}
+
+func checkChildNodeCheckCommand(args []parsedWord, baseDir, cwd, repoRoot string) (string, bool) {
+	for _, a := range args {
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic node argument %q.", a.raw), true
+		}
+		if strings.HasPrefix(a.value, "-") && strings.ContainsRune(a.value, '_') {
+			return fmt.Sprintf("Gentle ODD child safety blocked underscore node flag %q.", a.value), true
+		}
+	}
+	idx := 0
+	if idx < len(args) && args[idx].value == "--no-warnings" {
+		idx++
+	}
+	if idx >= len(args) || (args[idx].value != "--check" && args[idx].value != "-c") {
+		return "Gentle ODD child safety requires node [--no-warnings] (--check|-c) <contained-files...>.", true
+	}
+	fileArgs := args[idx+1:]
+	if len(fileArgs) == 0 {
+		return "Gentle ODD child safety requires at least one file path for node --check/-c.", true
+	}
+	for _, a := range fileArgs {
+		if strings.HasPrefix(a.value, "-") {
+			return fmt.Sprintf("Gentle ODD child safety blocked flag %q with node --check/-c.", a.value), true
+		}
+		if !isSafeContainedNodeCheckFile(a, baseDir, cwd, repoRoot) {
+			return fmt.Sprintf("Gentle ODD child safety blocked non-contained or unsafe node --check/-c path %q.", a.raw), true
+		}
+	}
+	return "", false
+}
+
+func checkChildNodeCommand(args []parsedWord, baseDir, cwd, repoRoot string) (string, bool) {
 	if len(args) == 0 {
 		return "Gentle ODD child safety requires node --test, --check, --version, or -v.", true
 	}
@@ -3590,16 +3635,9 @@ func checkChildNodeCommand(args []parsedWord) (string, bool) {
 		return "Gentle ODD child safety blocked extra arguments with node --version/-v.", true
 	}
 
-	if args[0].value == "--check" {
-		if len(args) < 2 {
-			return "Gentle ODD child safety requires file path(s) for node --check.", true
-		}
-		for _, a := range args[1:] {
-			if strings.HasPrefix(a.value, "-") {
-				return fmt.Sprintf("Gentle ODD child safety blocked extra flag %q with node --check.", a.value), true
-			}
-		}
-		return "", false
+	if args[0].value == "--check" || args[0].value == "-c" ||
+		(len(args) >= 2 && args[0].value == "--no-warnings" && (args[1].value == "--check" || args[1].value == "-c")) {
+		return checkChildNodeCheckCommand(args, baseDir, cwd, repoRoot)
 	}
 
 	hasTestFlag := false
@@ -3806,7 +3844,28 @@ func isSafePkgMgrDir(dirWord parsedWord, rawVal, cwd, repoRoot string) bool {
 	return isContainedChildPath(cwd, rawVal, cwd, repoRoot, true)
 }
 
-func checkChildPkgMgrCommand(head string, args []parsedWord, cwd, repoRoot string) (string, bool) {
+func canRunChildBuild(readOnly bool, role, effectiveDir, cwd, repoRoot string) bool {
+	if !readOnly {
+		return strings.TrimSpace(cwd) != "" && filepath.IsAbs(cwd)
+	}
+	if role != "gentle-ai-verify" {
+		return false
+	}
+	resolvedCwd, resolvedRepoRoot, ok := resolveVerifierScratch(cwd, repoRoot, true)
+	if !ok {
+		return false
+	}
+	if strings.TrimSpace(effectiveDir) == "" {
+		return false
+	}
+	if _, err := ResolveRepoRelative(resolvedCwd, effectiveDir); err != nil {
+		return false
+	}
+	resolvedEffective := resolveAbsForOverlap(effectiveDir)
+	return resolvedEffective != "" && !pathsOverlap(resolvedRepoRoot, resolvedEffective)
+}
+
+func checkChildPkgMgrCommand(head string, args []parsedWord, readOnly bool, role, cwd, repoRoot string) (string, bool) {
 	if len(args) == 0 {
 		return fmt.Sprintf("Gentle ODD child safety blocked bare %s invocation.", head), true
 	}
@@ -3905,6 +3964,11 @@ func checkChildPkgMgrCommand(head string, args []parsedWord, cwd, repoRoot strin
 		return checkRemaining(subArgs[1:], true)
 	case "lint", "typecheck", "check":
 		return checkRemaining(subArgs[1:], false)
+	case "build":
+		if !canRunChildBuild(readOnly, role, effectiveDir, cwd, repoRoot) {
+			return fmt.Sprintf("Gentle ODD child safety blocked %s build for read-only/non-scratch child.", head), true
+		}
+		return checkRemaining(subArgs[1:], false)
 	case "run":
 		if len(subArgs) >= 2 {
 			switch subArgs[1].value {
@@ -3912,20 +3976,25 @@ func checkChildPkgMgrCommand(head string, args []parsedWord, cwd, repoRoot strin
 				return checkRemaining(subArgs[2:], true)
 			case "lint", "typecheck", "check":
 				return checkRemaining(subArgs[2:], false)
+			case "build":
+				if !canRunChildBuild(readOnly, role, effectiveDir, cwd, repoRoot) {
+					return fmt.Sprintf("Gentle ODD child safety blocked %s run build for read-only/non-scratch child.", head), true
+				}
+				return checkRemaining(subArgs[2:], false)
 			}
 		}
-		return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s run script (only test/test:unit/test:e2e/lint/typecheck/check allowed).", head), true
+		return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s run script (only test/test:unit/test:e2e/lint/typecheck/check/build allowed).", head), true
 	case "exec":
 		if head != "npm" && head != "pnpm" && head != "yarn" {
 			return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s subcommand %q.", head, sub), true
 		}
-		return checkChildPkgMgrExec(head, subArgs[1:], effectiveDir, cwd, repoRoot)
+		return checkChildPkgMgrExec(head, subArgs[1:], readOnly, role, effectiveDir, cwd, repoRoot)
 	default:
 		return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s subcommand %q.", head, sub), true
 	}
 }
 
-func checkChildPkgMgrExec(head string, args []parsedWord, baseDir, cwd, repoRoot string) (string, bool) {
+func checkChildPkgMgrExec(head string, args []parsedWord, readOnly bool, role, baseDir, cwd, repoRoot string) (string, bool) {
 	if len(args) > 0 && args[0].value == "--" {
 		args = args[1:]
 	}
@@ -3941,6 +4010,10 @@ func checkChildPkgMgrExec(head string, args []parsedWord, baseDir, cwd, repoRoot
 	switch tool {
 	case "tsc":
 		return checkChildTscCommand(rest, baseDir, cwd, repoRoot)
+	case "node":
+		return checkChildNodeCheckCommand(rest, baseDir, cwd, repoRoot)
+	case "next":
+		return checkChildNextCommand(rest, readOnly, role, baseDir, cwd, repoRoot)
 	case "vitest", "jest":
 		return checkChildTestRunnerCommand(tool, rest)
 	case "eslint":
@@ -3950,6 +4023,36 @@ func checkChildPkgMgrExec(head string, args []parsedWord, baseDir, cwd, repoRoot
 	default:
 		return fmt.Sprintf("Gentle ODD child safety blocked disallowed %s exec tool %q.", head, tool), true
 	}
+}
+
+func checkChildNextCommand(args []parsedWord, readOnly bool, role, baseDir, cwd, repoRoot string) (string, bool) {
+	if !canRunChildBuild(readOnly, role, baseDir, cwd, repoRoot) {
+		return "Gentle ODD child safety blocked next build for read-only/non-scratch child.", true
+	}
+	if len(args) == 0 {
+		return "Gentle ODD child safety blocked bare next invocation (only next build allowed).", true
+	}
+	if args[0].hasDynamic || args[0].hasDollarQuote || !literalSafePath(args[0]) {
+		return fmt.Sprintf("Gentle ODD child safety blocked dynamic next subcommand %q.", args[0].raw), true
+	}
+	if args[0].value != "build" {
+		return fmt.Sprintf("Gentle ODD child safety blocked disallowed next subcommand %q (only next build allowed).", args[0].value), true
+	}
+	allowedBool := map[string]bool{
+		"--no-lint":   true,
+		"--debug":     true,
+		"--webpack":   true,
+		"--turbopack": true,
+	}
+	for _, a := range args[1:] {
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic next build argument %q.", a.raw), true
+		}
+		if !allowedBool[a.value] {
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted next build flag/argument %q.", a.value), true
+		}
+	}
+	return "", false
 }
 
 func checkChildEslintCommand(args []parsedWord) (string, bool) {
