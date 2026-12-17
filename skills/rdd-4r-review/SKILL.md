@@ -106,6 +106,24 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
 
 1. **Plan chronological slices**: Identify commit boundaries `base_ref = C0 < C1 < C2 ... <= HEAD` on the feature branch so each range `C(i-1)..Ci` forms a cohesive, self-contained work unit.
 2. **Checkout a temporary slice branch**: For each slice `i`, create a temporary branch at `Ci` (`git checkout -b rdd-slice-<i> <Ci>`) and run `gentle-odd rdd assess` / `gentle-odd rdd freeze --cwd <repo> --committed-only --base-ref <C(i-1)> ... --json` (passing `BypassSandbox: true` on the first call when supported under `gentle-ai`).
-3. **Run lenses cleanly with `--json`**: Invoke `gentle-odd agent run-parallel --spec <spec.json> --json` (with `BypassSandbox: true` on the first call when supported), write each lens's structured `compact-v2` JSON payload to a separate `mktemp -d` file, and verify each file contains valid JSON matching `compact-v2.schema.json` before recording.
+3. **Run lenses cleanly with `--json`**: Invoke `gentle-odd agent run-parallel --spec <spec.json> --cwd <repo> --json` (both a top-level JSON array `[...]` and a `{cwd, timeoutSeconds, tasks}` object spec are accepted; pass `BypassSandbox: true` on the first call when supported), write each lens's structured `compact-v2` JSON payload to its own `mktemp -d` file, and validate non-empty JSON before calling `gentle-odd rdd record-lens --input <file>`. **Never** run unguarded pipes (`| tail`, `| head`, or `| gentle-odd rdd record-lens`) without `set -euo pipefail`: a zero exit from `tail`/`head` masks a failed `record-lens` call and risks advancing slices with unrecorded lenses.
+
+   ```bash
+   set -euo pipefail
+
+   SCRATCH_DIR="$(mktemp -d)"
+   trap 'rm -rf "$SCRATCH_DIR"' EXIT
+
+   # <spec.json> accepts either a JSON array [...] or {cwd, timeoutSeconds, tasks}.
+   gentle-odd agent run-parallel --spec "$SCRATCH_DIR/spec.json" --cwd "$REPO" --json > "$SCRATCH_DIR/parallel.json"
+
+   for lens in review-risk review-reliability; do
+     jq -e -r --arg lens "$lens" '.results[] | select(.role == $lens) | .output' \
+       "$SCRATCH_DIR/parallel.json" > "$SCRATCH_DIR/${lens}.json"
+     jq -e '.review_result.lens_results[0]' "$SCRATCH_DIR/${lens}.json" > /dev/null
+     gentle-odd rdd record-lens --cwd "$REPO" --lineage "$LINEAGE_ID" --lens "$lens" \
+       --input "$SCRATCH_DIR/${lens}.json" --json
+   done
+   ```
 4. **Record and acknowledge per slice**: Run `gentle-odd rdd record-lens` for each lens and `gentle-odd rdd ack --cwd <repo> --lineage <lineage_id> --json` (after user confirmation) before advancing to slice `i + 1`.
 5. **Clean up temporary slice branches**: Once the final slice reaching `HEAD` is acknowledged, switch back to the original feature branch, delete all temporary slice branches (`git branch -d rdd-slice-<i>`), and remove external scratch files.

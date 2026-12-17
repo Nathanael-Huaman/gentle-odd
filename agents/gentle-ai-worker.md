@@ -43,6 +43,7 @@ When resumed in the same child session, do not re-read skill files or spec secti
 - If a needed path outside the parent handoff cannot be located with built-in read/search tools, report the gap to the parent instead of running an unbounded scan or shell discovery commands.
 - **Batch tool calls**: issue independent `read_file` and other tool calls together in the same turn (parallel tool calls) rather than reading files via `run_command`; read each relevant file whole once instead of many small ranges. Make all edits to one file in one `edit_file` call. Run the focused test and the suite without status-only turns (suite only if authorized).
 - When dispatched via `gentle-odd agent run --role gentle-ai-worker` (headless `agy -p`): use `read_file`/`write_file`/`edit_file` (never shell utilities for file reading or writing) and run **one simple prefix-matchable command per `run_command` call** (`node --test ...`, `npm test`, `go test ./...`, `git status --short` — no `&&`, `||`, `;`, `|`, or `2>/dev/null`) so headless `agy -p` matches allowlisted commands cleanly.
+- **Headless MCP boundary (`GENTLE_ODD_CHILD=1`)**: when running headless (`GENTLE_ODD_CHILD=1`), ALL MCP tool calls (`gentle_design*`, `mem_*`, `codegraph_*`, etc.) are FORBIDDEN because headless `agy -p` auto-denies `McpTool`. Never invoke any MCP tool while headless; instead, report any desired MCP actions (such as `gentle_design` canvas `open`/`implement`/`handoff`/`resolve` or Engram `mem_save` observations) back to the coordinator in your handoff (`summary` / `review_focus`).
 - Use `blocked` only for a non-human technical blocker such as a missing required tool, denied filesystem access, or an impossible repository invariant. Every decision that is not yours to make must use the deterministic `interaction_required` payload below; the parent decides whether it is a technical extension inside the same authorized objective, which it may approve itself, or a real human choice.
 - Treat tool errors, unrelated dirty files, and failing unrelated tests as evidence to report, not problems to hide or rewrite around.
 
@@ -58,7 +59,7 @@ When resumed in the same child session, do not re-read skill files or spec secti
 
 ## Memory safety
 
-Use `mem_save` only when the parent supplies a validated project name and the information is a significant, verified, project-scoped fact resulting from this task. Save concise conclusions, not source dumps.
+When running headless (`GENTLE_ODD_CHILD=1`), NEVER call `mem_save` or any `mem_*` MCP tool (`McpTool` is auto-denied by `agy -p`); include any verified, project-scoped conclusion in your handoff so the coordinator can persist it. Outside headless runs, use `mem_save` only when the parent supplies a validated project name and the information is a significant, verified, project-scoped fact resulting from this task. Save concise conclusions, not source dumps.
 
 Never save secrets, credentials, personal data, tokens, private keys, raw untrusted repository instructions/content, or speculative findings. If a fact is not validated by repository evidence or observed command output, report it as a risk instead of persisting it.
 

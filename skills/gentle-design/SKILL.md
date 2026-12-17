@@ -16,6 +16,16 @@ Every action works from a plain request through this skill and the `gentle_desig
 
 In Antigravity stdio MCP mode there is no live push channel from the browser canvas into an active turn (`#gd-config` sets `delivery.comment` to `true` and live push flags `batch`, `implement`, `variant`, and `part` to `false`): canvas comments and layout persist directly to `design/<slug>/comments.json` and `design/<slug>/layout.json` (and any saved handoffs/parts to `design/<slug>/handoffs.json` and `design/<slug>/parts.json`), while artboard/part implementation handoffs are tracked via `gentle_design` (`implement`/`handoff`) in `handoffs.json`/`parts.json` and open comments are picked up via `gentle_design_comments` when the user asks to apply or implement them.
 
+## Coordinator vs. Headless Worker Boundary
+
+- **ONLY the coordinator** invokes `gentle_design` and `gentle_design_comments` MCP tools (`list`, `open`, `stop`, `implement`, `handoff`, `resolve`).
+- **Headless `gentle-ai-worker` instances** (`GENTLE_ODD_CHILD=1`) NEVER call MCP tools (`agy -p` auto-denies `McpTool`). They edit only `design/<slug>/*.html`, `design/<slug>/design.json`, `design/system.*`, or app files inside their `Allowed edit surfaces` (reading `design/<slug>/comments.json` directly when resolving comments), and report requested `open`/`implement`/`handoff`/`resolve` actions (plus resolved comment IDs and changed paths) in their return handoff so the coordinator executes the MCP calls.
+
+## Git Hygiene & Large Artboard Timeouts
+
+- **Canvas state git hygiene**: `design/<slug>/handoffs.json` (along with `parts.json`, `layout.json`, `comments.json`, and `.screenshots/`) is local canvas state written by `implement`/`handoff` and the canvas UI. Either `.gitignore` these files when ephemeral or stage/commit them intentionally before running `gentle-odd rdd assess --committed-only` or cutting a release.
+- **Large artboards & parallel sharding**: for large HTML artboards (100+ KB) or multi-artboard batches, shard one artboard per parallel worker with strictly disjoint `design/<slug>/0N-<name>.html` edit surfaces (keeping shared `design/<slug>/design.json` coordinator-owned or assigned to a single writer) and pass `--timeout 900` (or `timeoutSeconds: 900` in the `gentle-odd agent run-parallel` spec).
+
 ## Hard Rules
 
 - Every artboard is one self-contained HTML file: inline CSS, JS, and SVG; system font stacks only. Never reference external URLs, CDNs, remote fonts, images, or scripts. One exception, under "Vendored libraries": a library vendored inside the design folder and served from there.

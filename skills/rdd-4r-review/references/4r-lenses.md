@@ -43,7 +43,7 @@ Ported verbatim from `Gentleman-Programming/gentle-shell` (`assets/agents/review
 
 ## Compact-v2 JSON Output Contract (Mandatory)
 
-Every lens runs strictly read-only once against the frozen candidate diff and returns **ONLY** this JSON envelope (no prose outside JSON):
+Every lens runs strictly read-only once against the frozen candidate diff and returns **ONLY** one single compact JSON object matching this envelope (zero markdown fences, zero trailing prose, zero multi-line NDJSON):
 
 ```json
 {
@@ -53,7 +53,7 @@ Every lens runs strictly read-only once against the frozen candidate diff and re
         "lens": "review-risk",
         "findings": [
           {
-            "id": "RISK-001",
+            "id": "R1-001",
             "lens": "review-risk",
             "location": "path/to/file.go:42",
             "severity": "CRITICAL",
@@ -70,7 +70,8 @@ Every lens runs strictly read-only once against the frozen candidate diff and re
 }
 ```
 
-- Allowed `severity`: `BLOCKER | CRITICAL | WARNING | SUGGESTION` (only candidate-caused `BLOCKER`/`CRITICAL` require correction).
+- Required finding fields (all non-empty): `id` (`R1-001` for `review-risk`, `R2-001` for `review-readability`, `R3-001` for `review-reliability`, `R4-001` for `review-resilience`, matching `^R[1-4]-[A-Za-z0-9][A-Za-z0-9._-]*$`), `lens`, `location`, `severity`, `claim`, `evidence_class`, `causal_disposition`, and non-empty `proof_refs`.
+- Allowed `severity`: `BLOCKER | CRITICAL | WARNING | SUGGESTION` (never empty `""`; only candidate-caused `BLOCKER`/`CRITICAL` require correction).
 - Allowed `evidence_class`: `deterministic | inferential | insufficient`.
 - Allowed `causal_disposition`: `introduced | behavior-activated | worsened | pre-existing | base-only | unknown`.
 - Allowed `proof_refs` format: `<repo-relative-path>:<line[-end]>`; for newly created files it may instead be `candidate-created-path:<repo-relative-path>:<line[-end]>`. NEVER include prose, spaces within an entry, or paths outside the frozen candidate (no `changed-hunk:`/`differential-test:`/`before-after:` prefixes).
