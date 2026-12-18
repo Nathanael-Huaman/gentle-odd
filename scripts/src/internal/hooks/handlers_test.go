@@ -4940,3 +4940,201 @@ func TestChildWriterBuildCwdContainmentAndBackslash_T5a(t *testing.T) {
 		}
 	}
 }
+
+func TestChildGoDashCWorkingDirAndActionableHints_S1_2(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	outside := t.TempDir()
+	scratch := t.TempDir()
+	otherScratch := t.TempDir()
+
+	repoBackend := filepath.Join(repo, "backend")
+	scratchBackend := filepath.Join(scratch, "backend")
+	if err := os.MkdirAll(repoBackend, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(scratchBackend, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoEscape := filepath.Join(repo, "escape-dir")
+	if err := os.Symlink(outside, repoEscape); err != nil {
+		t.Fatal(err)
+	}
+	scratchEscape := filepath.Join(scratch, "escape-dir")
+	if err := os.Symlink(outside, scratchEscape); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Escaping WorkingDirectory / Cwd in child PreToolUse must deny for workers, explorers, verifiers, and native children.
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["backend/**"]`)
+
+	for _, role := range []string{"gentle-ai-worker", "gentle-ai-explore"} {
+		t.Setenv(runner.EnvRole, role)
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+		}{
+			{name: "WorkingDirectory_etc", args: map[string]any{"CommandLine": "go test ./...", "WorkingDirectory": "/etc"}},
+			{name: "Cwd_outside_temp", args: map[string]any{"CommandLine": "git status", "Cwd": outside}},
+			{name: "WorkingDirectory_dotdot", args: map[string]any{"CommandLine": "go test ./...", "WorkingDirectory": "../../outside"}},
+			{name: "Cwd_symlink_escape", args: map[string]any{"CommandLine": "ls -la", "Cwd": repoEscape}},
+			{name: "WorkingDirectory_symlink_dotdot", args: map[string]any{"CommandLine": "go test ./...", "WorkingDirectory": "escape-dir/.."}},
+		} {
+			out := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: repo},
+				ToolCall:    ToolCallPayload{Name: "run_command", Args: tc.args},
+			})
+			if out.Decision != "deny" {
+				t.Errorf("role=%s %s = %+v, want deny", role, tc.name, out)
+			}
+		}
+
+		// Contained subdir WorkingDirectory / Cwd stays allowed.
+		okOut := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "go test ./...", "WorkingDirectory": repoBackend}},
+		})
+		if okOut.Decision != "allow" {
+			t.Errorf("role=%s contained WorkingDirectory = %+v, want allow", role, okOut)
+		}
+	}
+
+	// Native child with escaping WorkingDirectory must also deny.
+	clearChildEnv(t)
+	nativeTranscript := filepath.Join(t.TempDir(), "native-child.jsonl")
+	nativeLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=parent-1 content=Work\n\n## Allowed edit surfaces\n- backend/**\n"}` + "\n"
+	if err := os.WriteFile(nativeTranscript, []byte(nativeLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, badDir := range []string{"/etc", outside, repoEscape, "../../outside"} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, TranscriptPath: nativeTranscript},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "git status", "WorkingDirectory": badDir}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("native child WorkingDirectory=%q = %+v, want deny", badDir, out)
+		}
+	}
+	if okNative := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, TranscriptPath: nativeTranscript},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "go test ./...", "WorkingDirectory": repoBackend}},
+	}); okNative.Decision != "allow" {
+		t.Errorf("native child contained WorkingDirectory = %+v, want allow", okNative)
+	}
+
+	// Verifier in scratch: allows scratch/repo cwd, blocks external/escaping/other-temp WorkingDirectory,
+	// allows contained go -C backend and git -C <repoRoot> diff, blocks go -C /etc and git -C /etc.
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-verify")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, "")
+
+	for _, badDir := range []string{"/etc", otherScratch, scratchEscape, "../../outside"} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: scratch},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "go test ./...", "WorkingDirectory": badDir}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("verifier in scratch WorkingDirectory=%q = %+v, want deny", badDir, out)
+		}
+	}
+	for _, good := range []struct {
+		cmd string
+		dir string
+	}{
+		{cmd: "go -C backend test ./...", dir: ""},
+		{cmd: "git -C " + repo + " diff", dir: ""},
+		{cmd: "go test ./...", dir: scratchBackend},
+		{cmd: "git status", dir: repo},
+	} {
+		args := map[string]any{"CommandLine": good.cmd}
+		if good.dir != "" {
+			args["WorkingDirectory"] = good.dir
+		}
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: scratch},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: args},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("verifier in scratch cmd=%q dir=%q = %+v, want allow", good.cmd, good.dir, out)
+		}
+	}
+	// Verifier launched with CommonInput.Cwd=repo (even when repo is under temp) can set WorkingDirectory=scratch,
+	// while parent of temp-hosted repoRoot must be denied.
+	if out := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "go test ./...", "WorkingDirectory": scratch}},
+	}); out.Decision != "allow" {
+		t.Errorf("verifier from repo cwd with WorkingDirectory=scratch = %+v, want allow", out)
+	}
+	if out := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": "go test ./...", "WorkingDirectory": filepath.Dir(repo)}},
+	}); out.Decision != "deny" {
+		t.Errorf("verifier with WorkingDirectory=parent(repo) = %+v, want deny", out)
+	}
+	for _, badCmd := range []string{
+		"go -C /etc test ./...",
+		"go -C ../../.. test ./...",
+		"git -C /etc status",
+		"git -C ../../outside diff",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: scratch},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": badCmd}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("verifier in scratch cmd=%q = %+v, want deny", badCmd, out)
+		}
+	}
+
+	// 2. Actionable hint on cd <subdir> && go ..., go test -C ..., go vet -C ..., and make denials.
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvAllowedSurfaces, `["backend/**"]`)
+
+	for _, cmd := range []string{
+		"cd backend && go test ./...",
+		"cd backend && go vet ./...",
+		"go test -C backend ./...",
+		"go vet -C backend ./...",
+		"make",
+		"make test",
+		`sh -c "cd backend && go test ./..."`,
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Fatalf("expected deny for %q, got %+v", cmd, out)
+		}
+		for _, want := range []string{`go -C <subdir> test ./...`, `go -C <subdir> vet ./...`, "before the subcommand"} {
+			if !strings.Contains(out.Reason, want) {
+				t.Errorf("denial reason for %q missing hint %q; got: %s", cmd, want, out.Reason)
+			}
+		}
+	}
+
+	// Unrelated denials (such as escaping go -C /etc or cd frontend && pnpm test) should not get the post-subcommand Go hint.
+	for _, cmd := range []string{
+		"go -C /etc test ./...",
+		"cd frontend && pnpm test",
+	} {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "run_command", Args: map[string]any{"CommandLine": cmd}},
+		})
+		if out.Decision != "deny" {
+			t.Fatalf("expected deny for %q, got %+v", cmd, out)
+		}
+		if strings.Contains(out.Reason, "before the subcommand") {
+			t.Errorf("unrelated denial for %q should not include Go -C hint; got: %s", cmd, out.Reason)
+		}
+	}
+}

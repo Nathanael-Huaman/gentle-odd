@@ -3137,3 +3137,179 @@ func TestWriterBuildRequiresValidAbsRepoRoot_R1002_R3001(t *testing.T) {
 		}
 	}
 }
+
+func TestChildGoAndGitDashCContainment_S1_2(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	scratch := t.TempDir()
+
+	repoBackend := filepath.Join(repo, "backend")
+	repoSub := filepath.Join(repo, "sub")
+	scratchBackend := filepath.Join(scratch, "backend")
+	for _, d := range []string{repoBackend, repoSub, scratchBackend} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "evil-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-outside-dir", filepath.Join(repo, "dangling-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(scratch, "evil-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-outside-dir", filepath.Join(scratch, "dangling-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repo, filepath.Join(scratch, "repo-link")); err != nil {
+		t.Fatal(err)
+	}
+	if os.PathSeparator == '/' {
+		if err := os.Symlink(outside, filepath.Join(repo, `a\b`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	surfaces := []string{"backend/**"}
+
+	goAllowedRepo := []string{
+		"go -C backend test ./...",
+		"go -C=backend test -v -count=1 ./...",
+		"go -C ./backend vet ./...",
+		"go -C backend list ./...",
+		"go -C " + repoBackend + " test ./...",
+	}
+	for _, cmd := range goAllowedRepo {
+		if reason, blocked := CheckChildShellMutation(cmd, repo, true, nil); blocked {
+			t.Errorf("read-only repo child should allow %q, blocked: %s", cmd, reason)
+		}
+		if reason, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); blocked {
+			t.Errorf("writer repo child should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+
+	if reason, blocked := CheckChildShellMutationForRole("go -C . test ./...", repo, true, nil, "gentle-ai-worker", repoBackend); blocked {
+		t.Errorf("subdir cwd inside repo should allow go -C . test ./..., blocked: %s", reason)
+	}
+	if _, blocked := CheckChildShellMutationForRole("go -C ../sub test ./...", repo, true, nil, "gentle-ai-worker", repoBackend); !blocked {
+		t.Errorf("subdir cwd inside repo must block .. segment in go -C ../sub test ./...")
+	}
+
+	goBlockedRepo := []string{
+		"go -C /etc test ./...",
+		"go -C=/etc test ./...",
+		"go -C ../../.. test ./...",
+		"go -C=../../.. vet ./...",
+		"go -C backend/../../outside test ./...",
+		"go -C evil-link test ./...",
+		"go -C ./evil-link/sub vet ./...",
+		"go -C ./evil-link/.. test ./...",
+		"go -C dangling-link test ./...",
+		"go -C " + outside + " test ./...",
+		"go -C a -C b test ./...",
+		"go -C=a -C=b test ./...",
+		"go -C backend -C sub test ./...",
+		"go -C",
+		`go -C "" test ./...`,
+		"go -C= test ./...",
+		"go -C ~/backend test ./...",
+		"go -C=~/backend test ./...",
+		"go -C -v test ./...",
+		`go -C 'a\b' test ./...`,
+		"go -C $DIR test ./...",
+		"go -C $'backend' test ./...",
+		"go -C backend",
+		"go -C backend build ./...",
+		"go -C backend test -exec=sh ./...",
+		"go -C backend test -toolexec sh ./...",
+		"go -C backend test -c",
+		"go -C backend test -o out.bin ./...",
+		"go -C backend test -coverprofile=cov.out ./...",
+		"go -C backend test -modfile=evil.mod ./...",
+		"GOFLAGS=-exec=sh go -C backend test ./...",
+		"go test -C backend ./...",
+		"go vet -C backend ./...",
+		"cd backend && go test ./...",
+		"make",
+		"make test",
+	}
+	for _, cmd := range goBlockedRepo {
+		if _, blocked := CheckChildShellMutation(cmd, repo, true, nil); !blocked {
+			t.Errorf("read-only repo child should block %q", cmd)
+		}
+		if _, blocked := CheckChildShellMutation(cmd, repo, false, surfaces); !blocked {
+			t.Errorf("writer repo child should block %q", cmd)
+		}
+	}
+
+	// Scratch verifier: go -C <subdir> allowed inside scratch, escapes blocked.
+	for _, cmd := range []string{
+		"go -C backend test ./...",
+		"go -C=backend vet ./...",
+		"go -C " + scratchBackend + " test ./...",
+	} {
+		if reason, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); blocked {
+			t.Errorf("scratch verifier should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+	for _, cmd := range []string{
+		"go -C /etc test ./...",
+		"go -C ../../.. test ./...",
+		"go -C evil-link test ./...",
+		"go -C dangling-link test ./...",
+		"go -C a -C b test ./...",
+		"go -C",
+	} {
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); !blocked {
+			t.Errorf("scratch verifier should block %q", cmd)
+		}
+	}
+	if _, blocked := CheckChildShellMutationForRole("go -C backend test ./...", repo, true, nil, "gentle-ai-verify", os.TempDir()); !blocked {
+		t.Errorf("scratch verifier at temp root should block relative go -C")
+	}
+
+	// git -C containment from scratch verifier and repo child.
+	gitAllowedScratch := []string{
+		"git -C " + repo + " diff",
+		"git -C " + repo + " diff --stat",
+		"git -C " + repo + " log -n 5",
+		"git -C " + repo + " show HEAD",
+		"git -C " + repo + " status",
+		"git -C " + repo + " -C backend diff",
+		"git -C backend status",
+	}
+	for _, cmd := range gitAllowedScratch {
+		if reason, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); blocked {
+			t.Errorf("scratch verifier should allow %q, blocked: %s", cmd, reason)
+		}
+	}
+	gitBlockedScratch := []string{
+		"git -C /etc status",
+		"git -C/etc status",
+		"git -C ../../outside diff",
+		"git -C evil-link status",
+		"git -C dangling-link diff",
+		"git -C repo-link status",
+		"git -C ~/repo status",
+		`git -C "" status`,
+		"git -C",
+		"git -C " + repo + " -C /etc diff",
+		"git -C " + repo + " push origin main",
+	}
+	for _, cmd := range gitBlockedScratch {
+		if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-verify", scratch); !blocked {
+			t.Errorf("scratch verifier should block %q", cmd)
+		}
+	}
+
+	if reason, blocked := CheckChildShellMutation("git -C backend status", repo, true, nil); blocked {
+		t.Errorf("repo child should allow git -C backend status, blocked: %s", reason)
+	}
+	for _, cmd := range []string{"git -C /etc status", "git -C ../../outside diff", "git -C evil-link status"} {
+		if _, blocked := CheckChildShellMutation(cmd, repo, true, nil); !blocked {
+			t.Errorf("repo child should block %q", cmd)
+		}
+	}
+}

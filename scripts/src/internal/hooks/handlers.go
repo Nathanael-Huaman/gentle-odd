@@ -22,6 +22,7 @@ import (
 	"gentle-odd/internal/rdd"
 	"gentle-odd/internal/runner"
 	"gentle-odd/internal/telemetry"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 const EvidenceBudgetMaxCalls = 3
@@ -672,6 +673,173 @@ func extractCmdCwdArg(args map[string]any) (string, bool) {
 	return val, false
 }
 
+const childGoSubdirHint = `Use "go -C <subdir> test ./..." or "go -C <subdir> vet ./..." (with -C before the subcommand) instead of cd/make/go test -C.`
+
+func hasDotDotSegment(p string) bool {
+	norm := strings.ReplaceAll(p, `\`, "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedChildCmdCwd(effectiveCmdCwd, cwd, repoRoot, role, cmdCwdArg string, isChild bool) bool {
+	if strings.TrimSpace(effectiveCmdCwd) == "" || !filepath.IsAbs(effectiveCmdCwd) {
+		return false
+	}
+	if cmdCwdArg != "" && hasDotDotSegment(cmdCwdArg) {
+		return false
+	}
+	hasValidRepo := strings.TrimSpace(repoRoot) != "" && filepath.IsAbs(repoRoot)
+	if hasValidRepo {
+		if _, err := guard.ResolveRepoRelative(repoRoot, effectiveCmdCwd); err == nil {
+			return true
+		}
+		// Reject symlinks lexically under repoRoot that resolve outside repoRoot (e.g. into temp).
+		rel, err := filepath.Rel(filepath.Clean(repoRoot), filepath.Clean(effectiveCmdCwd))
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return false
+		}
+	}
+	if cmdCwdArg != "" && !filepath.IsAbs(cmdCwdArg) {
+		if strings.TrimSpace(cwd) == "" || !filepath.IsAbs(cwd) {
+			return false
+		}
+		if _, err := guard.ResolveRepoRelative(cwd, effectiveCmdCwd); err != nil {
+			return false
+		}
+	}
+	if isChild && role == "gentle-ai-verify" {
+		if !guard.IsTempSubdir(effectiveCmdCwd) {
+			return false
+		}
+		if hasValidRepo {
+			// Reject parent directories of a temp-hosted repoRoot (e.g. /tmp/TestX when repoRoot is /tmp/TestX/repo).
+			if _, err := guard.ResolveRepoRelative(effectiveCmdCwd, repoRoot); err == nil {
+				return false
+			}
+		}
+		isActiveScratchCwd := guard.IsTempSubdir(cwd)
+		if isActiveScratchCwd && hasValidRepo {
+			if _, err := guard.ResolveRepoRelative(repoRoot, cwd); err == nil {
+				isActiveScratchCwd = false
+			}
+		}
+		if isActiveScratchCwd {
+			_, err := guard.ResolveRepoRelative(cwd, effectiveCmdCwd)
+			return err == nil
+		}
+		return true
+	}
+	return false
+}
+
+func childGoSubdirHintIfApplicable(cmdLine string) string {
+	p := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := p.Parse(strings.NewReader(cmdLine), "")
+	if err != nil {
+		return ""
+	}
+	var hasCd, hasEnvDir, hasGo, hasMake, hasGoPostSubcmdC, hasShellSubdirGo bool
+	inspectCall := func(call *syntax.CallExpr) {
+		if call == nil || len(call.Args) == 0 {
+			return
+		}
+		words := make([]string, 0, len(call.Args))
+		for _, w := range call.Args {
+			var b strings.Builder
+			_ = syntax.NewPrinter().Print(&b, w)
+			words = append(words, strings.Trim(b.String(), `"'`))
+		}
+		idx := 0
+		for idx < len(words) && strings.ContainsRune(words[idx], '=') && !strings.HasPrefix(words[idx], "-") {
+			idx++
+		}
+		if idx >= len(words) {
+			return
+		}
+		head := filepath.Base(strings.ReplaceAll(words[idx], `\`, "/"))
+		rest := words[idx+1:]
+		switch head {
+		case "make":
+			hasMake = true
+		case "cd", "pushd":
+			hasCd = true
+		case "sh", "bash", "zsh", "dash", "ksh":
+			for i := 0; i < len(rest); i++ {
+				if rest[i] == "--" {
+					break
+				}
+				if strings.HasPrefix(rest[i], "-") && !strings.HasPrefix(rest[i], "--") && strings.ContainsRune(rest[i][1:], 'c') {
+					if i+1 < len(rest) && childGoSubdirHintIfApplicable(rest[i+1]) != "" {
+						hasShellSubdirGo = true
+					}
+					break
+				}
+			}
+		case "env":
+			for i := 0; i < len(rest); i++ {
+				if rest[i] == "-C" || strings.HasPrefix(rest[i], "-C") || rest[i] == "--chdir" || strings.HasPrefix(rest[i], "--chdir=") {
+					hasEnvDir = true
+				}
+			}
+			for i := 0; i < len(rest); i++ {
+				if rest[i] == "--" {
+					if i+1 < len(rest) && filepath.Base(rest[i+1]) == "go" {
+						hasGo = true
+					}
+					break
+				}
+				if !strings.HasPrefix(rest[i], "-") && !strings.ContainsRune(rest[i], '=') {
+					if filepath.Base(rest[i]) == "go" {
+						hasGo = true
+					}
+					break
+				}
+				if (rest[i] == "-C" || rest[i] == "-u" || rest[i] == "--chdir" || rest[i] == "--unset") && i+1 < len(rest) {
+					i++
+				}
+			}
+		case "go":
+			hasGo = true
+			subIdx := -1
+			for i := 0; i < len(rest); i++ {
+				v := rest[i]
+				if v == "-C" || v == "--C" {
+					if subIdx >= 0 {
+						hasGoPostSubcmdC = true
+						break
+					}
+					i++
+					continue
+				}
+				if strings.HasPrefix(v, "-C=") || strings.HasPrefix(v, "--C=") {
+					if subIdx >= 0 {
+						hasGoPostSubcmdC = true
+						break
+					}
+					continue
+				}
+				if subIdx < 0 && !strings.HasPrefix(v, "-") {
+					subIdx = i
+				}
+			}
+		}
+	}
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if call, ok := node.(*syntax.CallExpr); ok {
+			inspectCall(call)
+		}
+		return true
+	})
+	if hasMake || hasGoPostSubcmdC || hasShellSubdirGo || (hasGo && (hasCd || hasEnvDir)) {
+		return childGoSubdirHint
+	}
+	return ""
+}
+
 func isBypassSandboxArg(args map[string]any) bool {
 	for _, key := range []string{"BypassSandbox", "bypassSandbox", "bypass_sandbox"} {
 		if v, ok := args[key]; ok {
@@ -824,7 +992,16 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 					allowedSurfaces = validSurfaces
 				}
 			}
+			if !isAllowedChildCmdCwd(effectiveCmdCwd, cwd, repoRoot, role, cmdCwdArg, child) {
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   "Gentle ODD child safety: working directory in run_command is outside repository root or active scratch.",
+				}
+			}
 			if reason, blocked := guard.CheckChildShellMutationForRole(cmdLine, repoRoot, readOnly, allowedSurfaces, role, effectiveCmdCwd); blocked {
+				if hint := childGoSubdirHintIfApplicable(cmdLine); hint != "" {
+					reason += " " + hint
+				}
 				return PreToolUseOutput{
 					Decision: "deny",
 					Reason:   reason,

@@ -2325,9 +2325,9 @@ func checkChildCallExpr(call *syntax.CallExpr, readOnly bool, role, cwd, repoRoo
 	case "codesign":
 		return checkChildCodesignCommand(args)
 	case "git":
-		return checkChildGitCommand(args)
+		return checkChildGitCommand(args, cwd, repoRoot)
 	case "go":
-		if reason, blocked := checkChildGoCommand(args); blocked {
+		if reason, blocked := checkChildGoCommand(args, cwd, repoRoot); blocked {
 			if role == "gentle-ai-verify" && verifierGoRunScratch(args, cwd, repoRoot) {
 				return "", false
 			}
@@ -2811,23 +2811,38 @@ func skipSedDelimited(pos *int, s string, delim byte, allowCharClass bool) bool 
 	return false
 }
 
-func checkChildGitCommand(args []parsedWord) (string, bool) {
+func checkChildGitCommand(args []parsedWord, cwd, repoRoot string) (string, bool) {
 	i := 0
+	effectiveDir := strings.TrimSpace(cwd)
 	for i < len(args) {
 		a := args[i]
 		if a.hasDynamic || a.hasDollarQuote {
 			return fmt.Sprintf("Gentle ODD child safety blocked dynamic global git argument %q.", a.raw), true
 		}
 		v := a.value
-		if v == "-C" {
-			if i+1 >= len(args) || args[i+1].hasDynamic || args[i+1].hasDollarQuote {
-				return "Gentle ODD child safety blocked ambiguous git -C flag.", true
+		if v == "-C" || (strings.HasPrefix(v, "-C") && len(v) > 2) {
+			var dirVal string
+			var dirWord parsedWord
+			if v == "-C" {
+				if i+1 >= len(args) || args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+					return "Gentle ODD child safety blocked ambiguous git -C flag.", true
+				}
+				dirVal = args[i+1].value
+				dirWord = args[i+1]
+				i += 2
+			} else {
+				dirVal = v[2:]
+				dirWord = a
+				i++
 			}
-			i += 2
-			continue
-		}
-		if strings.HasPrefix(v, "-C") && len(v) > 2 {
-			i++
+			if !hasSafeLiteralChildPathSyntax(dirWord, dirVal) || !isContainedChildPath(effectiveDir, dirVal, cwd, repoRoot, true) {
+				return fmt.Sprintf("Gentle ODD child safety blocked unsafe or escaping git -C directory %q.", dirVal), true
+			}
+			nextDir, ok := advanceContainedDir(effectiveDir, dirVal)
+			if !ok {
+				return fmt.Sprintf("Gentle ODD child safety blocked unsafe or escaping git -C directory %q.", dirVal), true
+			}
+			effectiveDir = nextDir
 			continue
 		}
 		if v == "--no-pager" || v == "-P" || v == "--literal-pathspecs" || v == "--no-optional-locks" || v == "--version" || v == "-v" || v == "--help" || v == "-h" {
@@ -3147,26 +3162,43 @@ func normalizeGoFlag(arg string) (name, val string, hasVal, isFlag, malformed bo
 	return name, val, hasVal, true, false
 }
 
-func checkChildGoCommand(args []parsedWord) (string, bool) {
+func checkChildGoCommand(args []parsedWord, cwd, repoRoot string) (string, bool) {
 	i := 0
+	seenDirFlag := false
 	for i < len(args) {
 		a := args[i]
 		if a.hasDynamic || a.hasDollarQuote {
 			return fmt.Sprintf("Gentle ODD child safety blocked dynamic go flag %q.", a.raw), true
 		}
-		name, _, hasVal, isFlag, malformed := normalizeGoFlag(a.value)
+		name, val, hasVal, isFlag, malformed := normalizeGoFlag(a.value)
 		if malformed {
 			return fmt.Sprintf("Gentle ODD child safety blocked malformed go flag %q.", a.value), true
 		}
 		if isFlag && name == "C" {
+			if seenDirFlag {
+				return fmt.Sprintf("Gentle ODD child safety blocked conflicting go -C flag %q.", a.value), true
+			}
+			var dirVal string
+			var dirWord parsedWord
 			if hasVal {
+				dirVal = val
+				dirWord = a
 				i++
-				continue
+			} else {
+				if i+1 >= len(args) {
+					return "Gentle ODD child safety blocked incomplete go -C flag.", true
+				}
+				if args[i+1].hasDynamic || args[i+1].hasDollarQuote {
+					return "Gentle ODD child safety blocked ambiguous go -C flag.", true
+				}
+				dirVal = args[i+1].value
+				dirWord = args[i+1]
+				i += 2
 			}
-			if i+1 >= len(args) || args[i+1].hasDynamic || args[i+1].hasDollarQuote {
-				return "Gentle ODD child safety blocked ambiguous go -C flag.", true
+			if !hasSafeLiteralChildPathSyntax(dirWord, dirVal) || !isContainedChildPath(cwd, dirVal, cwd, repoRoot, true) {
+				return fmt.Sprintf("Gentle ODD child safety blocked unsafe or escaping go -C directory %q.", dirVal), true
 			}
-			i += 2
+			seenDirFlag = true
 			continue
 		}
 		break
@@ -3843,6 +3875,27 @@ func isContainedChildPath(baseDir, rawVal, cwd, repoRoot string, allowAbs bool) 
 	return false
 }
 
+func advanceContainedDir(effectiveDir, dirVal string) (string, bool) {
+	if os.PathSeparator == '/' && strings.ContainsRune(dirVal, '\\') {
+		return "", false
+	}
+	normDir := dirVal
+	if os.PathSeparator != '/' {
+		normDir = strings.ReplaceAll(dirVal, `\`, "/")
+	}
+	if filepath.IsAbs(dirVal) || filepath.IsAbs(normDir) || strings.HasPrefix(normDir, "/") {
+		return filepath.Clean(dirVal), true
+	}
+	resolvedCwd, err := resolveDeepestSymlink(effectiveDir)
+	if err != nil {
+		return "", false
+	}
+	if os.PathSeparator == '/' {
+		return filepath.Join(resolvedCwd, dirVal), true
+	}
+	return filepath.Join(resolvedCwd, filepath.FromSlash(normDir)), true
+}
+
 func isSafePkgMgrDir(dirWord parsedWord, rawVal, cwd, repoRoot string) bool {
 	if !hasSafeLiteralChildPathSyntax(dirWord, rawVal) {
 		return false
@@ -3918,26 +3971,11 @@ func checkChildPkgMgrCommand(head string, args []parsedWord, readOnly bool, role
 		}
 		seenDirFlag = true
 		idx = nextIdx
-		if os.PathSeparator == '/' && strings.ContainsRune(dirVal, '\\') {
+		nextDir, ok := advanceContainedDir(effectiveDir, dirVal)
+		if !ok {
 			return fmt.Sprintf("Gentle ODD child safety blocked unsafe or escaping %s directory %q.", head, dirVal), true
 		}
-		normDir := dirVal
-		if os.PathSeparator != '/' {
-			normDir = strings.ReplaceAll(dirVal, `\`, "/")
-		}
-		if filepath.IsAbs(dirVal) || filepath.IsAbs(normDir) || strings.HasPrefix(normDir, "/") {
-			effectiveDir = filepath.Clean(dirVal)
-		} else {
-			resolvedCwd, rerr := resolveDeepestSymlink(effectiveDir)
-			if rerr != nil {
-				return fmt.Sprintf("Gentle ODD child safety blocked unsafe or escaping %s directory %q.", head, dirVal), true
-			}
-			if os.PathSeparator == '/' {
-				effectiveDir = filepath.Join(resolvedCwd, dirVal)
-			} else {
-				effectiveDir = filepath.Join(resolvedCwd, filepath.FromSlash(normDir))
-			}
-		}
+		effectiveDir = nextDir
 	}
 
 	subArgs := args[idx:]
