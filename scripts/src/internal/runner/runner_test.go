@@ -3935,6 +3935,388 @@ func shellSingleQuoteRunnerTest(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func TestVerifierScratchContextPromptInjection(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearRunnerChildAndOutputEnv(t)
+
+	eval := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(r)
+		}
+		return filepath.Clean(p)
+	}
+
+	// Guard: prependVerifierScratchContext is a no-op when scratchDir or origRepoRoot is empty.
+	origPrompt := "Risk: item 2 (verify)\nprobe exact behavior"
+	if got := prependVerifierScratchContext(origPrompt, "", "/repo"); got != origPrompt {
+		t.Fatalf("empty scratchDir must return prompt unchanged, got %q", got)
+	}
+	if got := prependVerifierScratchContext(origPrompt, "/tmp/scratch", ""); got != origPrompt {
+		t.Fatalf("empty origRepoRoot must return prompt unchanged, got %q", got)
+	}
+
+	repoDir := committedWorkspace(t)
+	preBuilt := committedWorkspace(t)
+	nonGit := t.TempDir()
+
+	stubDir := t.TempDir()
+	promptOutFile := filepath.Join(stubDir, "captured-prompt.txt")
+	stub := filepath.Join(stubDir, "agy-prompt-capture.sh")
+	script := `#!/bin/sh
+PROMPT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-p" ]; then
+    PROMPT="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '%s' "$PROMPT" > "` + promptOutFile + `"
+printf '{"status":"SUCCESS","response":"ok"}\n'
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	// 1. Verifier with runner-provisioned --scratch receives concise scratch context notice.
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:             "v-ctx-scratch",
+		Role:           "gentle-ai-verify",
+		Cwd:            repoDir,
+		IsolateScratch: true,
+		Prompt:         origPrompt,
+	})
+	if err != nil {
+		t.Fatalf("RunTask verifier --scratch failed: %v res=%+v", err, res)
+	}
+	if res.ScratchDir == "" {
+		t.Fatalf("expected non-empty ScratchDir")
+	}
+	capturedBytes, err := os.ReadFile(promptOutFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured := string(capturedBytes)
+	for _, want := range []string{
+		"GENTLE_ODD_REPO_ROOT",
+		"git -C",
+		"go -C <subdir> test",
+		eval(repoDir),
+		eval(res.ScratchDir),
+		origPrompt,
+	} {
+		if !strings.Contains(captured, want) {
+			t.Errorf("verifier scratch prompt missing %q:\n%s", want, captured)
+		}
+	}
+
+	// 2. Verifier in pre-built disjoint scratch (runner did NOT provision scratchDir) must NOT get scratch context notice.
+	resPre, err := RunTask(context.Background(), TaskSpec{
+		ID:           "v-ctx-prebuilt",
+		Role:         "gentle-ai-verify",
+		Cwd:          preBuilt,
+		TelemetryCwd: repoDir,
+		Prompt:       origPrompt,
+	})
+	if err != nil {
+		t.Fatalf("RunTask verifier preBuilt failed: %v", err)
+	}
+	if resPre.ScratchDir != "" {
+		t.Fatalf("expected empty ScratchDir for preBuilt, got %q", resPre.ScratchDir)
+	}
+	preBytes, err := os.ReadFile(promptOutFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(preBytes) != origPrompt {
+		t.Fatalf("preBuilt verifier prompt must be unmodified, got:\n%s", string(preBytes))
+	}
+
+	// 3. Verifier in non-git dir (scratch inactive) must NOT get scratch context notice.
+	if _, err := RunTask(context.Background(), TaskSpec{
+		ID:     "v-ctx-nongit",
+		Role:   "gentle-ai-verify",
+		Cwd:    nonGit,
+		Prompt: origPrompt,
+	}); err != nil {
+		t.Fatalf("RunTask verifier nonGit failed: %v", err)
+	}
+	nonGitBytes, err := os.ReadFile(promptOutFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(nonGitBytes) != origPrompt {
+		t.Fatalf("non-git verifier prompt must be unmodified, got:\n%s", string(nonGitBytes))
+	}
+
+	// 4. Non-verifier worker role must NOT get scratch context notice.
+	workerPrompt := "Spec: odd/tasks/feature.md, T1\nimplement"
+	if _, err := RunTask(context.Background(), TaskSpec{
+		ID:       "w-ctx",
+		Role:     "gentle-ai-worker",
+		Cwd:      repoDir,
+		Surfaces: []string{"tracked.txt"},
+		Prompt:   workerPrompt,
+	}); err != nil {
+		t.Fatalf("RunTask worker failed: %v", err)
+	}
+	workerBytes, err := os.ReadFile(promptOutFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(workerBytes) != workerPrompt {
+		t.Fatalf("worker prompt must be unmodified, got:\n%s", string(workerBytes))
+	}
+}
+
+func TestVerifierScratchVendorLinking(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearRunnerChildAndOutputEnv(t)
+
+	eval := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(r)
+		}
+		return filepath.Clean(p)
+	}
+
+	repoDir := committedWorkspace(t)
+	trackedFiles := map[string]string{
+		"go.mod":                          "module root\ngo 1.24\n",
+		"backend/go.mod":                  "module backend\ngo 1.24\n",
+		"services/api/go.mod":             "module api\ngo 1.24\n",
+		"apps/core/svc/go.mod":            "module svc\ngo 1.24\n",
+		"a/b/c/d/go.mod":                  "module deep\ngo 1.24\n",
+		"tracked_v/vendor/keep":           "head-vendor-keep\n",
+		"tracked_v/vendor/nested/go.mod":  "module insidevendor\ngo 1.24\n",
+		"tracked_nm/node_modules/pkg/k":   "head-nm-keep\n",
+		"dist/keep.txt":                   "dist-tracked\n",
+		"escaped_parent/keep.txt":         "parent-tracked\n",
+		"file_v/keep.txt":                 "file-tracked\n",
+	}
+	for rel, content := range trackedFiles {
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{
+		{"add", "."},
+		{"commit", "-m", "add go modules and tracked vendor"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+
+	// Untracked vendor/ at depths 0, 1, 2, 3, 4, plus inside dist/, tracked_nm/node_modules/, and tracked_v/vendor/nested/.
+	untrackedVendors := map[string]string{
+		"vendor/root-mod/mod.go":                         "root-vendor",
+		"backend/vendor/be-mod/mod.go":                   "be-vendor",
+		"services/api/vendor/api-mod/mod.go":             "api-vendor",
+		"apps/core/svc/vendor/svc-mod/mod.go":            "svc-vendor",
+		"a/b/c/d/vendor/deep-mod/mod.go":                 "deep-vendor",
+		"dist/vendor/dist-mod/mod.go":                    "dist-vendor",
+		"tracked_nm/node_modules/pkg/vendor/nm-mod/m.go": "nm-vendor",
+		"tracked_v/vendor/nested/vendor/x.go":            "nested-vendor",
+		"tracked_v/vendor/nested/node_modules/x.js":      "nested-nm",
+	}
+	for rel, content := range untrackedVendors {
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Extra untracked file inside tracked_v/vendor must NOT appear in scratch (HEAD preserved).
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked_v", "vendor", "extra.txt"), []byte("untracked"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Regular file named vendor in file_v/ must be skipped.
+	if err := os.WriteFile(filepath.Join(repoDir, "file_v", "vendor"), []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink escape via escaped_parent -> outsideDir.
+	outsideDir := eval(t.TempDir())
+	if err := os.MkdirAll(filepath.Join(outsideDir, "vendor", "evil-mod"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "vendor", "evil-mod", "mod.go"), []byte("evil"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(repoDir, "escaped_parent")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repoDir, "escaped_parent")); err != nil {
+		t.Fatal(err)
+	}
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-verify-vendor.sh")
+	script := `#!/bin/sh
+ROOT_V=$(cat vendor/root-mod/mod.go 2>/dev/null || echo missing)
+BE_V=$(cat backend/vendor/be-mod/mod.go 2>/dev/null || echo missing)
+API_V=$(cat services/api/vendor/api-mod/mod.go 2>/dev/null || echo missing)
+SVC_V=$(cat apps/core/svc/vendor/svc-mod/mod.go 2>/dev/null || echo missing)
+DEEP_V="absent"
+if [ -e a/b/c/d/vendor ]; then DEEP_V="present"; fi
+DIST_V="absent"
+if [ -e dist/vendor ]; then DIST_V="present"; fi
+NM_V="absent"
+if [ -e tracked_nm/node_modules/pkg/vendor ]; then NM_V="present"; fi
+NESTED_V="absent"
+if [ -e tracked_v/vendor/nested/vendor ]; then NESTED_V="present"; fi
+NESTED_NM="absent"
+if [ -e tracked_v/vendor/nested/node_modules ]; then NESTED_NM="present"; fi
+ESC_V="absent"
+if [ -e escaped_parent/vendor ]; then ESC_V="present"; fi
+FILE_V="absent"
+if [ -e file_v/vendor ]; then FILE_V="present"; fi
+TKEEP=$(cat tracked_v/vendor/keep 2>/dev/null || echo missing)
+TEXTRA="absent"
+if [ -e tracked_v/vendor/extra.txt ]; then TEXTRA="present"; fi
+TLINK="no"
+if [ -L tracked_v/vendor ]; then TLINK="yes"; fi
+printf '{"status":"SUCCESS","response":"root=%s|be=%s|api=%s|svc=%s|deep=%s|dist=%s|nm=%s|nested=%s|nestednm=%s|esc=%s|filev=%s|tkeep=%s|textra=%s|tlink=%s"}\n' \
+  "$ROOT_V" "$BE_V" "$API_V" "$SVC_V" "$DEEP_V" "$DIST_V" "$NM_V" "$NESTED_V" "$NESTED_NM" "$ESC_V" "$FILE_V" "$TKEEP" "$TEXTRA" "$TLINK"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "v-vendor",
+		Role:   "gentle-ai-verify",
+		Cwd:    repoDir,
+		Prompt: "Risk: item 2 (verify)\nprobe vendor",
+	})
+	if err != nil {
+		t.Fatalf("RunTask failed: %v res=%+v", err, res)
+	}
+	for _, want := range []string{
+		"root=root-vendor",
+		"be=be-vendor",
+		"api=api-vendor",
+		"svc=svc-vendor",
+		"deep=absent",
+		"dist=absent",
+		"nm=absent",
+		"nested=absent",
+		"nestednm=absent",
+		"esc=absent",
+		"filev=absent",
+		"tkeep=head-vendor-keep",
+		"textra=absent",
+		"tlink=no",
+	} {
+		if !strings.Contains(res.Output, want) {
+			t.Errorf("output missing %q:\n%s", want, res.Output)
+		}
+	}
+
+	// Verify scratch cleanup did NOT delete or mutate origRepoRoot's vendor files.
+	for rel, wantContent := range untrackedVendors {
+		got, rerr := os.ReadFile(filepath.Join(repoDir, filepath.FromSlash(rel)))
+		if rerr != nil || string(got) != wantContent {
+			t.Fatalf("origRepoRoot %s was mutated or deleted after scratch cleanup: err=%v got=%q want=%q", rel, rerr, got, wantContent)
+		}
+	}
+
+	// Direct symlink backend/vendor -> outsideDir/vendor in origRepoRoot must be rejected fail-closed.
+	symRepo := committedWorkspace(t)
+	if err := os.MkdirAll(filepath.Join(symRepo, "backend"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symRepo, "backend", "go.mod"), []byte("module be\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "backend/go.mod"},
+		{"commit", "-m", "add backend"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = symRepo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "vendor"), filepath.Join(symRepo, "backend", "vendor")); err != nil {
+		t.Fatal(err)
+	}
+	scratchDir, _, cleanup, err := prepareVerifierScratch(context.Background(), symRepo, TaskSpec{
+		Role:   "gentle-ai-verify",
+		Cwd:    symRepo,
+		Prompt: "Risk: item 2\nprobe",
+	})
+	if err != nil {
+		t.Fatalf("prepareVerifierScratch failed: %v", err)
+	}
+	defer cleanup()
+	if _, lerr := os.Lstat(filepath.Join(scratchDir, "backend", "vendor")); !os.IsNotExist(lerr) {
+		t.Fatalf("untrusted symlink backend/vendor in origRepoRoot must NOT be linked, lstat err=%v", lerr)
+	}
+
+	// Tracked symlink alias_v -> vendor/pkg must taint root vendor/ (fail closed) while leaving sub/vendor/ linked.
+	aliasRepo := committedWorkspace(t)
+	if err := os.MkdirAll(filepath.Join(aliasRepo, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aliasRepo, "sub", "go.mod"), []byte("module sub\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("vendor/pkg", filepath.Join(aliasRepo, "alias_v")); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "."},
+		{"commit", "-m", "commit symlink aliasing vendor"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = aliasRepo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(aliasRepo, "vendor", "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aliasRepo, "vendor", "pkg", "mod.go"), []byte("root-pkg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(aliasRepo, "sub", "vendor", "subpkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aliasRepo, "sub", "vendor", "subpkg", "mod.go"), []byte("sub-pkg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	aliasScratch, _, aliasCleanup, err := prepareVerifierScratch(context.Background(), aliasRepo, TaskSpec{
+		Role:   "gentle-ai-verify",
+		Cwd:    aliasRepo,
+		Prompt: "Risk: item 2\nprobe",
+	})
+	if err != nil {
+		t.Fatalf("prepareVerifierScratch aliasRepo failed: %v", err)
+	}
+	defer aliasCleanup()
+	if _, lerr := os.Lstat(filepath.Join(aliasScratch, "vendor")); !os.IsNotExist(lerr) {
+		t.Fatalf("tainted root vendor/ must NOT be linked when tracked symlink aliases vendor/pkg, lstat err=%v", lerr)
+	}
+	if got, rerr := os.ReadFile(filepath.Join(aliasScratch, "sub", "vendor", "subpkg", "mod.go")); rerr != nil || string(got) != "sub-pkg" {
+		t.Fatalf("untainted sub/vendor must be linked, err=%v got=%q", rerr, got)
+	}
+}
+
 
 
 

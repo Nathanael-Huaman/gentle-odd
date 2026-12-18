@@ -871,6 +871,7 @@ var verifierScratchSkipDirs = map[string]bool{
 	"coverage":          true,
 	".gentle-odd-cache": true,
 	"node_modules":      true,
+	"vendor":            true,
 }
 
 func resolveSafeOrigDir(canonOrigRoot, slashRel string) (string, bool) {
@@ -899,9 +900,9 @@ func resolveSafeOrigDir(canonOrigRoot, slashRel string) (string, bool) {
 	return cur, true
 }
 
-type verifierNodeModulesCandidate struct {
-	scratchNM string
-	evalNM    string
+type verifierScratchLinkCandidate struct {
+	scratchPath string
+	evalTarget  string
 }
 
 func collectScratchSymlinks(canonScratch string) ([]string, error) {
@@ -974,7 +975,10 @@ func traceSymlinkCandidateHits(canonScratch, relSymlink string, candidateSet, ta
 	return nil
 }
 
-func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
+func linkVerifierScratchSharedDirs(origRepoRoot, scratchDir string, dirNames ...string) error {
+	if len(dirNames) == 0 {
+		return nil
+	}
 	canonOrigRoot := normalizeCleanPath(origRepoRoot)
 	canonScratch := normalizeCleanPath(scratchDir)
 
@@ -983,7 +987,7 @@ func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
 		return err
 	}
 
-	var candidates []verifierNodeModulesCandidate
+	var candidates []verifierScratchLinkCandidate
 	err = filepath.WalkDir(canonScratch, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -1007,24 +1011,22 @@ func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
 			}
 		}
 
-		scratchNM := filepath.Clean(filepath.Join(p, "node_modules"))
-		if _, lerr := os.Lstat(scratchNM); lerr == nil || !os.IsNotExist(lerr) {
-			if depth >= 3 {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
 		if origDir, ok := resolveSafeOrigDir(canonOrigRoot, slashRel); ok {
-			origNM := filepath.Join(origDir, "node_modules")
-			if info, lerr := os.Lstat(origNM); lerr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-				if evalNM, eerr := filepath.EvalSymlinks(origNM); eerr == nil {
-					evalNM = filepath.Clean(evalNM)
-					if isPathInsideOrEqual(canonOrigRoot, evalNM) && evalNM != canonOrigRoot {
-						candidates = append(candidates, verifierNodeModulesCandidate{
-							scratchNM: scratchNM,
-							evalNM:    evalNM,
-						})
+			for _, dirName := range dirNames {
+				scratchTarget := filepath.Clean(filepath.Join(p, dirName))
+				if _, lerr := os.Lstat(scratchTarget); lerr == nil || !os.IsNotExist(lerr) {
+					continue
+				}
+				origTarget := filepath.Join(origDir, dirName)
+				if info, lerr := os.Lstat(origTarget); lerr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+					if evalTarget, eerr := filepath.EvalSymlinks(origTarget); eerr == nil {
+						evalTarget = filepath.Clean(evalTarget)
+						if isPathInsideOrEqual(canonOrigRoot, evalTarget) && evalTarget != canonOrigRoot {
+							candidates = append(candidates, verifierScratchLinkCandidate{
+								scratchPath: scratchTarget,
+								evalTarget:  evalTarget,
+							})
+						}
 					}
 				}
 			}
@@ -1041,7 +1043,7 @@ func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
 
 	candidateSet := make(map[string]bool, len(candidates))
 	for _, c := range candidates {
-		candidateSet[c.scratchNM] = true
+		candidateSet[c.scratchPath] = true
 	}
 	tainted := make(map[string]bool)
 	for _, relSym := range preExistingSymlinks {
@@ -1050,18 +1052,18 @@ func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
 		}
 	}
 
-	var created []verifierNodeModulesCandidate
+	var created []verifierScratchLinkCandidate
 	for _, c := range candidates {
-		if tainted[c.scratchNM] {
+		if tainted[c.scratchPath] {
 			continue
 		}
-		if symErr := os.Symlink(c.evalNM, c.scratchNM); symErr != nil {
+		if symErr := os.Symlink(c.evalTarget, c.scratchPath); symErr != nil {
 			return symErr
 		}
 		created = append(created, c)
 	}
 
-	// Defense-in-depth: remove any linked node_modules if a pre-existing symlink still resolves into origRepoRoot.
+	// Defense-in-depth: remove any linked directory if a pre-existing symlink still resolves into origRepoRoot.
 	for _, relSym := range preExistingSymlinks {
 		evalTarget, eerr := filepath.EvalSymlinks(filepath.Join(canonScratch, filepath.FromSlash(relSym)))
 		if eerr != nil {
@@ -1070,13 +1072,30 @@ func linkVerifierScratchNodeModules(origRepoRoot, scratchDir string) error {
 		evalTarget = filepath.Clean(evalTarget)
 		if isPathInsideOrEqual(canonOrigRoot, evalTarget) {
 			for _, c := range created {
-				if isPathInsideOrEqual(c.evalNM, evalTarget) {
-					_ = os.Remove(c.scratchNM)
+				if isPathInsideOrEqual(c.evalTarget, evalTarget) {
+					_ = os.Remove(c.scratchPath)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func prependVerifierScratchContext(prompt, scratchDir, origRepoRoot string) string {
+	if strings.TrimSpace(scratchDir) == "" || strings.TrimSpace(origRepoRoot) == "" {
+		return prompt
+	}
+	notice := fmt.Sprintf(
+		"## Runner-Provisioned Verifier Scratch Context\n"+
+			"- Isolated scratch cwd: %s (exported from `git archive HEAD` — no `.git` dir; repo `node_modules` and untracked `vendor` dirs are symlink-bridged; package-manager caches point to a disposable temp dir).\n"+
+			"- Original repository root is `$GENTLE_ODD_REPO_ROOT` (`%s`): use read-only `git -C \"$GENTLE_ODD_REPO_ROOT\" diff|show|log|status` to inspect diffs/commits instead of running `git status` inside scratch.\n"+
+			"- For Go monorepos where `go.mod` is in `<subdir>`, run `go -C <subdir> test ./...` and `go -C <subdir> vet ./...` (`-C` before the subcommand; no `cd` or synthetic `go.work` needed).",
+		scratchDir, origRepoRoot,
+	)
+	if strings.TrimSpace(prompt) == "" {
+		return notice
+	}
+	return notice + "\n\n" + prompt
 }
 
 func prepareVerifierScratch(ctx context.Context, origCwd string, spec TaskSpec) (string, string, func(), error) {
@@ -1122,7 +1141,7 @@ func prepareVerifierScratch(ctx context.Context, origCwd string, spec TaskSpec) 
 		_ = os.RemoveAll(scratchDir)
 		return "", "", nil, err
 	}
-	if err := linkVerifierScratchNodeModules(top, scratchDir); err != nil {
+	if err := linkVerifierScratchSharedDirs(top, scratchDir, "node_modules", "vendor"); err != nil {
 		_ = os.RemoveAll(scratchDir)
 		return "", "", nil, err
 	}
@@ -1246,6 +1265,9 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	if scratchDir != "" {
 		cmdCwd = scratchDir
 		spec.Cwd = scratchDir
+		if origRepoRoot != "" {
+			spec.Prompt = prependVerifierScratchContext(spec.Prompt, scratchDir, origRepoRoot)
+		}
 	}
 
 	repoRootEnv := cmdCwd
