@@ -873,6 +873,7 @@ func parseTaskLine(line string) (TaskItem, bool) {
 	if title == "" {
 		title = fallbackMetadataTitle(segments[1:])
 	}
+	title = stripLeadingCommitSHA(title)
 	if title == "" {
 		title = id
 	}
@@ -1159,7 +1160,7 @@ var taskStatusCandidates = []struct {
 }
 
 // parseParenMetadataTag accepts a leading parenthesized tag only when every
-// comma-separated token is a recognized spec ref, route token, or status marker.
+// comma-separated token is a recognized spec ref, route token, status marker, or bare git SHA.
 func parseParenMetadataTag(tag string) (string, bool) {
 	trimmed := strings.TrimSpace(tag)
 	if trimmed == "" {
@@ -1175,7 +1176,7 @@ func parseParenMetadataTag(tag string) (string, bool) {
 		if tok == "" {
 			return "", false
 		}
-		if isSpecOrFindingRef(tok) || isParenRouteToken(tok) {
+		if isSpecOrFindingRef(tok) || isParenRouteToken(tok) || isParenGitSHAToken(tok) {
 			continue
 		}
 		if st, ok := parseStatusMarker(tok); ok {
@@ -1187,29 +1188,147 @@ func parseParenMetadataTag(tag string) (string, bool) {
 	return status, true
 }
 
-var taskRouteTokens = []string{
-	"inline+verify",
-	"delegated+verify",
-	"inline + verify",
-	"delegated + verify",
-	"inline + delegated",
-	"inline",
-	"delegated",
+func isParenGitSHAToken(tok string) bool {
+	cleaned := stripInlineMarkdown(tok)
+	if bareGitSHARe.MatchString(cleaned) {
+		return true
+	}
+	low := strings.ToLower(cleaned)
+	if strings.HasPrefix(low, "commit:") {
+		val := stripInlineMarkdown(strings.TrimSpace(cleaned[len("commit:"):]))
+		return bareGitSHARe.MatchString(val)
+	}
+	return false
 }
 
-func isParenRouteToken(tok string) bool {
+func isRouteAtom(tok string) bool {
+	switch tok {
+	case "inline", "delegated", "verify":
+		return true
+	default:
+		return false
+	}
+}
+
+// isRouteExpression matches single base routes ("inline", "delegated") or any
+// `+`-joined combination of route tokens ("inline", "delegated", "verify"),
+// with or without spaces around `+`.
+func isRouteExpression(expr string) bool {
+	cleaned := strings.ToLower(stripInlineMarkdown(expr))
+	if cleaned == "" {
+		return false
+	}
+	parts := strings.Split(cleaned, "+")
+	if len(parts) == 1 {
+		p := strings.TrimSpace(stripInlineMarkdown(parts[0]))
+		return p == "inline" || p == "delegated"
+	}
+	for _, part := range parts {
+		p := strings.TrimSpace(stripInlineMarkdown(part))
+		if !isRouteAtom(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func stripRoutePrefix(tok string) string {
 	cleaned := stripInlineMarkdown(tok)
 	low := strings.ToLower(cleaned)
 	if strings.HasPrefix(low, "route:") {
 		val := strings.TrimSpace(cleaned[len("route:"):])
-		low = strings.ToLower(stripInlineMarkdown(val))
+		return strings.ToLower(stripInlineMarkdown(val))
 	}
-	for _, rt := range taskRouteTokens {
-		if low == rt {
+	return low
+}
+
+func isParenRouteToken(tok string) bool {
+	return isRouteExpression(stripRoutePrefix(tok))
+}
+
+func isRouteMetadataSegment(low string) bool {
+	if isRouteExpression(low) {
+		return true
+	}
+	if idx := strings.IndexAny(low, "(:"); idx > 0 {
+		prefix := strings.TrimSpace(low[:idx])
+		if isRouteExpression(prefix) && matchesTokenWithDelimiter(low, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+// stripLeadingCommitSHA strips a leading 7-40 lowercase hex git commit SHA
+// (optionally wrapped in inline markdown and/or followed by `:`, `—`, `–`, or `- `)
+// when non-empty trailing title text follows. SHA-only strings and non-SHA
+// prefixes (including <7-char English hex-like words) are returned unchanged.
+func stripLeadingCommitSHA(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return trimmed
+	}
+
+	if idx := strings.IndexAny(trimmed, " \t"); idx > 0 {
+		tok := trimmed[:idx]
+		rest := strings.TrimSpace(trimmed[idx+1:])
+		if isLeadingCommitSHAToken(tok) {
+			if cleanRest := trimLeadingTitleSeparator(rest); cleanRest != "" {
+				return cleanRest
+			}
+			return trimmed
+		}
+	}
+
+	for i, r := range trimmed {
+		if r == ':' || r == '—' || r == '–' {
+			if i == 0 {
+				break
+			}
+			prefix := strings.TrimSpace(trimmed[:i])
+			rest := strings.TrimSpace(trimmed[i:])
+			if bareGitSHARe.MatchString(stripInlineMarkdown(prefix)) {
+				if cleanRest := trimLeadingTitleSeparator(rest); cleanRest != "" {
+					return cleanRest
+				}
+				return trimmed
+			}
+			break
+		}
+	}
+
+	return trimmed
+}
+
+func isLeadingCommitSHAToken(tok string) bool {
+	unwrapped := stripInlineMarkdown(tok)
+	if bareGitSHARe.MatchString(unwrapped) {
+		return true
+	}
+	if strings.HasSuffix(tok, ":") {
+		if bareGitSHARe.MatchString(stripInlineMarkdown(strings.TrimSuffix(tok, ":"))) {
+			return true
+		}
+	}
+	if strings.HasSuffix(unwrapped, ":") {
+		if bareGitSHARe.MatchString(stripInlineMarkdown(strings.TrimSuffix(unwrapped, ":"))) {
+			return true
+		}
+	}
+	return false
+}
+
+func trimLeadingTitleSeparator(rest string) string {
+	r := strings.TrimSpace(rest)
+	for _, sep := range []string{"—", "–", ":"} {
+		if strings.HasPrefix(r, sep) {
+			return strings.TrimSpace(strings.TrimPrefix(r, sep))
+		}
+	}
+	if strings.HasPrefix(r, "- ") || strings.HasPrefix(r, "-\t") {
+		return strings.TrimSpace(strings.TrimPrefix(r, "-"))
+	}
+	return r
 }
 
 // consumeBareStatusWord consumes a leading status word only when it reaches
@@ -1291,10 +1410,8 @@ func isMetadataSegment(seg string) bool {
 	if _, ok := parseStatusMarker(unwrapped); ok {
 		return true
 	}
-	for _, rt := range taskRouteTokens {
-		if matchesTokenWithDelimiter(low, rt) {
-			return true
-		}
+	if isRouteMetadataSegment(low) {
+		return true
 	}
 	if bareGitSHARe.MatchString(unwrapped) {
 		return true

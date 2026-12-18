@@ -240,7 +240,7 @@ func TestPruneJobsAndAgents(t *testing.T) {
 		}
 	}
 
-	wantAgents := map[string]bool{"ag-active": true, "ag-2": true, "ag-3": true, "ag-4": true}
+	wantAgents := map[string]bool{"ag-active": true, "ag-1": true, "ag-2": true, "ag-3": true, "ag-4": true}
 	if len(st.Agents) != len(wantAgents) {
 		t.Fatalf("got %d agents %+v, want %d", len(st.Agents), st.Agents, len(wantAgents))
 	}
@@ -272,6 +272,75 @@ func TestPruneJobsAndAgents(t *testing.T) {
 	}
 	if len(stFew.Agents) != 2 || stFew.Agents[0].ID != "ag-kept-10m" || stFew.Agents[1].ID != "ag-kept-23h" {
 		t.Fatalf("expected 2 finished agents within 24h retained, got %+v", stFew.Agents)
+	}
+}
+
+func TestPruneJobsCap3AndAgentsCap8(t *testing.T) {
+	now := time.Date(2026, 12, 17, 21, 0, 0, 0, time.UTC)
+	code0 := 0
+	endAt := func(minsAgo int) *time.Time {
+		ts := now.Add(-time.Duration(minsAgo) * time.Minute)
+		return &ts
+	}
+
+	st := &RepoLiveState{
+		Version: LiveStateVersion,
+		Jobs: []JobEntry{
+			{ID: "job-old-1", Status: "done", StartedAt: now.Add(-50 * time.Minute), EndedAt: endAt(49), ExitCode: &code0},
+			{ID: "job-old-2", Status: "done", StartedAt: now.Add(-40 * time.Minute), EndedAt: endAt(39), ExitCode: &code0},
+			{ID: "job-keep-3", Status: "done", StartedAt: now.Add(-30 * time.Minute), EndedAt: endAt(29), ExitCode: &code0},
+			{ID: "job-keep-2", Status: "done", StartedAt: now.Add(-20 * time.Minute), EndedAt: endAt(19), ExitCode: &code0},
+			{ID: "job-keep-1", Status: "done", StartedAt: now.Add(-10 * time.Minute), EndedAt: endAt(9), ExitCode: &code0},
+		},
+		Agents: []AgentEntry{
+			// 2 oldest finished workers should be evicted once finished agents > 8
+			{ID: "worker-evict-1", Role: "gentle-ai-worker", Status: "done", StartedAt: now.Add(-60 * time.Minute), EndedAt: endAt(59), ExitCode: &code0},
+			{ID: "worker-evict-2", Role: "gentle-ai-explore", Status: "done", StartedAt: now.Add(-50 * time.Minute), EndedAt: endAt(49), ExitCode: &code0},
+			// 3-lens RDD 4R batch + verifier + 4 follow-up workers = 8 finished agents retained
+			{ID: "rdd-risk", Role: "review-risk", Status: "done", StartedAt: now.Add(-40 * time.Minute), EndedAt: endAt(39), ExitCode: &code0},
+			{ID: "rdd-readability", Role: "review-readability", Status: "done", StartedAt: now.Add(-40 * time.Minute), EndedAt: endAt(38), ExitCode: &code0},
+			{ID: "rdd-reliability", Role: "review-reliability", Status: "done", StartedAt: now.Add(-40 * time.Minute), EndedAt: endAt(37), ExitCode: &code0},
+			{ID: "verifier", Role: "gentle-ai-verify", Status: "done", StartedAt: now.Add(-30 * time.Minute), EndedAt: endAt(25), ExitCode: &code0},
+			{ID: "worker-t1", Role: "gentle-ai-worker", Status: "done", StartedAt: now.Add(-20 * time.Minute), EndedAt: endAt(18), ExitCode: &code0},
+			{ID: "worker-t2", Role: "gentle-ai-worker", Status: "done", StartedAt: now.Add(-20 * time.Minute), EndedAt: endAt(16), ExitCode: &code0},
+			{ID: "worker-t3", Role: "gentle-ai-worker", Status: "done", StartedAt: now.Add(-20 * time.Minute), EndedAt: endAt(14), ExitCode: &code0},
+			{ID: "worker-t4", Role: "gentle-ai-worker", Status: "done", StartedAt: now.Add(-10 * time.Minute), EndedAt: endAt(5), ExitCode: &code0},
+			// Plus 1 active running agent (never counts against the 8-finished cap)
+			{ID: "worker-running", Role: "gentle-ai-worker", Status: "running", StartedAt: now.Add(-2 * time.Minute)},
+		},
+		Models: map[string]ModelUsageEntry{},
+	}
+
+	st.Prune(now)
+
+	wantJobs := map[string]bool{"job-keep-1": true, "job-keep-2": true, "job-keep-3": true}
+	if len(st.Jobs) != len(wantJobs) {
+		t.Fatalf("got %d jobs %+v, want %d (maxFinishedJobs=3)", len(st.Jobs), st.Jobs, len(wantJobs))
+	}
+	for _, j := range st.Jobs {
+		if !wantJobs[j.ID] {
+			t.Errorf("unexpected job kept: %+v", j)
+		}
+	}
+
+	wantAgents := map[string]bool{
+		"rdd-risk":        true,
+		"rdd-readability": true,
+		"rdd-reliability": true,
+		"verifier":        true,
+		"worker-t1":       true,
+		"worker-t2":       true,
+		"worker-t3":       true,
+		"worker-t4":       true,
+		"worker-running":  true,
+	}
+	if len(st.Agents) != len(wantAgents) {
+		t.Fatalf("got %d agents %+v, want %d (1 running + maxFinishedAgents=8)", len(st.Agents), st.Agents, len(wantAgents))
+	}
+	for _, a := range st.Agents {
+		if !wantAgents[a.ID] {
+			t.Errorf("unexpected agent kept: %+v", a)
+		}
 	}
 }
 

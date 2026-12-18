@@ -29,7 +29,8 @@ const (
 	EnvAntigravityConversationID = "ANTIGRAVITY_CONVERSATION_ID"
 
 	finishedRetentionTTL = 24 * time.Hour
-	maxFinishedEntries   = 3
+	maxFinishedJobs      = 3
+	maxFinishedAgents    = 8
 	staleRunningJobTTL   = 15 * time.Minute
 	staleBgJobTTL        = 30 * time.Minute
 	staleRunningAgentTTL = 30 * time.Minute
@@ -342,7 +343,7 @@ func normalizeRepoLiveState(st *RepoLiveState, canonRoot string) *RepoLiveState 
 	return st
 }
 
-// Prune removes stale active entries and finished entries past retention or max-3 cap.
+// Prune removes stale active entries and finished entries past retention or per-type finished caps.
 func (s *RepoLiveState) Prune(now time.Time) {
 	if s == nil {
 		return
@@ -402,11 +403,12 @@ func pruneTranscriptCursors(cursors map[string]TranscriptCursor, sessionConvID s
 	return out
 }
 
-// pruneTimedEntries retains active entries within their TTL and up to maxFinishedEntries
+// pruneTimedEntries retains active entries within their TTL and up to maxFinished
 // recently finished entries within finishedRetentionTTL.
 func pruneTimedEntries[T any](
 	entries []T,
 	now time.Time,
+	maxFinished int,
 	describe func(T) (startedAt time.Time, endedAt *time.Time, activeTTL time.Duration, isActive bool),
 ) []T {
 	type finishedItem struct {
@@ -443,7 +445,7 @@ func pruneTimedEntries[T any](
 		}
 		return finished[i].idx > finished[j].idx
 	})
-	for i := 0; i < len(finished) && i < maxFinishedEntries; i++ {
+	for i := 0; i < len(finished) && i < maxFinished; i++ {
 		keepIdx[finished[i].idx] = true
 	}
 
@@ -457,7 +459,7 @@ func pruneTimedEntries[T any](
 }
 
 func pruneJobs(jobs []JobEntry, now time.Time) []JobEntry {
-	return pruneTimedEntries(jobs, now, func(j JobEntry) (time.Time, *time.Time, time.Duration, bool) {
+	return pruneTimedEntries(jobs, now, maxFinishedJobs, func(j JobEntry) (time.Time, *time.Time, time.Duration, bool) {
 		switch j.Status {
 		case "running":
 			return j.StartedAt, j.EndedAt, staleRunningJobTTL, true
@@ -470,7 +472,7 @@ func pruneJobs(jobs []JobEntry, now time.Time) []JobEntry {
 }
 
 func pruneAgents(agents []AgentEntry, now time.Time) []AgentEntry {
-	return pruneTimedEntries(agents, now, func(a AgentEntry) (time.Time, *time.Time, time.Duration, bool) {
+	return pruneTimedEntries(agents, now, maxFinishedAgents, func(a AgentEntry) (time.Time, *time.Time, time.Duration, bool) {
 		if a.Status == "running" {
 			return a.StartedAt, a.EndedAt, staleRunningAgentTTL, true
 		}

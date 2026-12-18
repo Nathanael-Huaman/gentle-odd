@@ -226,7 +226,7 @@ func TestParseTaskLineParenthesizedAndBareStatusFormats(t *testing.T) {
 			line:       "- T1 [S3, S1] (delegated) done — `8abb54b` Fix transcript meter",
 			wantOK:     true,
 			wantID:     "T1",
-			wantTitle:  "`8abb54b` Fix transcript meter",
+			wantTitle:  "Fix transcript meter",
 			wantStatus: "done",
 		},
 		{
@@ -487,7 +487,7 @@ func TestParseFeatureTasksParenthesizedFormats(t *testing.T) {
 		t.Fatalf("got done=%d total=%d items=%+v, want done=2 total=5", ft.Done, ft.Total, ft.Items)
 	}
 	want := []TaskItem{
-		{ID: "T1", Status: "done", Title: "`8abb54b` Fix transcript meter"},
+		{ID: "T1", Status: "done", Title: "Fix transcript meter"},
 		{ID: "T2", Status: "done", Title: "Separate work-unit commits"},
 		{ID: "T3", Status: "in_progress", Title: "Run rdd assess"},
 		{ID: "T4", Status: "pending", Title: "Wait for user"},
@@ -575,7 +575,7 @@ func TestParseTaskLineRealWorldMarkdownAndTableFormats(t *testing.T) {
 			line:       "- `T0` | S3 | delegated | done | `8dab583` (UX Gate 4 artboards)",
 			wantOK:     true,
 			wantID:     "T0",
-			wantTitle:  "`8dab583` (UX Gate 4 artboards)",
+			wantTitle:  "(UX Gate 4 artboards)",
 			wantStatus: "done",
 		},
 		{
@@ -688,6 +688,303 @@ func TestParseTaskLineRealWorldMarkdownAndTableFormats(t *testing.T) {
 			wantID:     "T9",
 			wantTitle:  "T9",
 			wantStatus: "done",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseTaskLine(tc.line)
+			if ok != tc.wantOK {
+				t.Fatalf("parseTaskLine(%q) ok=%v, want %v (got=%+v)", tc.line, ok, tc.wantOK, got)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if got.ID != tc.wantID || got.Title != tc.wantTitle || got.Status != tc.wantStatus {
+				t.Fatalf("parseTaskLine(%q) = %+v, want {ID:%q Title:%q Status:%q}", tc.line, got, tc.wantID, tc.wantTitle, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestParseTaskLineCompoundRoutesAndCommitSHAs(t *testing.T) {
+	cases := []struct {
+		name       string
+		line       string
+		wantOK     bool
+		wantID     string
+		wantTitle  string
+		wantStatus string
+	}{
+		// Exact real lines from v3-auto-large-batch.md
+		{
+			name:       "real_v3_auto_large_batch_t1_backtick_sha",
+			line:       "- T1 | S1, S2, S3, S5 | delegated | done | `346ae43` Backend domain model...",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Backend domain model...",
+			wantStatus: "done",
+		},
+		{
+			name:       "real_v3_auto_large_batch_t5_inline_plus_delegated",
+			line:       "- T5 | S1–S5 | inline+delegated | done | `5c4454c` Playwright E2E...",
+			wantOK:     true,
+			wantID:     "T5",
+			wantTitle:  "Playwright E2E...",
+			wantStatus: "done",
+		},
+		// Compound +-joined route metadata tokens
+		{
+			name:       "compound_route_delegated_plus_inline",
+			line:       "- T2 | S1 | delegated+inline | in_progress | Split worker and check",
+			wantOK:     true,
+			wantID:     "T2",
+			wantTitle:  "Split worker and check",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "compound_route_inline_space_plus_delegated",
+			line:       "- T3 | S1 | inline + delegated | done | Spaced route combo",
+			wantOK:     true,
+			wantID:     "T3",
+			wantTitle:  "Spaced route combo",
+			wantStatus: "done",
+		},
+		{
+			name:       "compound_route_three_tokens_with_verify",
+			line:       "- T4 | S1–S3 | inline+delegated+verify | done | Three-way route combo",
+			wantOK:     true,
+			wantID:     "T4",
+			wantTitle:  "Three-way route combo",
+			wantStatus: "done",
+		},
+		{
+			name:       "compound_route_verify_plus_delegated_with_spaces",
+			line:       "- T6 | S2 | verify + delegated | pending | Verify first combo",
+			wantOK:     true,
+			wantID:     "T6",
+			wantTitle:  "Verify first combo",
+			wantStatus: "pending",
+		},
+		{
+			name:       "compound_route_paren_inline_plus_delegated",
+			line:       "- T7 [S1] (inline+delegated) done — Paren compound route",
+			wantOK:     true,
+			wantID:     "T7",
+			wantTitle:  "Paren compound route",
+			wantStatus: "done",
+		},
+		{
+			name:       "compound_route_paren_three_tokens",
+			line:       "- T8 [S1] (inline + delegated + verify) in_progress — Paren three-way route",
+			wantOK:     true,
+			wantID:     "T8",
+			wantTitle:  "Paren three-way route",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "safety_standalone_verify_segment_not_skipped_as_route",
+			line:       "- T9 | S1 | Verify user login",
+			wantOK:     true,
+			wantID:     "T9",
+			wantTitle:  "Verify user login",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_invalid_plus_route_not_skipped",
+			line:       "- T10 | S1 | inline+custom | done | inline+custom",
+			wantOK:     true,
+			wantID:     "T10",
+			wantTitle:  "inline+custom",
+			wantStatus: "done",
+		},
+		// Leading commit SHA stripping variants
+		{
+			name:       "sha_bare_space_prose",
+			line:       "- T11 | S1 | delegated | done | 346ae43 Backend domain model...",
+			wantOK:     true,
+			wantID:     "T11",
+			wantTitle:  "Backend domain model...",
+			wantStatus: "done",
+		},
+		{
+			name:       "sha_bold_space_prose",
+			line:       "- T12 | S1 | delegated | done | **346ae43** Backend domain model",
+			wantOK:     true,
+			wantID:     "T12",
+			wantTitle:  "Backend domain model",
+			wantStatus: "done",
+		},
+		{
+			name:       "sha_bold_backtick_space_prose",
+			line:       "- T13 | S1 | delegated | done | **`346ae43`** Backend domain model",
+			wantOK:     true,
+			wantID:     "T13",
+			wantTitle:  "Backend domain model",
+			wantStatus: "done",
+		},
+		{
+			name:       "sha_colon_prose",
+			line:       "- T14 | S1 | delegated | done | 346ae43: Backend domain model",
+			wantOK:     true,
+			wantID:     "T14",
+			wantTitle:  "Backend domain model",
+			wantStatus: "done",
+		},
+		{
+			name:       "sha_backtick_colon_prose",
+			line:       "- T15 | S1 | delegated | done | `346ae43`: Backend domain model",
+			wantOK:     true,
+			wantID:     "T15",
+			wantTitle:  "Backend domain model",
+			wantStatus: "done",
+		},
+		{
+			name:       "sha_emdash_prose",
+			line:       "- T16 | S1 | delegated | done | 346ae43 — Backend domain model",
+			wantOK:     true,
+			wantID:     "T16",
+			wantTitle:  "Backend domain model",
+			wantStatus: "done",
+		},
+		{
+			name:       "sha_endash_prose",
+			line:       "- T17 | S1 | delegated | done | 346ae43 – Backend domain model",
+			wantOK:     true,
+			wantID:     "T17",
+			wantTitle:  "Backend domain model",
+			wantStatus: "done",
+		},
+		{
+			name:       "sha_hyphen_prose",
+			line:       "- T18 | S1 | delegated | done | 346ae43 - Backend domain model",
+			wantOK:     true,
+			wantID:     "T18",
+			wantTitle:  "Backend domain model",
+			wantStatus: "done",
+		},
+		{
+			name:       "sha_40_chars_prose",
+			line:       "- T19 | S1 | delegated | done | 0123456789abcdef0123456789abcdef01234567 Full SHA commit",
+			wantOK:     true,
+			wantID:     "T19",
+			wantTitle:  "Full SHA commit",
+			wantStatus: "done",
+		},
+		{
+			name:       "sha_with_double_dash_flag_preserved",
+			line:       "- T20 | S1 | delegated | done | `346ae43` --dry-run mode",
+			wantOK:     true,
+			wantID:     "T20",
+			wantTitle:  "--dry-run mode",
+			wantStatus: "done",
+		},
+		// SHA-only string untouched when no trailing title text
+		{
+			name:       "sha_only_in_bracket_header_untouched",
+			line:       "- T21 (done) — `346ae43`",
+			wantOK:     true,
+			wantID:     "T21",
+			wantTitle:  "`346ae43`",
+			wantStatus: "done",
+		},
+		{
+			name:       "bare_sha_only_in_bracket_header_untouched",
+			line:       "- T22 (done) — 346ae43",
+			wantOK:     true,
+			wantID:     "T22",
+			wantTitle:  "346ae43",
+			wantStatus: "done",
+		},
+		// Safety: never strip English hex-like words <7 chars or non-hex / invalid tokens
+		{
+			name:       "safety_short_hex_word_decade_untouched",
+			line:       "- T23 | S1 | done | decade Backend cleanup",
+			wantOK:     true,
+			wantID:     "T23",
+			wantTitle:  "decade Backend cleanup",
+			wantStatus: "done",
+		},
+		{
+			name:       "safety_short_hex_word_facade_untouched",
+			line:       "- T24 | S1 | done | facade Redesign login",
+			wantOK:     true,
+			wantID:     "T24",
+			wantTitle:  "facade Redesign login",
+			wantStatus: "done",
+		},
+		{
+			name:       "safety_short_hex_word_deface_untouched",
+			line:       "- T25 | S1 | done | deface Guard check",
+			wantOK:     true,
+			wantID:     "T25",
+			wantTitle:  "deface Guard check",
+			wantStatus: "done",
+		},
+		{
+			name:       "safety_non_hex_7char_untouched",
+			line:       "- T26 | S1 | done | 346ag43 Non-hex prefix",
+			wantOK:     true,
+			wantID:     "T26",
+			wantTitle:  "346ag43 Non-hex prefix",
+			wantStatus: "done",
+		},
+		{
+			name:       "safety_uppercase_hex_untouched",
+			line:       "- T27 | S1 | done | 346AE43 Uppercase hex prefix",
+			wantOK:     true,
+			wantID:     "T27",
+			wantTitle:  "346AE43 Uppercase hex prefix",
+			wantStatus: "done",
+		},
+		{
+			name:       "safety_41char_hex_untouched",
+			line:       "- T28 | S1 | done | 0123456789abcdef0123456789abcdef012345678 Too long hex",
+			wantOK:     true,
+			wantID:     "T28",
+			wantTitle:  "0123456789abcdef0123456789abcdef012345678 Too long hex",
+			wantStatus: "done",
+		},
+		{
+			name:       "safety_sha_range_untouched",
+			line:       "- T29 | S1 | done | 346ae43..5c4454c Range preserved",
+			wantOK:     true,
+			wantID:     "T29",
+			wantTitle:  "346ae43..5c4454c Range preserved",
+			wantStatus: "done",
+		},
+		// Bare git SHAs inside parenthetical metadata tags
+		{
+			name:       "paren_metadata_tag_with_bare_sha_and_route",
+			line:       "- T30 [S1] (delegated, 346ae43) done — Backend domain model",
+			wantOK:     true,
+			wantID:     "T30",
+			wantTitle:  "Backend domain model",
+			wantStatus: "done",
+		},
+		{
+			name:       "paren_metadata_tag_with_backtick_sha_and_status",
+			line:       "- T31 [S2] (inline, `5c4454c`, done) — Playwright E2E",
+			wantOK:     true,
+			wantID:     "T31",
+			wantTitle:  "Playwright E2E",
+			wantStatus: "done",
+		},
+		{
+			name:       "paren_metadata_tag_bare_sha_only",
+			line:       "- T32 (346ae43) — Bare SHA paren tag",
+			wantOK:     true,
+			wantID:     "T32",
+			wantTitle:  "Bare SHA paren tag",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_paren_short_hex_word_preserved",
+			line:       "- T33 (decade) — Six-char English word in parens preserved",
+			wantOK:     true,
+			wantID:     "T33",
+			wantTitle:  "(decade) — Six-char English word in parens preserved",
+			wantStatus: "pending",
 		},
 	}
 
