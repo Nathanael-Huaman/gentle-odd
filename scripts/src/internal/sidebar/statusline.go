@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/gitutil"
 	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/rdd"
 	"gentle-odd/internal/telemetry"
@@ -125,11 +126,8 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	// Best-effort live telemetry mirror for the right sidebar; never fail rendering on disk error.
-	if parsed.Model != "" || parsed.ContextPct >= 0 {
-		_ = telemetry.RecordStatuslineForSession(repoRoot, sessionID, parsed.Model, parsed.ContextPct, parsed.ContextPct >= 0)
-	}
-	if sessionID != "" || parsed.TranscriptPath != "" {
-		_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, parsed.TranscriptPath)
+	if parsed.Model != "" || parsed.ContextPct >= 0 || sessionID != "" || parsed.TranscriptPath != "" {
+		_ = telemetry.RecordStatuslineUpdate(repoRoot, sessionID, parsed.Model, parsed.ContextPct, parsed.ContextPct >= 0, sessionID, parsed.TranscriptPath)
 	}
 	if scopeID := telemetry.ActiveScopeIDFromEnv(); scopeID != "" && sessionID != "" {
 		_ = telemetry.BindScope(scopeID, repoRoot, sessionID)
@@ -339,38 +337,39 @@ func extractStatuslineWorkspace(p *rawStatuslinePayload) string {
 }
 
 func resolveStatuslineRepo(ctx context.Context, workDir string) (repoRoot, branch string) {
+	if paths, ok := gitutil.ResolveRepoPaths(workDir); ok {
+		repoRoot = telemetry.CanonicalRepoRoot(paths.RepoRoot)
+		branch = sanitizeSingleLine(strings.TrimSpace(paths.Branch))
+		if branch == "" {
+			branch = resolveGitBranchFallback(ctx, repoRoot)
+		}
+		return repoRoot, branch
+	}
+
 	canon := telemetry.CanonicalRepoRoot(workDir)
 	top, err := runGitTimeout(ctx, canon, "rev-parse", "--show-toplevel")
 	if err != nil || top == "" {
 		return canon, ""
 	}
 	repoRoot = telemetry.CanonicalRepoRoot(top)
-	br, bErr := runGitTimeout(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
-	if bErr == nil && br == "HEAD" {
+	return repoRoot, resolveGitBranchFallback(ctx, repoRoot)
+}
+
+func resolveGitBranchFallback(ctx context.Context, repoRoot string) string {
+	br, err := runGitTimeout(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
+	if err == nil && br == "HEAD" {
 		if short, sErr := runGitTimeout(ctx, repoRoot, "rev-parse", "--short", "HEAD"); sErr == nil && short != "" {
 			br = short
 		}
 	}
-	return repoRoot, sanitizeSingleLine(strings.TrimSpace(br))
+	return sanitizeSingleLine(strings.TrimSpace(br))
 }
 
 func resolveFastRDDStatus(repoRoot string) string {
-	if rep, err := rdd.Status(repoRoot, ""); err == nil && rep != nil {
-		if rep.Mode.Mode == "off" {
-			return "off"
-		}
-		if rep.LatestReceipt != nil {
-			if st := sanitizeSingleLine(strings.TrimSpace(rep.LatestReceipt.Status)); st != "" {
-				return st
-			}
-		}
-		if m := sanitizeSingleLine(strings.TrimSpace(rep.Mode.Mode)); m != "" {
-			return m
-		}
-		return "on"
+	if st := sanitizeSingleLine(strings.TrimSpace(rdd.FastStatus(repoRoot))); st != "" {
+		return st
 	}
-	m := sanitizeSingleLine(strings.TrimSpace(rdd.ResolveMode(repoRoot).Mode))
-	if m != "" {
+	if m := sanitizeSingleLine(strings.TrimSpace(rdd.ResolveMode(repoRoot).Mode)); m != "" {
 		return m
 	}
 	return ""

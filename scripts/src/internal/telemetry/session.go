@@ -120,6 +120,8 @@ func InitScope(scopeID, repoRoot string) error {
 	return err
 }
 
+const scopeFreshTTL = 10 * time.Minute
+
 // BindScope atomically binds scopeID to CanonicalRepoRoot(repoRoot) and conversationID.
 func BindScope(scopeID, repoRoot, conversationID string) error {
 	sid := strings.TrimSpace(scopeID)
@@ -138,6 +140,18 @@ func BindScope(scopeID, repoRoot, conversationID string) error {
 	}
 	canon := CanonicalRepoRoot(repoRoot)
 	path := ScopePath(sid)
+	now := time.Now().UTC()
+	if existing, err := readScopeBindingUnlocked(path); err == nil && existing != nil {
+		if existing.ScopeID == sid &&
+			strings.TrimSpace(existing.RepoRoot) != "" &&
+			CanonicalRepoRoot(existing.RepoRoot) == canon &&
+			existing.ConversationID == convID &&
+			!existing.UpdatedAt.IsZero() &&
+			now.Sub(existing.UpdatedAt) >= 0 &&
+			now.Sub(existing.UpdatedAt) < scopeFreshTTL {
+			return nil
+		}
+	}
 	err := withFileLock(path, func() error {
 		binding := ScopeBinding{
 			ScopeID:        sid,

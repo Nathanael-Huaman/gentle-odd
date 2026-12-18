@@ -767,3 +767,203 @@ func TestPruneTranscriptCursorsAndBackwardCompat(t *testing.T) {
 		t.Errorf("TranscriptCursors len = %d, want 64 cap", len(st.TranscriptCursors))
 	}
 }
+
+func TestRecordStatuslineUpdateCoalesced(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	brain := t.TempDir()
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", brain)
+	repo := t.TempDir()
+
+	// Empty inputs must be a no-op with zero disk writes.
+	if err := RecordStatuslineUpdate(repo, "", "", -1, false, "", ""); err != nil {
+		t.Fatalf("RecordStatuslineUpdate empty failed: %v", err)
+	}
+	if _, err := os.Stat(RepoStatePath(repo)); !os.IsNotExist(err) {
+		t.Fatalf("expected zero repo state writes on empty RecordStatuslineUpdate, stat err=%v", err)
+	}
+	if err := RecordStatuslineUpdate(repo, "sess-noop-1234", "   ", 40, false, "", ""); err != nil {
+		t.Fatalf("RecordStatuslineUpdate noop session failed: %v", err)
+	}
+	if _, err := os.Stat(SessionStatePath(repo, "sess-noop-1234")); !os.IsNotExist(err) {
+		t.Fatalf("expected zero session state writes on noop RecordStatuslineUpdate, stat err=%v", err)
+	}
+
+	convID := "c1234567-1111-2222-3333-444444444444"
+	tPath := filepath.Join(brain, convID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(tPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tPath, []byte(`{"step_index":0}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed existing session fields to verify coalesced update preserves them.
+	if err := UpdateSessionForSession(repo, convID, func(s *SessionInfo, _ time.Time) {
+		s.State = "working"
+		s.LastTool = "read_file"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := RecordStatuslineUpdate(repo, convID, "gemini-4-hydrogen-high", 42, true, convID, tPath); err != nil {
+		t.Fatalf("RecordStatuslineUpdate coalesced failed: %v", err)
+	}
+
+	// Legacy repo state must remain untouched when sessionID is non-empty.
+	if _, err := os.Stat(RepoStatePath(repo)); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy repo state untouched for session update, stat err=%v", err)
+	}
+
+	st, err := LoadSessionState(repo, convID)
+	if err != nil {
+		t.Fatalf("LoadSessionState failed: %v", err)
+	}
+	if st.Session.State != "working" || st.Session.LastTool != "read_file" {
+		t.Errorf("RecordStatuslineUpdate clobbered existing session fields: %+v", st.Session)
+	}
+	if st.Session.ActiveModel != "gemini-4-hydrogen-high" || st.Session.ContextPct != 42 {
+		t.Errorf("RecordStatuslineUpdate model/context mismatch: %+v", st.Session)
+	}
+	if st.Session.ConversationID != convID || st.Session.TranscriptPath != filepath.Clean(tPath) {
+		t.Errorf("RecordStatuslineUpdate transcript metadata mismatch: %+v", st.Session)
+	}
+
+	// Partial update (hasContext=false) preserves prior ContextPct & TranscriptPath while updating model.
+	if err := RecordStatuslineUpdate(repo, convID, "model-b", -1, false, convID, ""); err != nil {
+		t.Fatalf("RecordStatuslineUpdate partial failed: %v", err)
+	}
+	st, err = LoadSessionState(repo, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "model-b" || st.Session.ContextPct != 42 || st.Session.TranscriptPath != filepath.Clean(tPath) {
+		t.Errorf("partial RecordStatuslineUpdate clobbered fields: %+v", st.Session)
+	}
+
+	// Clamping >100 and invalid conversationID / transcriptPath rejection without mutating stored state.
+	if err := RecordStatuslineUpdate(repo, convID, "", 150, true, "", ""); err != nil {
+		t.Fatalf("RecordStatuslineUpdate clamp failed: %v", err)
+	}
+	if err := RecordStatuslineUpdate(repo, convID, "bad-model", 10, true, "../bad", ""); err == nil {
+		t.Fatal("expected error for invalid conversationID")
+	}
+	if err := RecordStatuslineUpdate(repo, convID, "bad-model", 10, true, convID, "/etc/passwd.jsonl"); err == nil {
+		t.Fatal("expected error for disallowed transcriptPath")
+	}
+	st, err = LoadSessionState(repo, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ContextPct != 100 || st.Session.ActiveModel != "model-b" {
+		t.Errorf("rejected RecordStatuslineUpdate mutated state or failed clamp: %+v", st.Session)
+	}
+
+	// Switching conversationID without transcriptPath clears prior TranscriptPath.
+	convID2 := "d2345678-1111-2222-3333-444444444444"
+	if err := RecordStatuslineUpdate(repo, convID, "model-c", 20, true, convID2, ""); err != nil {
+		t.Fatalf("RecordStatuslineUpdate conversation switch failed: %v", err)
+	}
+	st, err = LoadSessionState(repo, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ConversationID != convID2 || st.Session.TranscriptPath != "" || st.Session.ActiveModel != "model-c" || st.Session.ContextPct != 20 {
+		t.Errorf("conversation switch state mismatch: %+v", st.Session)
+	}
+}
+
+func TestBindScopeFastPathSkipsRewrite(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	aliasParent := t.TempDir()
+	repoAAlias := filepath.Join(aliasParent, "repo-a-link")
+	if err := os.Symlink(repoA, repoAAlias); err != nil {
+		t.Fatal(err)
+	}
+
+	scopeID := "scope-fast-path-1"
+	conv1 := "conv-1111-2222-3333-444444444444"
+	conv2 := "conv-2222-3333-4444-555555555555"
+
+	if err := BindScope(scopeID, repoA, conv1); err != nil {
+		t.Fatalf("initial BindScope failed: %v", err)
+	}
+	scopePath := ScopePath(scopeID)
+	info1, err := os.Stat(scopePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := ResolveScope(scopeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+
+	// Identical binding (including canonicalized symlink alias) within 10m must skip rewrite.
+	if err := BindScope(scopeID, repoAAlias, conv1); err != nil {
+		t.Fatalf("fast-path BindScope failed: %v", err)
+	}
+	info2, err := os.Stat(scopePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := ResolveScope(scopeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info2.ModTime().Equal(info1.ModTime()) {
+		t.Errorf("expected scope file ModTime unchanged on fast path: %v -> %v", info1.ModTime(), info2.ModTime())
+	}
+	if !b2.UpdatedAt.Equal(b1.UpdatedAt) {
+		t.Errorf("expected scope UpdatedAt unchanged on fast path: %v -> %v", b1.UpdatedAt, b2.UpdatedAt)
+	}
+
+	// Changing ConversationID must rewrite immediately.
+	time.Sleep(15 * time.Millisecond)
+	if err := BindScope(scopeID, repoA, conv2); err != nil {
+		t.Fatalf("BindScope changed conversationID failed: %v", err)
+	}
+	b3, err := ResolveScope(scopeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b3.ConversationID != conv2 || !b3.UpdatedAt.After(b1.UpdatedAt) {
+		t.Errorf("expected immediate rewrite on ConversationID change: %+v (prev UpdatedAt=%v)", b3, b1.UpdatedAt)
+	}
+
+	// Changing RepoRoot must rewrite immediately.
+	time.Sleep(15 * time.Millisecond)
+	if err := BindScope(scopeID, repoB, conv2); err != nil {
+		t.Fatalf("BindScope changed repoRoot failed: %v", err)
+	}
+	b4, err := ResolveScope(scopeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b4.RepoRoot != CanonicalRepoRoot(repoB) || !b4.UpdatedAt.After(b3.UpdatedAt) {
+		t.Errorf("expected immediate rewrite on RepoRoot change: %+v (prev UpdatedAt=%v)", b4, b3.UpdatedAt)
+	}
+
+	// Expired (>10m) identical binding must refresh UpdatedAt.
+	expiredBinding := ScopeBinding{
+		ScopeID:        scopeID,
+		RepoRoot:       CanonicalRepoRoot(repoB),
+		ConversationID: conv2,
+		UpdatedAt:      time.Now().UTC().Add(-11 * time.Minute),
+	}
+	if err := writeJSONAtomic(scopePath, expiredBinding); err != nil {
+		t.Fatal(err)
+	}
+	if err := BindScope(scopeID, repoB, conv2); err != nil {
+		t.Fatalf("BindScope expired refresh failed: %v", err)
+	}
+	b5, err := ResolveScope(scopeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(b5.UpdatedAt) > time.Minute {
+		t.Errorf("expected expired scope binding to refresh UpdatedAt, got %v", b5.UpdatedAt)
+	}
+}

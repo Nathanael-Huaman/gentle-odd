@@ -1226,3 +1226,117 @@ func TestHerdrPaneIDAndDiffHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRunStatuslineCLI_ZeroSubprocessesAndWorktreeDetached(t *testing.T) {
+	isolateStatuslineEnv(t)
+	brain := t.TempDir()
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", brain)
+
+	// 1. Standard repo on feat/zero-subproc.
+	mainRepo := initTestGitRepoForStatusline(t, "feat/zero-subproc")
+
+	// 2. Linked worktree on feat/wt-branch.
+	wtParent := t.TempDir()
+	worktreeDir := filepath.Join(wtParent, "wt-branch")
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit(mainRepo, "worktree", "add", "-b", "feat/wt-branch", worktreeDir)
+
+	// 3. Detached HEAD repo with 7-char short SHA.
+	detachedRepo := initTestGitRepoForStatusline(t, "main")
+	runGit(detachedRepo, "checkout", "--detach", "HEAD")
+	fullSHA := runGit(detachedRepo, "rev-parse", "HEAD")
+	if len(fullSHA) < 7 {
+		t.Fatalf("unexpected HEAD SHA %q", fullSHA)
+	}
+	wantDetachedSHA := fullSHA[:7]
+
+	convID := "e1234567-1111-2222-3333-444444444444"
+	tPath := filepath.Join(brain, convID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(tPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tPath, []byte(`{"step_index":0}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty PATH guarantees zero git / gentle-ai subprocesses can execute.
+	t.Setenv("PATH", "")
+	t.Setenv("GENTLE_ODD_SESSION_SCOPE", "scope-zero-subproc")
+
+	cases := []struct {
+		name       string
+		dir        string
+		wantBranch string
+		wantPct    int
+	}{
+		{name: "standard_repo", dir: mainRepo, wantBranch: "feat/zero-subproc", wantPct: 28},
+		{name: "linked_worktree", dir: worktreeDir, wantBranch: "feat/wt-branch", wantPct: 44},
+		{name: "detached_head", dir: detachedRepo, wantBranch: wantDetachedSHA, wantPct: 61},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := `{
+				"model": {"id": "gemini-4-hydrogen-high"},
+				"context_window": {"used_percentage": ` + strings.TrimSpace(jsonNumberString(tc.wantPct)) + `},
+				"session_id": "` + convID + `",
+				"transcript_path": "` + filepath.ToSlash(tPath) + `",
+				"workspace": {"current_dir": "` + filepath.ToSlash(tc.dir) + `"}
+			}`
+
+			var out bytes.Buffer
+			if err := RunStatuslineCLI([]string{"--json"}, strings.NewReader(payload), &out); err != nil {
+				t.Fatalf("RunStatuslineCLI(%s) failed: %v", tc.name, err)
+			}
+
+			var data StatuslineData
+			if err := json.Unmarshal(out.Bytes(), &data); err != nil {
+				t.Fatalf("invalid JSON output %q: %v", out.String(), err)
+			}
+			if data.Branch != tc.wantBranch {
+				t.Errorf("Branch = %q, want %q", data.Branch, tc.wantBranch)
+			}
+			if data.Mode != "organic" {
+				t.Errorf("Mode = %q, want organic", data.Mode)
+			}
+			if data.RDDStatus == "" {
+				t.Errorf("expected non-empty RDDStatus, got empty")
+			}
+
+			st, err := telemetry.LoadSessionState(tc.dir, convID)
+			if err != nil {
+				t.Fatalf("LoadSessionState failed: %v", err)
+			}
+			if st.Session.ActiveModel != "gemini-4-hydrogen-high" || st.Session.ContextPct != tc.wantPct {
+				t.Errorf("mirrored statusline mismatch: %+v", st.Session)
+			}
+			if st.Session.ConversationID != convID || st.Session.TranscriptPath != filepath.Clean(tPath) {
+				t.Errorf("mirrored transcript metadata mismatch: %+v", st.Session)
+			}
+			boundConv, found := telemetry.ResolveScopeConversation("scope-zero-subproc", tc.dir)
+			if !found || boundConv != convID {
+				t.Errorf("ResolveScopeConversation = (%q, %v), want (%q, true)", boundConv, found, convID)
+			}
+		})
+	}
+}
+
+func jsonNumberString(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}

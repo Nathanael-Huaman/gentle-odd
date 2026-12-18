@@ -719,6 +719,10 @@ func updateStateForSession(repoRoot, sessionID string, fn func(st *RepoLiveState
 }
 
 func updateStateAtPath(canonRoot, targetPath, fallbackSessionID string, fn func(st *RepoLiveState, now time.Time)) error {
+	return updateStateAtPathOpts(canonRoot, targetPath, fallbackSessionID, false, fn)
+}
+
+func updateStateAtPathOpts(canonRoot, targetPath, fallbackSessionID string, skipSweep bool, fn func(st *RepoLiveState, now time.Time)) error {
 	sid := strings.TrimSpace(fallbackSessionID)
 	err := withFileLock(targetPath, func() error {
 		st, err := readRepoStateUnlocked(targetPath, canonRoot)
@@ -738,7 +742,7 @@ func updateStateAtPath(canonRoot, targetPath, fallbackSessionID string, fn func(
 		st.UpdatedAt = now
 		return writeJSONAtomic(targetPath, st)
 	})
-	if err == nil {
+	if err == nil && !skipSweep {
 		now := time.Now().UTC()
 		liveDir := LiveDir()
 		sweepStaleTempFiles(liveDir, now, staleTempFileTTL)
@@ -778,17 +782,77 @@ func RecordStatusline(repoRoot, activeModel string, contextPct int) error {
 	return RecordStatuslineForSession(repoRoot, "", activeModel, contextPct, contextPct >= 0)
 }
 
+func applyStatuslineFields(st *RepoLiveState, trimmedModel string, contextPct int, hasContext bool) {
+	if trimmedModel != "" {
+		st.Session.ActiveModel = trimmedModel
+	}
+	if hasContext && contextPct >= 0 {
+		if contextPct > 100 {
+			contextPct = 100
+		}
+		st.Session.ContextPct = contextPct
+	}
+}
+
+func applySessionTranscriptMetadata(st *RepoLiveState, sid, id, cleanTP string) {
+	prevID := st.Session.ConversationID
+	if id != "" {
+		st.Session.ConversationID = id
+	} else if sid != "" && st.Session.ConversationID == "" {
+		st.Session.ConversationID = sid
+	}
+	if cleanTP != "" {
+		st.Session.TranscriptPath = cleanTP
+	} else if id != "" && prevID != "" && id != prevID {
+		st.Session.TranscriptPath = ""
+	}
+}
+
 // RecordStatuslineForSession updates ActiveModel and ContextPct for sessionID without clobbering other fields.
 func RecordStatuslineForSession(repoRoot, sessionID, model string, contextPct int, hasContext bool) error {
+	trimmedModel := strings.TrimSpace(model)
 	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
-		if m := strings.TrimSpace(model); m != "" {
-			st.Session.ActiveModel = m
+		applyStatuslineFields(st, trimmedModel, contextPct, hasContext)
+		st.Session.UpdatedAt = now
+	})
+}
+
+// RecordStatuslineUpdate atomically applies statusline model/context updates and optional
+// session transcript metadata in a single lock + atomic write, skipping directory sweeps
+// on the hot path and returning nil without touching disk when no fields are present.
+func RecordStatuslineUpdate(repoRoot, sessionID, model string, contextPct int, hasContext bool, conversationID, transcriptPath string) error {
+	sid := strings.TrimSpace(sessionID)
+	trimmedModel := strings.TrimSpace(model)
+	hasStatusline := trimmedModel != "" || (hasContext && contextPct >= 0)
+
+	id := strings.TrimSpace(conversationID)
+	tp := strings.TrimSpace(transcriptPath)
+	hasTranscript := id != "" || tp != ""
+
+	if !hasStatusline && !hasTranscript {
+		return nil
+	}
+
+	cleanTP := ""
+	if id != "" && !ValidConversationID(id) {
+		return fmt.Errorf("invalid conversation ID %q", conversationID)
+	}
+	if tp != "" {
+		var err error
+		cleanTP, err = validateExplicitTranscriptSyntax(tp)
+		if err != nil {
+			return err
 		}
-		if hasContext && contextPct >= 0 {
-			if contextPct > 100 {
-				contextPct = 100
-			}
-			st.Session.ContextPct = contextPct
+	}
+
+	canon := CanonicalRepoRoot(repoRoot)
+	targetPath, resolvedSID := statePathForSession(canon, sid)
+	return updateStateAtPathOpts(canon, targetPath, resolvedSID, true, func(st *RepoLiveState, now time.Time) {
+		if hasTranscript {
+			applySessionTranscriptMetadata(st, resolvedSID, id, cleanTP)
+		}
+		if hasStatusline {
+			applyStatuslineFields(st, trimmedModel, contextPct, hasContext)
 		}
 		st.Session.UpdatedAt = now
 	})
