@@ -854,9 +854,13 @@ func RecordStatuslineUpdate(repoRoot, sessionID, model string, contextPct int, h
 	validTranscript := hasTranscript && transcriptErr == nil
 	canon := CanonicalRepoRoot(repoRoot)
 	targetPath, resolvedSID := statePathForSession(canon, sid)
-	writeErr := updateStateAtPathOpts(canon, targetPath, resolvedSID, true, func(st *RepoLiveState, now time.Time) {
+	fallbackSessionID := resolvedSID
+	if fallbackSessionID != "" && !ValidConversationID(fallbackSessionID) {
+		fallbackSessionID = ""
+	}
+	writeErr := updateStateAtPathOpts(canon, targetPath, fallbackSessionID, true, func(st *RepoLiveState, now time.Time) {
 		if validTranscript {
-			applySessionTranscriptMetadata(st, resolvedSID, id, cleanTP)
+			applySessionTranscriptMetadata(st, fallbackSessionID, id, cleanTP)
 		}
 		if hasStatusline {
 			applyStatuslineFields(st, trimmedModel, contextPct, hasContext)

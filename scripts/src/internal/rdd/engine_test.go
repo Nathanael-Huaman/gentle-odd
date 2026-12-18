@@ -2305,3 +2305,73 @@ esac
 		t.Fatalf("expected expired 15s timeout cooldown to re-probe capabilities and mode, got %d calls:\n%s", len(lines5), string(raw5))
 	}
 }
+
+func TestProbeGentleAIMemoryCacheInvalidatedWhenBinaryRemoved_R3001(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	ResetProbeCache()
+	t.Cleanup(ResetProbeCache)
+
+	binDir := t.TempDir()
+	counterFile := filepath.Join(binDir, "probe-calls.txt")
+	stubBin := writeMockGentleAIScript(t, binDir, "gentle-ai", compatibleCapsJSON, 0, counterFile)
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", stubBin)
+
+	// 1. Populate positive in-memory (and disk) probe cache.
+	p1 := ProbeGentleAI()
+	if !p1.Available || p1.Version != "5.2.0" {
+		t.Fatalf("expected initial ProbeGentleAI to succeed, got %+v", p1)
+	}
+
+	// 2. Delete the stub binary without calling ResetProbeCache().
+	if err := os.Remove(stubBin); err != nil {
+		t.Fatalf("remove stub binary: %v", err)
+	}
+
+	// 3. ProbeGentleAI() must detect the missing binary instead of returning stale Available=true.
+	p2 := ProbeGentleAI()
+	if p2.Available {
+		t.Fatalf("expected ProbeGentleAI after binary removal to return Available=false, got %+v", p2)
+	}
+
+	// 4. lookupPositiveMemoryProbeCacheLocked must also reject/evict a cached positive entry when statErr != nil.
+	probeCacheMu.Lock()
+	probeCache[stubBin] = probeDiskCacheEntry{
+		BinaryPath:      stubBin,
+		ModTimeUnixNano: 123456789,
+		Size:            42,
+		CheckedAt:       time.Now().UTC(),
+		Probe: ProbeResult{
+			Binary:    stubBin,
+			Version:   "5.2.0",
+			Available: true,
+		},
+	}
+	if got, ok := lookupPositiveMemoryProbeCacheLocked(stubBin, nil, os.ErrNotExist, time.Now()); ok {
+		probeCacheMu.Unlock()
+		t.Fatalf("expected lookupPositiveMemoryProbeCacheLocked with statErr!=nil to miss, got %+v", got)
+	}
+	if _, stillCached := probeCache[stubBin]; stillCached {
+		probeCacheMu.Unlock()
+		t.Fatalf("expected stale positive cache entry for %s to be evicted on statErr!=nil", stubBin)
+	}
+	probeCacheMu.Unlock()
+
+	// 5. Negative/timeout-cooldown cache behavior for a binary that never existed stays intact.
+	missingBin := filepath.Join(binDir, "never-existed-gentle-ai")
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", missingBin)
+	pMiss1 := probeGentleAIWithTimeout(400 * time.Millisecond)
+	if pMiss1.Available {
+		t.Fatalf("expected missing binary to be unavailable, got %+v", pMiss1)
+	}
+	probeCacheMu.Lock()
+	missEntry, hasMiss := probeCache[missingBin]
+	probeCacheMu.Unlock()
+	if !hasMiss || !missEntry.TimeoutFallback || missEntry.Probe.Available {
+		t.Fatalf("expected negative timeout-cooldown entry to remain cached for missing binary, got has=%v entry=%+v", hasMiss, missEntry)
+	}
+	pMiss2 := ProbeGentleAI()
+	if pMiss2.Available {
+		t.Fatalf("expected full ProbeGentleAI for missing binary to return Available=false, got %+v", pMiss2)
+	}
+}

@@ -908,6 +908,27 @@ func TestRecordStatuslineUpdateCoalesced(t *testing.T) {
 	if st.Session.ConversationID != convID2 || st.Session.TranscriptPath != "" || st.Session.ActiveModel != "model-c" || st.Session.ContextPct != 20 {
 		t.Errorf("conversation switch state mismatch: %+v", st.Session)
 	}
+
+	// On a brand-new session file where sessionID fails ValidConversationID and is passed as both
+	// sessionID and conversationID, statusline fields must persist and an error must be returned,
+	// while the rejected ID must NOT be written into persisted Session.ConversationID.
+	if err := RecordStatuslineUpdate(repo, "bad", "model-bad-sid", 33, true, "bad", ""); err == nil {
+		t.Fatal("expected error when invalid sessionID is also passed as conversationID")
+	}
+	badRaw, err := os.ReadFile(SessionStatePath(repo, "bad"))
+	if err != nil {
+		t.Fatalf("expected brand-new session file to be written for statusline fields: %v", err)
+	}
+	var badPersisted RepoLiveState
+	if err := json.Unmarshal(badRaw, &badPersisted); err != nil {
+		t.Fatalf("unmarshal brand-new session file: %v", err)
+	}
+	if badPersisted.Session.ActiveModel != "model-bad-sid" || badPersisted.Session.ContextPct != 33 {
+		t.Errorf("expected ActiveModel and ContextPct persisted on new session file, got: %+v", badPersisted.Session)
+	}
+	if badPersisted.Session.ConversationID != "" {
+		t.Errorf("expected rejected session ID not written into persisted Session.ConversationID, got %q", badPersisted.Session.ConversationID)
+	}
 }
 
 func TestBindScopeFastPathSkipsRewrite(t *testing.T) {

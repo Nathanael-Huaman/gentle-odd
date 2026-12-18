@@ -254,13 +254,22 @@ func probeGentleAIWithTimeout(timeout time.Duration) ProbeResult {
 	return probeGentleAICached(timeout, allowTimeoutCooldown)
 }
 
+func probeEntryFromRealBinary(entry probeDiskCacheEntry) bool {
+	return entry.Probe.Available || entry.ModTimeUnixNano != 0 || entry.Size != 0
+}
+
 func lookupPositiveMemoryProbeCacheLocked(bin string, binInfo os.FileInfo, statErr error, now time.Time) (ProbeResult, bool) {
 	existing, ok := probeCache[bin]
 	if !ok || existing.TimeoutFallback {
 		return ProbeResult{}, false
 	}
-	if (statErr == nil && probeEntryMatchesLive(existing, bin, binInfo, now, false)) ||
-		(statErr != nil && now.Sub(existing.CheckedAt) >= 0 && now.Sub(existing.CheckedAt) < probeCacheTTL) {
+	if statErr != nil {
+		if probeEntryFromRealBinary(existing) {
+			delete(probeCache, bin)
+		}
+		return ProbeResult{}, false
+	}
+	if probeEntryMatchesLive(existing, bin, binInfo, now, false) {
 		return existing.Probe, true
 	}
 	return ProbeResult{}, false
@@ -305,8 +314,16 @@ func probeGentleAICached(timeout time.Duration, allowTimeoutCooldown bool) Probe
 
 	probeCacheMu.Lock()
 	if cached, ok := probeCache[bin]; ok {
-		if (statErr == nil && probeEntryMatchesLive(cached, bin, binInfo, now, allowTimeoutCooldown)) ||
-			(statErr != nil && (!cached.TimeoutFallback || allowTimeoutCooldown) && now.Sub(cached.CheckedAt) >= 0 && now.Sub(cached.CheckedAt) < probeEntryTTL(cached)) {
+		if statErr == nil {
+			if probeEntryMatchesLive(cached, bin, binInfo, now, allowTimeoutCooldown) {
+				probeCacheMu.Unlock()
+				return cached.Probe
+			}
+		} else if probeEntryFromRealBinary(cached) {
+			// Binary disappeared since the entry was cached; invalidate instead of serving stale availability.
+			delete(probeCache, bin)
+		} else if (!cached.TimeoutFallback || allowTimeoutCooldown) &&
+			now.Sub(cached.CheckedAt) >= 0 && now.Sub(cached.CheckedAt) < probeEntryTTL(cached) {
 			probeCacheMu.Unlock()
 			return cached.Probe
 		}
