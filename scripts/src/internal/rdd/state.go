@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"gentle-odd/internal/gitutil"
 	"gentle-odd/internal/profiles"
@@ -53,14 +55,35 @@ func resolveGitDir(cwd, revParseFlag string) (string, error) {
 	return filepath.Clean(filepath.Join(cwd, dir)), nil
 }
 
+func normalizeRepoCWD(cwd string) (string, error) {
+	if strings.TrimSpace(cwd) == "" {
+		return os.Getwd()
+	}
+	return cwd, nil
+}
+
 // RepoGitDir returns the clone-local git directory (e.g. .git) for cwd.
 func RepoGitDir(cwd string) (string, error) {
-	return resolveGitDir(cwd, "--git-dir")
+	dir, err := normalizeRepoCWD(cwd)
+	if err != nil {
+		return "", err
+	}
+	if paths, ok := gitutil.ResolveRepoPaths(dir); ok && paths.GitDir != "" {
+		return paths.GitDir, nil
+	}
+	return resolveGitDir(dir, "--git-dir")
 }
 
 // RepoGitCommonDir returns the shared git common directory (e.g. .git or the main repo .git for linked worktrees).
 func RepoGitCommonDir(cwd string) (string, error) {
-	return resolveGitDir(cwd, "--git-common-dir")
+	dir, err := normalizeRepoCWD(cwd)
+	if err != nil {
+		return "", err
+	}
+	if paths, ok := gitutil.ResolveRepoPaths(dir); ok && paths.CommonDir != "" {
+		return paths.CommonDir, nil
+	}
+	return resolveGitDir(dir, "--git-common-dir")
 }
 
 func repoModePath(cwd string) (string, error) {
@@ -102,8 +125,12 @@ func resolveNativeMode(cwd string) RDDModeState {
 }
 
 func resolveEffectiveBackend(cwd string) (RDDBackendState, bool, error) {
+	return resolveEffectiveBackendWithProbeTimeout(cwd, gentleAIProbeTimout)
+}
+
+func resolveEffectiveBackendWithProbeTimeout(cwd string, probeTimeout time.Duration) (RDDBackendState, bool, error) {
 	cwd = resolveCWD(cwd)
-	be, err := RequireGentleAIBackend(cwd)
+	be, err := requireGentleAIBackendWithProbeTimeout(cwd, probeTimeout)
 	if err != nil {
 		return be, false, err
 	}
@@ -352,4 +379,37 @@ func writePrivateJSON(target string, v any) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("cache path %s is not a regular file", path)
+	}
+	if linfo.Size() > maxBytes {
+		return nil, fmt.Errorf("cache path %s exceeds %d bytes", path, maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("cache path %s changed or is not regular", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("cache path %s exceeds %d bytes", path, maxBytes)
+	}
+	return data, nil
 }

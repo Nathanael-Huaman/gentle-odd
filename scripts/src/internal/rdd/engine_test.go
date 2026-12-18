@@ -3,11 +3,13 @@ package rdd
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gentle-odd/internal/cliout"
 )
@@ -1662,4 +1664,498 @@ func TestValidateCompactV2DuplicateIdenticalVsConflictingMultiObject(t *testing.
 			})
 		}
 	})
+}
+
+func TestRepoGitDirsZeroSubprocess(t *testing.T) {
+	mainRepo := t.TempDir()
+	gitExec(t, mainRepo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("# test\n"), 0o644)
+	gitExec(t, mainRepo, "add", ".")
+	gitExec(t, mainRepo, "commit", "-m", "chore: init")
+
+	subDir := filepath.Join(mainRepo, "nested", "pkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	wtParent := t.TempDir()
+	wtDir := filepath.Join(wtParent, "wt-1")
+	gitExec(t, mainRepo, "worktree", "add", wtDir, "-b", "feat/wt-zero-sub")
+
+	wantMainGit, err := filepath.EvalSymlinks(filepath.Join(mainRepo, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Clear PATH so any git subprocess invocation fails.
+	t.Setenv("PATH", "")
+
+	for _, dir := range []string{mainRepo, subDir} {
+		gd, err := RepoGitDir(dir)
+		if err != nil || gd != wantMainGit {
+			t.Fatalf("RepoGitDir(%q) with PATH=\"\" = (%q, %v), want (%q, nil)", dir, gd, err, wantMainGit)
+		}
+		cd, err := RepoGitCommonDir(dir)
+		if err != nil || cd != wantMainGit {
+			t.Fatalf("RepoGitCommonDir(%q) with PATH=\"\" = (%q, %v), want (%q, nil)", dir, cd, err, wantMainGit)
+		}
+	}
+
+	wtGitDir, err := RepoGitDir(wtDir)
+	if err != nil || !strings.Contains(wtGitDir, filepath.Join(".git", "worktrees", "wt-1")) {
+		t.Fatalf("RepoGitDir(worktree) with PATH=\"\" = (%q, %v), want worktrees/wt-1", wtGitDir, err)
+	}
+	wtCommonDir, err := RepoGitCommonDir(wtDir)
+	if err != nil || wtCommonDir != wantMainGit {
+		t.Fatalf("RepoGitCommonDir(worktree) with PATH=\"\" = (%q, %v), want (%q, nil)", wtCommonDir, err, wantMainGit)
+	}
+}
+
+func TestProbeGentleAIDiskCacheAndBypass(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	ResetProbeCache()
+
+	binDir := t.TempDir()
+	counterFile := filepath.Join(binDir, "probe-calls.txt")
+	stubBin := writeMockGentleAIScript(t, binDir, "gentle-ai", compatibleCapsJSON, 0, counterFile)
+
+	// 1. Disabled/none must strictly bypass disk cache (never read/write).
+	cachePath := filepath.Join(stateDir, "gentle-ai-probe-cache.json")
+	for _, disabledVal := range []string{"none", "disabled"} {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", disabledVal)
+		p := ProbeGentleAI()
+		if p.Available {
+			t.Fatalf("expected unavailable when %s=%s", envGentleAIBin, disabledVal)
+		}
+		if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+			t.Fatalf("expected %s=%s not to write disk cache, stat err=%v", envGentleAIBin, disabledVal, err)
+		}
+	}
+
+	// 2. First call invokes binary once and writes 0600 disk cache.
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", stubBin)
+	p1 := ProbeGentleAI()
+	if !p1.Available || p1.Version != "5.2.0" {
+		t.Fatalf("expected first ProbeGentleAI to succeed, got %+v", p1)
+	}
+	info, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("expected disk cache at %s: %v", cachePath, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 disk cache perms, got %o", info.Mode().Perm())
+	}
+
+	// 3. Clearing in-memory cache simulates a fresh CLI process: must hit disk cache with 0 spawns.
+	ResetProbeCache()
+	p2 := ProbeGentleAI()
+	if !p2.Available || p2.Version != "5.2.0" || p2.Binary != stubBin {
+		t.Fatalf("expected disk cache hit, got %+v", p2)
+	}
+	rawCalls, _ := os.ReadFile(counterFile)
+	if got := strings.Count(string(rawCalls), "\n"); got != 1 {
+		t.Fatalf("expected 1 total binary invocation after disk cache hit, got %d", got)
+	}
+
+	// 4. Modifying stub binary (size/mtime) invalidates disk cache.
+	ResetProbeCache()
+	newCaps := `{"package":{"name":"gentle-ai","version":"5.3.0"},"operations":["review.assess","review.start","review.ack"],"features":{"mandatory":[{"name":"compact_v2_authority","supported":true}]}}`
+	_ = writeMockGentleAIScript(t, binDir, "gentle-ai", newCaps, 0, counterFile)
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(stubBin, future, future)
+
+	p3 := ProbeGentleAI()
+	if !p3.Available || p3.Version != "5.3.0" {
+		t.Fatalf("expected updated stub binary to invalidate disk cache and report 5.3.0, got %+v", p3)
+	}
+	rawCalls, _ = os.ReadFile(counterFile)
+	if got := strings.Count(string(rawCalls), "\n"); got != 2 {
+		t.Fatalf("expected 2 total binary invocations after binary update, got %d", got)
+	}
+
+	// 5. Symlinked or oversized (>64 KB) or expired or future-timestamped cache must be ignored.
+	ResetProbeCache()
+	_ = os.Remove(cachePath)
+	symTarget := filepath.Join(t.TempDir(), "fake-cache.json")
+	_ = os.WriteFile(symTarget, []byte("{}"), 0o600)
+	if err := os.Symlink(symTarget, cachePath); err == nil {
+		p4 := ProbeGentleAI()
+		if !p4.Available {
+			t.Fatalf("expected symlinked cache to be ignored and re-probed, got %+v", p4)
+		}
+		rawCalls, _ = os.ReadFile(counterFile)
+		if got := strings.Count(string(rawCalls), "\n"); got != 3 {
+			t.Fatalf("expected 3 invocations after symlinked cache ignored, got %d", got)
+		}
+	}
+
+	// Expired TTL (>=5m) must miss and re-probe.
+	ResetProbeCache()
+	rawCache, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(rawCache, &entry); err != nil {
+		t.Fatal(err)
+	}
+	entry["checked_at"] = time.Now().Add(-6 * time.Minute).UTC().Format(time.RFC3339Nano)
+	expiredBytes, _ := json.Marshal(entry)
+	_ = os.WriteFile(cachePath, expiredBytes, 0o600)
+	p5 := ProbeGentleAI()
+	if !p5.Available {
+		t.Fatalf("expected expired cache to re-probe cleanly, got %+v", p5)
+	}
+	rawCalls, _ = os.ReadFile(counterFile)
+	if got := strings.Count(string(rawCalls), "\n"); got != 4 {
+		t.Fatalf("expected 4 invocations after expired TTL, got %d", got)
+	}
+
+	// Future CheckedAt must miss and re-probe.
+	ResetProbeCache()
+	entry["checked_at"] = time.Now().Add(2 * time.Minute).UTC().Format(time.RFC3339Nano)
+	futureBytes, _ := json.Marshal(entry)
+	_ = os.WriteFile(cachePath, futureBytes, 0o600)
+	p6 := ProbeGentleAI()
+	if !p6.Available {
+		t.Fatalf("expected future-dated cache to re-probe cleanly, got %+v", p6)
+	}
+	rawCalls, _ = os.ReadFile(counterFile)
+	if got := strings.Count(string(rawCalls), "\n"); got != 5 {
+		t.Fatalf("expected 5 invocations after future CheckedAt, got %d", got)
+	}
+
+	// Oversized (>64 KB) cache file must miss and re-probe.
+	ResetProbeCache()
+	oversized := append([]byte(`{"pad":"`), make([]byte, 65*1024)...)
+	for i := 8; i < len(oversized); i++ {
+		oversized[i] = 'a'
+	}
+	oversized = append(oversized, []byte(`"}`)...)
+	_ = os.WriteFile(cachePath, oversized, 0o600)
+	p7 := ProbeGentleAI()
+	if !p7.Available {
+		t.Fatalf("expected oversized cache to re-probe cleanly, got %+v", p7)
+	}
+	rawCalls, _ = os.ReadFile(counterFile)
+	if got := strings.Count(string(rawCalls), "\n"); got != 6 {
+		t.Fatalf("expected 6 invocations after oversized cache, got %d", got)
+	}
+}
+
+func TestFastStatusNativeZeroSubprocess(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	ResetProbeCache()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	// Prepare receipts using git while PATH is intact, then clear PATH for FastStatus assertions.
+	recFrozen, err := Freeze(repo, "", false, []string{"review-risk"}, "fast status test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := os.Getenv("PATH")
+	withEmptyPATH := func(fn func()) {
+		t.Setenv("PATH", "")
+		fn()
+		t.Setenv("PATH", origPath)
+	}
+
+	// 1. Frozen receipt
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "frozen" {
+			t.Fatalf("FastStatus frozen = %q, want %q", got, "frozen")
+		}
+	})
+
+	// 2. Approved receipt
+	cleanJSON := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Checked app.go:1"]}]}}`)
+	if _, err := RecordLens(repo, recFrozen.LineageID, "review-risk", cleanJSON); err != nil {
+		t.Fatal(err)
+	}
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "approved" {
+			t.Fatalf("FastStatus approved = %q, want %q", got, "approved")
+		}
+	})
+
+	// 3. Acknowledged receipt (Acknowledge uses git to check snapshot drift)
+	if _, err := Acknowledge(repo, recFrozen.LineageID); err != nil {
+		t.Fatal(err)
+	}
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "acknowledged" {
+			t.Fatalf("FastStatus acknowledged = %q, want %q", got, "acknowledged")
+		}
+	})
+
+	// 4. Escalated and correction_required receipts (status rank < acknowledged, so use a fresh repo or clear older receipts)
+	rDir, err := receiptsDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(rDir)
+	recCorr, err := Freeze(repo, "", false, []string{"review-risk"}, "correction test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	critJSON := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[{"id":"R1-001","lens":"review-risk","location":"app.go:1","severity":"CRITICAL","claim":"vuln","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["changed-hunk:app.go:1"]}],"evidence":["Checked app.go:1"]}]}}`)
+	if _, err := RecordLens(repo, recCorr.LineageID, "review-risk", critJSON); err != nil {
+		t.Fatal(err)
+	}
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "correction_required" {
+			t.Fatalf("FastStatus correction_required = %q, want %q", got, "correction_required")
+		}
+	})
+
+	_ = os.RemoveAll(rDir)
+	recEsc, err := Freeze(repo, "", false, []string{"review-risk"}, "escalation test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	escJSON := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[{"id":"R1-002","lens":"review-risk","location":"app.go:1","severity":"CRITICAL","claim":"uncertain","evidence_class":"insufficient","causal_disposition":"unknown","proof_refs":["changed-hunk:app.go:1"]}],"evidence":["Checked app.go:1"]}]}}`)
+	if _, err := RecordLens(repo, recEsc.LineageID, "review-risk", escJSON); err != nil {
+		t.Fatal(err)
+	}
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "escalated" {
+			t.Fatalf("FastStatus escalated = %q, want %q", got, "escalated")
+		}
+	})
+
+	// 5. Mode off overrides receipts
+	withEmptyPATH(func() {
+		if _, err := SetMode(repo, "repo", "off"); err != nil {
+			t.Fatal(err)
+		}
+		if got := FastStatus(repo); got != "off" {
+			t.Fatalf("FastStatus mode off = %q, want %q", got, "off")
+		}
+
+		// 6. Mode on with no receipts returns "on"
+		if _, err := SetMode(repo, "repo", "on"); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.RemoveAll(rDir)
+		if got := FastStatus(repo); got != "on" {
+			t.Fatalf("FastStatus empty receipts = %q, want %q", got, "on")
+		}
+	})
+}
+
+func TestFastStatusGentleAICachingInvalidationAndTimeout(t *testing.T) {
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv("HOME", homeDir)
+	ResetProbeCache()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	binDir := t.TempDir()
+	invLog := filepath.Join(binDir, "invocations.log")
+	modeFlag := filepath.Join(binDir, "mode.txt")
+	_ = os.WriteFile(modeFlag, []byte("on"), 0o600)
+
+	stubBin := filepath.Join(binDir, "gentle-ai")
+	writeStub := func(sleepSec string) {
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$*" >> %s
+if [ "%s" != "0" ]; then
+  sleep %s
+fi
+case "${1:-} ${2:-}" in
+  "review capabilities")
+    printf '%%s\n' %s
+    ;;
+  "review mode")
+    m="$(cat %s)"
+    printf '{"status":{"effective":"%%s","source":"default"}}\n' "$m"
+    ;;
+  "review status")
+    echo "FORBIDDEN: review status must never be called by FastStatus" >&2
+    exit 99
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`, shellSingleQuote(invLog), sleepSec, sleepSec, shellSingleQuote(compatibleCapsJSON), shellSingleQuote(modeFlag))
+		if err := os.WriteFile(stubBin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeStub("0")
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", stubBin)
+
+	// Seed a local gentle-ai session with status "frozen".
+	sess := &gentleAISession{
+		LineageID:      "review-0123456789abcdef",
+		TargetIdentity: "sha256:abc",
+		Status:         "frozen",
+		CreatedAt:      "2026-12-17T15:00:00Z",
+		Lenses:         []string{"review-risk"},
+		RecordedLenses: map[string]LensResult{},
+	}
+	if _, err := saveGentleAISession(repo, sess); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cold call invokes ONLY review capabilities + review mode status — NEVER review status.
+	got1 := FastStatus(repo)
+	if got1 != "frozen" {
+		t.Fatalf("cold FastStatus = %q, want %q", got1, "frozen")
+	}
+	rawLog, err := os.ReadFile(invLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines1 := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+	if len(lines1) != 2 {
+		t.Fatalf("expected exactly 2 subprocess calls on cold FastStatus, got %d:\n%s", len(lines1), string(rawLog))
+	}
+	if !strings.Contains(lines1[0], "review capabilities") || !strings.Contains(lines1[1], "review mode status") {
+		t.Fatalf("unexpected cold subprocess commands:\n%s", string(rawLog))
+	}
+	if strings.Contains(string(rawLog), "review status") {
+		t.Fatalf("FastStatus must NEVER invoke review status:\n%s", string(rawLog))
+	}
+
+	// 2. Warm 2nd call (even after clearing in-memory probe cache!) invokes 0 subprocesses.
+	ResetProbeCache()
+	sess.Status = "approved"
+	if _, err := saveGentleAISession(repo, sess); err != nil {
+		t.Fatal(err)
+	}
+	got2 := FastStatus(repo)
+	if got2 != "approved" {
+		t.Fatalf("warm FastStatus after session update = %q, want %q", got2, "approved")
+	}
+	rawLog2, _ := os.ReadFile(invLog)
+	if string(rawLog2) != string(rawLog) {
+		t.Fatalf("expected 0 subprocesses on warm FastStatus, log grew:\n%s", string(rawLog2))
+	}
+
+	// 3. Updating rdd-mode.json or rdd-backend.json mtime invalidates mode cache immediately.
+	_ = os.WriteFile(modeFlag, []byte("off"), 0o600)
+	future := time.Now().Add(2 * time.Second)
+	globalMode := filepath.Join(stateDir, "rdd-mode.json")
+	_ = os.WriteFile(globalMode, []byte(`{"mode":"on"}`+"\n"), 0o600)
+	_ = os.Chtimes(globalMode, future, future)
+
+	got3 := FastStatus(repo)
+	if got3 != "off" {
+		t.Fatalf("FastStatus after rdd-mode.json mtime update = %q, want %q", got3, "off")
+	}
+	rawLog3, _ := os.ReadFile(invLog)
+	lines3 := strings.Split(strings.TrimSpace(string(rawLog3)), "\n")
+	if len(lines3) != 3 || !strings.Contains(lines3[2], "review mode status") {
+		t.Fatalf("expected exactly 1 review mode status call after mtime invalidation, got:\n%s", string(rawLog3))
+	}
+
+	// Also verify rdd-backend.json mtime invalidates mode cache immediately.
+	_ = os.WriteFile(modeFlag, []byte("on"), 0o600)
+	globalBackend := filepath.Join(stateDir, "rdd-backend.json")
+	_ = os.WriteFile(globalBackend, []byte(`{"backend":"auto"}`+"\n"), 0o600)
+	future2 := future.Add(2 * time.Second)
+	_ = os.Chtimes(globalBackend, future2, future2)
+
+	got4 := FastStatus(repo)
+	if got4 != "approved" {
+		t.Fatalf("FastStatus after rdd-backend.json mtime update = %q, want %q", got4, "approved")
+	}
+	rawLog4, _ := os.ReadFile(invLog)
+	lines4 := strings.Split(strings.TrimSpace(string(rawLog4)), "\n")
+	if len(lines4) != 4 {
+		t.Fatalf("expected 4 total calls after rdd-backend.json mtime invalidation, got %d:\n%s", len(lines4), string(rawLog4))
+	}
+
+	// 4. Slow/hanging stub binary (sleep 2) hits the 400ms cap and returns cleanly in <800ms via fallback.
+	// 4a: Stale cached mode fallback (invalidate via future mtime, stub sleeps 2s).
+	writeStub("2")
+	_ = os.Chtimes(stubBin, future2.Add(time.Second), future2.Add(time.Second))
+	// First invalidate mode cache with globalMode mtime while probe cache also missed -> cold hang <800ms!
+	ResetProbeCache()
+	startCold := time.Now()
+	gotColdHang := FastStatus(repo)
+	elapsedCold := time.Since(startCold)
+	if elapsedCold >= 800*time.Millisecond {
+		t.Fatalf("cold slow stub took %v, want <800ms", elapsedCold)
+	}
+	if gotColdHang == "" {
+		t.Fatalf("expected non-empty fallback status on cold slow stub, got %q", gotColdHang)
+	}
+
+	// 4b: Explicit stale mode cache fallback when probe is warm and mode subprocess hangs.
+	writeStub("0")
+	_ = os.WriteFile(modeFlag, []byte("off"), 0o600)
+	_ = os.Chtimes(stubBin, future2.Add(2*time.Second), future2.Add(2*time.Second))
+	ResetProbeCache()
+	if gotWarmOff := FastStatus(repo); gotWarmOff != "off" {
+		t.Fatalf("expected warm mode off before hang test, got %q", gotWarmOff)
+	}
+	// Replace mode command with slow sleep 2 while keeping capabilities fast (0s) by writing a selective slow stub.
+	slowModeStub := fmt.Sprintf(`#!/bin/sh
+set -eu
+case "${1:-} ${2:-}" in
+  "review capabilities")
+    printf '%%s\n' %s
+    ;;
+  "review mode")
+    sleep 2
+    printf '{"status":{"effective":"on","source":"default"}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`, shellSingleQuote(compatibleCapsJSON))
+	_ = os.WriteFile(stubBin, []byte(slowModeStub), 0o700)
+	_ = os.Chtimes(stubBin, future2.Add(3*time.Second), future2.Add(3*time.Second))
+	// Invalidate mode cache via globalMode mtime so review mode is invoked and times out at 400ms.
+	future3 := future2.Add(4 * time.Second)
+	_ = os.Chtimes(globalMode, future3, future3)
+
+	startWarm := time.Now()
+	gotStaleFallback := FastStatus(repo)
+	elapsedWarm := time.Since(startWarm)
+	if elapsedWarm >= 800*time.Millisecond {
+		t.Fatalf("slow mode stub took %v, want <800ms", elapsedWarm)
+	}
+	if gotStaleFallback != "off" {
+		t.Fatalf("expected stale cached mode 'off' fallback on mode timeout, got %q", gotStaleFallback)
+	}
+
+	// Verify mode cache file has 0600 permissions and repo-local/home invalidation works.
+	modeCacheFile := statuslineModeCachePath(repo)
+	if mcInfo, sErr := os.Stat(modeCacheFile); sErr != nil || mcInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 mode cache %s, err=%v", modeCacheFile, sErr)
+	}
+
+	// 4c: Without any mode cache file, hanging mode falls back to native mode.
+	_ = os.Remove(modeCacheFile)
+	_ = os.WriteFile(globalMode, []byte(`{"mode":"off"}`+"\n"), 0o600)
+	startNoCache := time.Now()
+	gotNativeFallback := FastStatus(repo)
+	elapsedNoCache := time.Since(startNoCache)
+	if elapsedNoCache >= 800*time.Millisecond {
+		t.Fatalf("no-cache slow mode stub took %v, want <800ms", elapsedNoCache)
+	}
+	if gotNativeFallback != "off" {
+		t.Fatalf("expected native mode 'off' fallback without mode cache, got %q", gotNativeFallback)
+	}
 }

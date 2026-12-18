@@ -451,13 +451,20 @@ func parseGentleAIModeOutput(raw []byte) (RDDModeState, error) {
 	}, nil
 }
 
-func gentleAIResolveMode(bin, cwd string) (RDDModeState, error) {
+func gentleAIResolveModeWithTimeout(bin, cwd string, timeout time.Duration) (RDDModeState, error) {
 	cwd = resolveCWD(cwd)
-	out, err := runGentleAIWithTimeout(bin, cwd, gentleAIModeTimeout, nil, "review", "mode", "status", "--cwd", cwd, "--json")
+	if timeout <= 0 {
+		timeout = gentleAIModeTimeout
+	}
+	out, err := runGentleAIWithTimeout(bin, cwd, timeout, nil, "review", "mode", "status", "--cwd", cwd, "--json")
 	if err != nil {
 		return RDDModeState{}, err
 	}
 	return parseGentleAIModeOutput(out)
+}
+
+func gentleAIResolveMode(bin, cwd string) (RDDModeState, error) {
+	return gentleAIResolveModeWithTimeout(bin, cwd, gentleAIModeTimeout)
 }
 
 func gentleAISetMode(bin, cwd, scope, mode string) (RDDModeState, error) {
@@ -482,6 +489,7 @@ func gentleAISetMode(bin, cwd, scope, mode string) (RDDModeState, error) {
 	if err != nil {
 		return RDDModeState{}, err
 	}
+	_ = os.Remove(statuslineModeCachePath(cwd))
 	if st, pErr := parseGentleAIModeOutput(out); pErr == nil {
 		return st, nil
 	}

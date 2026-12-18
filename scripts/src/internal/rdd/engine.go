@@ -2,6 +2,8 @@ package rdd
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,11 +14,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
 	"gentle-odd/internal/cliout"
 	"gentle-odd/internal/gitutil"
+	"gentle-odd/internal/profiles"
 )
 
 // Exact compact-v2 JSON envelope from Gentleman-Programming/gentle-shell assets/agents/review-*.md.
@@ -1121,6 +1125,206 @@ func Status(cwd, lineageID string) (*StatusReport, error) {
 		rep.LatestReceipt = &latest
 	}
 	return rep, nil
+}
+
+const (
+	statuslineModeCacheTTL      = 15 * time.Second
+	maxStatuslineModeCacheBytes = 16 * 1024
+	fastStatusTimeout           = 400 * time.Millisecond
+)
+
+var statuslineModeCacheMu sync.Mutex
+
+type statuslineModeCacheEntry struct {
+	Mode         string           `json:"mode"`
+	Source       string           `json:"source,omitempty"`
+	CheckedAt    time.Time        `json:"checked_at"`
+	ConfigMtimes map[string]int64 `json:"config_mtimes,omitempty"`
+}
+
+func sanitizeFastStatus(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
+func statuslineRepoHash(cwd string) string {
+	key := resolveCWD(cwd)
+	if gdir, err := RepoGitDir(key); err == nil && gdir != "" {
+		key = gdir
+	}
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+	if eval, err := filepath.EvalSymlinks(key); err == nil {
+		key = eval
+	}
+	h := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(h[:12])
+}
+
+func statuslineModeCachePath(cwd string) string {
+	return filepath.Join(profiles.GlobalStateDir(), fmt.Sprintf("statusline-rdd-mode-%s.json", statuslineRepoHash(cwd)))
+}
+
+func statuslineModeWatchPaths(cwd string) []string {
+	paths := []string{
+		globalModePath(),
+		globalBackendPath(),
+	}
+	if commonDir, err := RepoGitCommonDir(cwd); err == nil && commonDir != "" {
+		paths = append(paths, filepath.Join(commonDir, "gentle-odd", "rdd-backend.json"))
+	}
+	if gitDir, err := RepoGitDir(cwd); err == nil && gitDir != "" {
+		paths = append(paths, filepath.Join(gitDir, "gentle-odd", "rdd-mode.json"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		paths = append(paths, filepath.Join(home, ".gentle-ai", "state.json"))
+	}
+	return paths
+}
+
+func snapshotConfigMtimes(paths []string) map[string]int64 {
+	mtimes := make(map[string]int64, len(paths))
+	for _, p := range paths {
+		if info, err := os.Stat(p); err == nil {
+			mtimes[p] = info.ModTime().UnixNano()
+		} else {
+			mtimes[p] = 0
+		}
+	}
+	return mtimes
+}
+
+func readStatuslineModeCache(cachePath string, currentMtimes map[string]int64, now time.Time) (mode string, fresh bool, staleMode string) {
+	data, err := readBoundedRegularFile(cachePath, maxStatuslineModeCacheBytes)
+	if err != nil {
+		return "", false, ""
+	}
+	var entry statuslineModeCacheEntry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return "", false, ""
+	}
+	if entry.Mode != "on" && entry.Mode != "off" {
+		return "", false, ""
+	}
+	staleMode = entry.Mode
+
+	age := now.Sub(entry.CheckedAt)
+	if age < 0 || age >= statuslineModeCacheTTL {
+		return "", false, staleMode
+	}
+
+	checkedNano := entry.CheckedAt.UnixNano()
+	for p, currMtime := range currentMtimes {
+		if currMtime > 0 && currMtime > checkedNano {
+			return "", false, staleMode
+		}
+		if entry.ConfigMtimes != nil {
+			if prevMtime, ok := entry.ConfigMtimes[p]; !ok || prevMtime != currMtime {
+				return "", false, staleMode
+			}
+		}
+	}
+	for p, prevMtime := range entry.ConfigMtimes {
+		if currMtime, ok := currentMtimes[p]; !ok || currMtime != prevMtime {
+			return "", false, staleMode
+		}
+	}
+
+	return entry.Mode, true, staleMode
+}
+
+func resolveFastGentleAIMode(bin, cwd string, allowSubprocess bool) string {
+	cachePath := statuslineModeCachePath(cwd)
+	mtimes := snapshotConfigMtimes(statuslineModeWatchPaths(cwd))
+
+	statuslineModeCacheMu.Lock()
+	cachedMode, fresh, staleMode := readStatuslineModeCache(cachePath, mtimes, time.Now())
+	statuslineModeCacheMu.Unlock()
+	if fresh {
+		return cachedMode
+	}
+
+	if allowSubprocess && strings.TrimSpace(bin) != "" {
+		res, err := gentleAIResolveModeWithTimeout(bin, cwd, fastStatusTimeout)
+		if err == nil && (res.Mode == "on" || res.Mode == "off") {
+			entry := statuslineModeCacheEntry{
+				Mode:         res.Mode,
+				Source:       res.Source,
+				CheckedAt:    time.Now().UTC(),
+				ConfigMtimes: mtimes,
+			}
+			statuslineModeCacheMu.Lock()
+			_ = writePrivateJSON(cachePath, entry)
+			statuslineModeCacheMu.Unlock()
+			return res.Mode
+		}
+	}
+
+	if staleMode == "on" || staleMode == "off" {
+		return staleMode
+	}
+	if m := sanitizeFastStatus(resolveNativeMode(cwd).Mode); m != "" {
+		return m
+	}
+	return "on"
+}
+
+func latestGentleAISessionStatus(cwd string) string {
+	sessions := loadAllGentleAISessions(cwd)
+	if len(sessions) == 0 {
+		return ""
+	}
+	return sanitizeFastStatus(sessions[0].Status)
+}
+
+func fastGentleAIStatus(cwd, bin string, allowSubprocess bool) string {
+	mode := resolveFastGentleAIMode(bin, cwd, allowSubprocess)
+	if mode == "off" {
+		return "off"
+	}
+	if st := latestGentleAISessionStatus(cwd); st != "" {
+		return st
+	}
+	if mode != "" {
+		return mode
+	}
+	return "on"
+}
+
+// FastStatus returns a fast statusline summary ("off", latest receipt/session status,
+// or "on") without spawning `gentle-ai review status`.
+func FastStatus(cwd string) string {
+	cwd = resolveCWD(cwd)
+	be, useGentleAI, err := resolveEffectiveBackendWithProbeTimeout(cwd, fastStatusTimeout)
+	if err != nil {
+		if be.Effective != BackendGentleAI {
+			if m := sanitizeFastStatus(resolveNativeMode(cwd).Mode); m != "" {
+				return m
+			}
+			return "on"
+		}
+		return fastGentleAIStatus(cwd, "", false)
+	}
+
+	if !useGentleAI {
+		mode := sanitizeFastStatus(resolveNativeMode(cwd).Mode)
+		if mode == "off" {
+			return "off"
+		}
+		if all := loadAllReceipts(cwd); len(all) > 0 {
+			if st := sanitizeFastStatus(all[0].Status); st != "" {
+				return st
+			}
+		}
+		if mode != "" {
+			return mode
+		}
+		return "on"
+	}
+
+	return fastGentleAIStatus(cwd, be.Binary, true)
 }
 
 func parseFlagSet(fs *flag.FlagSet, args []string) (bool, error) {

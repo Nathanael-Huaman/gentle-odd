@@ -23,6 +23,10 @@ const (
 	BackendGentleAI = "gentle-ai"
 
 	envGentleAIBin = "GENTLE_ODD_GENTLE_AI_BIN"
+
+	probeCacheTTL          = 5 * time.Minute
+	maxProbeDiskCacheBytes = 64 * 1024
+	probeDiskCacheFilename = "gentle-ai-probe-cache.json"
 )
 
 var gentleAIProbeTimout = 5 * time.Second
@@ -41,11 +45,19 @@ type RDDBackendState struct {
 
 // ProbeResult captures the outcome of detecting and verifying the external gentle-ai CLI.
 type ProbeResult struct {
-	Binary         string
-	Version        string
-	Available      bool
-	SandboxBlocked bool
-	Reason         string
+	Binary         string `json:"binary,omitempty"`
+	Version        string `json:"version,omitempty"`
+	Available      bool   `json:"available"`
+	SandboxBlocked bool   `json:"sandbox_blocked,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+}
+
+type probeDiskCacheEntry struct {
+	BinaryPath      string      `json:"binary_path"`
+	ModTimeUnixNano int64       `json:"mod_time_unix_nano"`
+	Size            int64       `json:"size"`
+	CheckedAt       time.Time   `json:"checked_at"`
+	Probe           ProbeResult `json:"probe"`
 }
 
 type backendFile struct {
@@ -67,7 +79,9 @@ type gentleAICapabilities struct {
 
 var (
 	probeCacheMu sync.Mutex
-	probeCache   = map[string]ProbeResult{}
+	probeCache   = map[string]probeDiskCacheEntry{}
+
+	probeDiskMu sync.Mutex
 
 	probeHookMu       sync.Mutex
 	probeGentleAIHook func() ProbeResult
@@ -80,10 +94,15 @@ func SetProbeHookForTest(hook func() ProbeResult) {
 	probeHookMu.Unlock()
 }
 
-func clearProbeCacheForTest() {
+// ResetProbeCache clears the in-memory gentle-ai probe cache.
+func ResetProbeCache() {
 	probeCacheMu.Lock()
-	probeCache = map[string]ProbeResult{}
+	probeCache = map[string]probeDiskCacheEntry{}
 	probeCacheMu.Unlock()
+}
+
+func clearProbeCacheForTest() {
+	ResetProbeCache()
 }
 
 func isValidBackend(b string) bool {
@@ -174,9 +193,51 @@ func resolveGentleAIBinary() (string, error) {
 	return "", lookErr
 }
 
+func probeDiskCachePath() string {
+	return filepath.Join(profiles.GlobalStateDir(), probeDiskCacheFilename)
+}
+
+func probeEntryMatchesLive(entry probeDiskCacheEntry, binPath string, binInfo os.FileInfo, now time.Time) bool {
+	if entry.BinaryPath != binPath {
+		return false
+	}
+	age := now.Sub(entry.CheckedAt)
+	if age < 0 || age >= probeCacheTTL {
+		return false
+	}
+	if binInfo != nil {
+		if entry.ModTimeUnixNano != binInfo.ModTime().UnixNano() || entry.Size != binInfo.Size() {
+			return false
+		}
+	}
+	return true
+}
+
+func readProbeDiskCache(cachePath, binPath string, binInfo os.FileInfo, now time.Time) (probeDiskCacheEntry, bool) {
+	if binInfo == nil {
+		return probeDiskCacheEntry{}, false
+	}
+	data, err := readBoundedRegularFile(cachePath, maxProbeDiskCacheBytes)
+	if err != nil {
+		return probeDiskCacheEntry{}, false
+	}
+	var entry probeDiskCacheEntry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return probeDiskCacheEntry{}, false
+	}
+	if !probeEntryMatchesLive(entry, binPath, binInfo, now) {
+		return probeDiskCacheEntry{}, false
+	}
+	return entry, true
+}
+
 // ProbeGentleAI detects the external gentle-ai binary and verifies v2 review capabilities.
-// Results are cached per resolved binary path within the process.
+// Results are cached per resolved binary path in memory and best-effort on disk.
 func ProbeGentleAI() ProbeResult {
+	return probeGentleAIWithTimeout(gentleAIProbeTimout)
+}
+
+func probeGentleAIWithTimeout(timeout time.Duration) ProbeResult {
 	probeHookMu.Lock()
 	hook := probeGentleAIHook
 	probeHookMu.Unlock()
@@ -194,6 +255,11 @@ func ProbeGentleAI() ProbeResult {
 			}
 		}
 		bin = envBin
+		if !filepath.IsAbs(bin) && !strings.ContainsRune(bin, filepath.Separator) {
+			if looked, lookErr := exec.LookPath(bin); lookErr == nil {
+				bin = looked
+			}
+		}
 	} else {
 		looked, err := resolveGentleAIBinary()
 		if err != nil {
@@ -205,18 +271,55 @@ func ProbeGentleAI() ProbeResult {
 		bin = looked
 	}
 
+	binInfo, statErr := os.Stat(bin)
+	now := time.Now()
+
 	probeCacheMu.Lock()
 	if cached, ok := probeCache[bin]; ok {
-		probeCacheMu.Unlock()
-		return cached
+		if (statErr == nil && probeEntryMatchesLive(cached, bin, binInfo, now)) ||
+			(statErr != nil && now.Sub(cached.CheckedAt) >= 0 && now.Sub(cached.CheckedAt) < probeCacheTTL) {
+			probeCacheMu.Unlock()
+			return cached.Probe
+		}
 	}
 	probeCacheMu.Unlock()
 
-	res, cacheable := probeBinaryCapabilities(bin)
+	if statErr == nil {
+		probeDiskMu.Lock()
+		diskEntry, ok := readProbeDiskCache(probeDiskCachePath(), bin, binInfo, now)
+		probeDiskMu.Unlock()
+		if ok {
+			probeCacheMu.Lock()
+			probeCache[bin] = diskEntry
+			probeCacheMu.Unlock()
+			return diskEntry.Probe
+		}
+	}
+
+	res, cacheable := probeBinaryCapabilitiesWithTimeout(bin, timeout)
 	if cacheable {
+		if info, sErr := os.Stat(bin); sErr == nil {
+			binInfo = info
+			statErr = nil
+		}
+		entry := probeDiskCacheEntry{
+			BinaryPath: bin,
+			CheckedAt:  time.Now().UTC(),
+			Probe:      res,
+		}
+		if statErr == nil {
+			entry.ModTimeUnixNano = binInfo.ModTime().UnixNano()
+			entry.Size = binInfo.Size()
+		}
 		probeCacheMu.Lock()
-		probeCache[bin] = res
+		probeCache[bin] = entry
 		probeCacheMu.Unlock()
+
+		if statErr == nil {
+			probeDiskMu.Lock()
+			_ = writePrivateJSON(probeDiskCachePath(), entry)
+			probeDiskMu.Unlock()
+		}
 	}
 
 	return res
@@ -236,7 +339,14 @@ func isProbeSandboxPermErr(err error, stdout, stderr string) bool {
 }
 
 func probeBinaryCapabilities(bin string) (ProbeResult, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), gentleAIProbeTimout)
+	return probeBinaryCapabilitiesWithTimeout(bin, gentleAIProbeTimout)
+}
+
+func probeBinaryCapabilitiesWithTimeout(bin string, timeout time.Duration) (ProbeResult, bool) {
+	if timeout <= 0 {
+		timeout = gentleAIProbeTimout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin, "review", "capabilities")
@@ -319,6 +429,10 @@ func probeBinaryCapabilities(bin string) (ProbeResult, bool) {
 // ResolveBackend computes the configured and effective RDD backend read-only (never writes files).
 // Precedence: repo config > global config > default (auto).
 func ResolveBackend(cwd string) RDDBackendState {
+	return resolveBackendWithProbeTimeout(cwd, gentleAIProbeTimout)
+}
+
+func resolveBackendWithProbeTimeout(cwd string, probeTimeout time.Duration) RDDBackendState {
 	configured := BackendAuto
 	source := "default"
 
@@ -339,7 +453,7 @@ func ResolveBackend(cwd string) RDDBackendState {
 		}
 	}
 
-	probe := ProbeGentleAI()
+	probe := probeGentleAIWithTimeout(probeTimeout)
 	st := RDDBackendState{
 		Configured:      configured,
 		Source:          source,
@@ -413,7 +527,11 @@ func SetBackend(cwd, scope, backend string) (RDDBackendState, error) {
 // RequireGentleAIBackend resolves the RDD backend and fails closed when configured explicitly
 // to gentle-ai without a compatible gentle-ai binary, or when a detected gentle-ai binary is blocked by sandbox.
 func RequireGentleAIBackend(cwd string) (RDDBackendState, error) {
-	st := ResolveBackend(cwd)
+	return requireGentleAIBackendWithProbeTimeout(cwd, gentleAIProbeTimout)
+}
+
+func requireGentleAIBackendWithProbeTimeout(cwd string, probeTimeout time.Duration) (RDDBackendState, error) {
+	st := resolveBackendWithProbeTimeout(cwd, probeTimeout)
 	if st.SandboxBlocked {
 		return st, fmt.Errorf(
 			"%w: gentle-ai binary %q blocked by sandbox (%s); re-run with BypassSandbox: true or switch with 'gentle-odd rdd backend set native'",
