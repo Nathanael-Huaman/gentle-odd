@@ -1160,7 +1160,7 @@ var taskStatusCandidates = []struct {
 }
 
 // parseParenMetadataTag accepts a leading parenthesized tag only when every
-// comma-separated token is a recognized spec ref, route token, status marker, or bare git SHA.
+// comma-separated token is a recognized spec ref, route token, status marker, or git SHA.
 func parseParenMetadataTag(tag string) (string, bool) {
 	trimmed := strings.TrimSpace(tag)
 	if trimmed == "" {
@@ -1170,13 +1170,14 @@ func parseParenMetadataTag(tag string) (string, bool) {
 		return "", true
 	}
 	unwrapped := stripInlineMarkdown(trimmed)
+	outerWrapped := unwrapped != trimmed
 	status := ""
 	for _, part := range strings.Split(unwrapped, ",") {
 		tok := strings.TrimSpace(part)
 		if tok == "" {
 			return "", false
 		}
-		if isSpecOrFindingRef(tok) || isParenRouteToken(tok) || isParenGitSHAToken(tok) {
+		if isSpecOrFindingRef(tok) || isParenRouteToken(tok) || matchParenGitSHAToken(tok, outerWrapped) {
 			continue
 		}
 		if st, ok := parseStatusMarker(tok); ok {
@@ -1188,17 +1189,19 @@ func parseParenMetadataTag(tag string) (string, bool) {
 	return status, true
 }
 
-func isParenGitSHAToken(tok string) bool {
-	cleaned := stripInlineMarkdown(tok)
-	if bareGitSHARe.MatchString(cleaned) {
-		return true
-	}
+func isParenGitSHAToken(raw string) bool {
+	return matchParenGitSHAToken(raw, false)
+}
+
+func matchParenGitSHAToken(raw string, outerWrapped bool) bool {
+	trimmed := strings.TrimSpace(raw)
+	cleaned := stripInlineMarkdown(trimmed)
 	low := strings.ToLower(cleaned)
 	if strings.HasPrefix(low, "commit:") {
 		val := stripInlineMarkdown(strings.TrimSpace(cleaned[len("commit:"):]))
 		return bareGitSHARe.MatchString(val)
 	}
-	return false
+	return matchesCommitSHA(cleaned, outerWrapped || cleaned != trimmed)
 }
 
 func isRouteAtom(tok string) bool {

@@ -3805,6 +3805,24 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 				schema: `{"type":"object","required":["result"]}`,
 				want:   `{"result":{"value":42}}`,
 			},
+			{
+				name:   "malformed raw JSON draft with extra closing braces + valid review_result JSON on line 2",
+				raw:    `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Tests match the Go implementation."]}]}}]}}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Tests match the Go implementation."]}]}}`,
+				schema: compactSchemaPath,
+				want:   `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Tests match the Go implementation."]}]}}`,
+			},
+			{
+				name:   "malformed fenced json draft + valid review_result JSON on final line",
+				raw:    "```json\n{\"lens\":\"review-risk\",\"findings\":[bad}\n```\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "malformed fenced uppercase JSON draft without schema file + valid wrapped review_result JSON",
+				raw:    "```JSON\n{\"lens\":\"review-risk\",bad\n```\n" + compactV2,
+				schema: filepath.Join(schemaDir, "missing-schema.json"),
+				want:   compactV2,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -3819,6 +3837,10 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 	t.Run("fails closed preserving raw on conflicts and non-JSON", func(t *testing.T) {
 		conflictA := `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["a.go:1"]}]}}`
 		conflictB := `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["b.go:2"]}]}}`
+		otherSchemaPath := filepath.Join(schemaDir, "other-required.schema.json")
+		if err := os.WriteFile(otherSchemaPath, []byte(`{"type":"object","required":["expected_key"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		cases := []struct {
 			name   string
 			raw    string
@@ -3847,6 +3869,26 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 			{
 				name:   "non-JSON error text",
 				raw:    "Error: model failed to produce JSON output",
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "plain non-JSON error prelude before valid review_result JSON",
+				raw:    "Error: quota exceeded\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "fenced valid JSON + error text before valid review_result JSON",
+				raw:    "```json\n" + unwrapped + "\n```\nError: quota exceeded\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "malformed JSON draft + final JSON missing schema required key",
+				raw:    "{\"lens\":\"review-risk\",bad}\n" + compactV2,
+				schema: otherSchemaPath,
+			},
+			{
+				name:   "malformed JSON draft + final JSON not an object",
+				raw:    "{\"lens\":\"review-risk\",bad}\n[1,2,3]",
 				schema: compactSchemaPath,
 			},
 			{
@@ -3881,6 +3923,7 @@ func TestRunTaskAndParallelJSONSchemaNormalization(t *testing.T) {
 	riskDual := "```json\n{\"lens\":\"review-risk\",\"findings\":[],\"evidence\":[\"Inspected auth.go:1\"]}\n```\n" + riskWrapped
 	relWrapped := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected auth_test.go:1"]}]}}`
 	relDual := relWrapped + "\n" + relWrapped
+	relMalformedDual := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected auth_test.go:1"]}]}}]}}` + "\n" + relWrapped
 	conflictDual := `{"review_result":{"lens_results":[{"lens":"review-readability","findings":[],"evidence":["a.go:1"]}]}}` + "\n" +
 		`{"review_result":{"lens_results":[{"lens":"review-readability","findings":[],"evidence":["b.go:2"]}]}}`
 	nonJSONText := "Error: upstream schema timeout"
@@ -3898,7 +3941,7 @@ func TestRunTaskAndParallelJSONSchemaNormalization(t *testing.T) {
 		}
 		return string(b)
 	}
-	script := "#!/bin/sh\nPROMPT=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-p\" ]; then PROMPT=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncase \"$PROMPT\" in\n  *CASE_RISK*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(riskDual)) + " ;;\n  *CASE_REL*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(relDual)) + " ;;\n  *CASE_CONFLICT*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(conflictDual)) + " ;;\n  *CASE_ERR*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(nonJSONText)) + " ;;\n  *) exit 1 ;;\nesac\n"
+	script := "#!/bin/sh\nPROMPT=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-p\" ]; then PROMPT=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncase \"$PROMPT\" in\n  *CASE_RISK*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(riskDual)) + " ;;\n  *CASE_REL_MALFORMED*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(relMalformedDual)) + " ;;\n  *CASE_REL*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(relDual)) + " ;;\n  *CASE_CONFLICT*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(conflictDual)) + " ;;\n  *CASE_ERR*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(nonJSONText)) + " ;;\n  *) exit 1 ;;\nesac\n"
 	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -3910,6 +3953,7 @@ func TestRunTaskAndParallelJSONSchemaNormalization(t *testing.T) {
 		{ID: "r2", Role: "review-readability", Cwd: repoDir, Prompt: "CASE_CONFLICT", JSONSchema: schemaFile},
 		{ID: "r4", Role: "review-resilience", Cwd: repoDir, Prompt: "CASE_ERR", JSONSchema: schemaFile},
 		{ID: "no-schema", Role: "review-risk", Cwd: repoDir, Prompt: "CASE_RISK"},
+		{ID: "r3-malformed", Role: "review-reliability", Cwd: repoDir, Prompt: "CASE_REL_MALFORMED", JSONSchema: schemaFile},
 	}, 4)
 	if err != nil {
 		t.Fatalf("RunParallel failed: %v", err)
@@ -3928,6 +3972,9 @@ func TestRunTaskAndParallelJSONSchemaNormalization(t *testing.T) {
 	}
 	if results[4].Output != riskDual {
 		t.Errorf("task without JSONSchema must leave response untouched:\ngot:  %s\nwant: %s", results[4].Output, riskDual)
+	}
+	if results[5].Output != relWrapped {
+		t.Errorf("malformed draft + valid review_result output not rescued:\ngot:  %s\nwant: %s", results[5].Output, relWrapped)
 	}
 }
 

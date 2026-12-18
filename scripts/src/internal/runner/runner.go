@@ -1521,6 +1521,9 @@ func normalizeJSONSchemaResponse(raw, schemaSpec string) string {
 	}
 	segments, ok := parseJSONSchemaSegments(clean)
 	if !ok || len(segments) == 0 {
+		if rescued, rescuedOK := rescueTrailingSchemaJSONObject(clean, schemaSpec); rescuedOK {
+			return rescued
+		}
 		return trimmed
 	}
 	if len(segments) == 1 {
@@ -1530,6 +1533,142 @@ func normalizeJSONSchemaResponse(raw, schemaSpec string) string {
 		return canonical
 	}
 	return trimmed
+}
+
+// rescueTrailingSchemaJSONObject recovers the final schema-validated JSON
+// object when agy concatenates a malformed raw/fenced model JSON draft on
+// earlier lines with a valid schema-satisfying JSON object on the final line.
+func rescueTrailingSchemaJSONObject(trimmed, schemaPath string) (string, bool) {
+	trimmed = strings.TrimSpace(trimmed)
+	lastIdx := strings.LastIndex(trimmed, "\n")
+	if lastIdx <= 0 {
+		return "", false
+	}
+	prefix := strings.TrimSpace(trimmed[:lastIdx])
+	finalLine := strings.TrimSpace(trimmed[lastIdx+1:])
+	if prefix == "" || finalLine == "" {
+		return "", false
+	}
+
+	if !strings.HasPrefix(finalLine, "{") {
+		return "", false
+	}
+	var finalObj map[string]any
+	if err := json.Unmarshal([]byte(finalLine), &finalObj); err != nil || finalObj == nil {
+		return "", false
+	}
+
+	if !isMalformedJSONDraftPrefix(prefix) {
+		return "", false
+	}
+
+	required := parseJSONSchemaRequired(schemaPath)
+	if len(required) > 0 {
+		if !objectHasAllKeys(finalObj, required) {
+			return "", false
+		}
+	} else if !isWrappedReviewResult(finalObj) {
+		return "", false
+	}
+
+	return finalLine, true
+}
+
+func isMalformedJSONDraftPrefix(prefix string) bool {
+	candidate := strings.TrimSpace(prefix)
+	if strings.HasPrefix(candidate, "```") {
+		inner, ok := stripJSONDraftFence(candidate)
+		if !ok {
+			return false
+		}
+		candidate = inner
+	} else if !strings.HasPrefix(candidate, "{") {
+		return false
+	}
+
+	// Never rescue when the prefix itself is a valid JSON object (e.g. conflicting payloads).
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(candidate), &obj); err == nil && obj != nil {
+		return false
+	}
+
+	for _, line := range strings.Split(candidate, "\n") {
+		trimmedLine := strings.TrimSpace(line)
+		if len(trimmedLine) >= 6 && strings.EqualFold(trimmedLine[:6], "error:") {
+			return false
+		}
+	}
+
+	// Allow trailing stray JSON closing brackets/braces (e.g. `]}}`) after a
+	// decoded prefix, while rejecting trailing prose or error messages.
+	if _, end, ok := decodeFirstJSONValue(candidate); ok {
+		rem := strings.TrimSpace(candidate[end:])
+		if rem == "" {
+			return false
+		}
+		for _, r := range rem {
+			switch r {
+			case '}', ']', ' ', '\t', '\n', '\r':
+			default:
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+func stripJSONDraftFence(prefix string) (string, bool) {
+	if !strings.HasPrefix(prefix, "```") {
+		return "", false
+	}
+	rest := prefix[3:]
+	var body string
+	if nl := strings.IndexByte(rest, '\n'); nl != -1 {
+		tag := strings.TrimSpace(strings.TrimSuffix(rest[:nl], "\r"))
+		if tag != "" && !strings.EqualFold(tag, "json") {
+			return "", false
+		}
+		body = strings.TrimSpace(rest[nl+1:])
+	} else {
+		trimmedLeft := strings.TrimLeft(rest, " \t")
+		if len(trimmedLeft) >= 4 && strings.EqualFold(trimmedLeft[:4], "json") &&
+			(len(trimmedLeft) == 4 || trimmedLeft[4] == ' ' || trimmedLeft[4] == '\t' || trimmedLeft[4] == '{') {
+			body = strings.TrimSpace(trimmedLeft[4:])
+		} else if strings.HasPrefix(trimmedLeft, "{") {
+			body = trimmedLeft
+		} else {
+			return "", false
+		}
+	}
+
+	if !strings.HasPrefix(body, "{") {
+		return "", false
+	}
+	if strings.HasSuffix(body, "```") {
+		body = strings.TrimSpace(strings.TrimSuffix(body, "```"))
+	}
+	for _, line := range strings.Split(body, "\n") {
+		if strings.TrimSpace(line) == "```" {
+			return "", false
+		}
+	}
+	if !strings.HasPrefix(body, "{") {
+		return "", false
+	}
+	return body, true
+}
+
+func isWrappedReviewResult(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	rr, ok := m["review_result"].(map[string]any)
+	if !ok || rr == nil {
+		return false
+	}
+	lrs, ok := rr["lens_results"].([]any)
+	return ok && lrs != nil
 }
 
 func parseJSONSchemaSegments(s string) ([]jsonSchemaSegment, bool) {

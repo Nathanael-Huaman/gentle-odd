@@ -1059,6 +1059,103 @@ func TestParseTaskLineCompoundRoutesAndCommitSHAs(t *testing.T) {
 			wantTitle:  "(decade) — Six-char English word in parens preserved",
 			wantStatus: "pending",
 		},
+		// Paren bare non-mixed hex words/digits preserved; commit:/markdown/mixed stripped
+		{
+			name:       "safety_paren_bare_all_digit_1234567_preserved",
+			line:       "- T43 (1234567) Users migrated",
+			wantOK:     true,
+			wantID:     "T43",
+			wantTitle:  "(1234567) Users migrated",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_paren_bare_all_letter_defaced_preserved",
+			line:       "- T44 (defaced) Banner fix",
+			wantOK:     true,
+			wantID:     "T44",
+			wantTitle:  "(defaced) Banner fix",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_paren_bare_all_letter_deadbeef_preserved",
+			line:       "- T45 (deadbeef) Fix parser",
+			wantOK:     true,
+			wantID:     "T45",
+			wantTitle:  "(deadbeef) Fix parser",
+			wantStatus: "pending",
+		},
+		{
+			name:       "safety_paren_combo_with_bare_all_digit_preserved",
+			line:       "- T46 [S1] (delegated, 1234567) Users migrated",
+			wantOK:     true,
+			wantID:     "T46",
+			wantTitle:  "(delegated, 1234567) Users migrated",
+			wantStatus: "pending",
+		},
+		{
+			name:       "paren_bare_mixed_sha_346ae43_stripped",
+			line:       "- T47 (346ae43) Backend model",
+			wantOK:     true,
+			wantID:     "T47",
+			wantTitle:  "Backend model",
+			wantStatus: "pending",
+		},
+		{
+			name:       "paren_commit_prefix_deadbeef_stripped",
+			line:       "- T48 (commit:deadbeef) Fix parser",
+			wantOK:     true,
+			wantID:     "T48",
+			wantTitle:  "Fix parser",
+			wantStatus: "pending",
+		},
+		{
+			name:       "paren_backtick_all_digit_1234567_stripped",
+			line:       "- T49 (`1234567`) Fix parser",
+			wantOK:     true,
+			wantID:     "T49",
+			wantTitle:  "Fix parser",
+			wantStatus: "pending",
+		},
+		{
+			name:       "paren_commit_prefix_1234567_stripped",
+			line:       "- T50 (commit:1234567) Fix parser",
+			wantOK:     true,
+			wantID:     "T50",
+			wantTitle:  "Fix parser",
+			wantStatus: "pending",
+		},
+		{
+			name:       "paren_bold_mixed_sha_stripped",
+			line:       "- T51 (**346ae43**) Fix parser",
+			wantOK:     true,
+			wantID:     "T51",
+			wantTitle:  "Fix parser",
+			wantStatus: "pending",
+		},
+		{
+			name:       "paren_backtick_all_letter_deadbeef_stripped",
+			line:       "- T52 (`deadbeef`) Fix parser",
+			wantOK:     true,
+			wantID:     "T52",
+			wantTitle:  "Fix parser",
+			wantStatus: "pending",
+		},
+		{
+			name:       "paren_combo_backtick_all_digit_stripped",
+			line:       "- T53 (delegated, `1234567`, done) Fix parser",
+			wantOK:     true,
+			wantID:     "T53",
+			wantTitle:  "Fix parser",
+			wantStatus: "done",
+		},
+		{
+			name:       "paren_outer_backtick_combo_all_digit_stripped",
+			line:       "- T54 (`delegated, 1234567`) Fix parser",
+			wantOK:     true,
+			wantID:     "T54",
+			wantTitle:  "Fix parser",
+			wantStatus: "pending",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1074,6 +1171,33 @@ func TestParseTaskLineCompoundRoutesAndCommitSHAs(t *testing.T) {
 				t.Fatalf("parseTaskLine(%q) = %+v, want {ID:%q Title:%q Status:%q}", tc.line, got, tc.wantID, tc.wantTitle, tc.wantStatus)
 			}
 		})
+	}
+}
+
+func TestIsParenGitSHAToken(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{raw: "commit:deadbeef", want: true},
+		{raw: "commit:1234567", want: true},
+		{raw: "commit:346ae43", want: true},
+		{raw: "COMMIT:deadbeef", want: true},
+		{raw: "commit:`1234567`", want: true},
+		{raw: "`deadbeef`", want: true},
+		{raw: "`1234567`", want: true},
+		{raw: "**346ae43**", want: true},
+		{raw: "346ae43", want: true},
+		{raw: "1234567", want: false},
+		{raw: "defaced", want: false},
+		{raw: "deadbeef", want: false},
+		{raw: "commit:decade", want: false},
+		{raw: "commit:notasha", want: false},
+	}
+	for _, tc := range cases {
+		if got := isParenGitSHAToken(tc.raw); got != tc.want {
+			t.Errorf("isParenGitSHAToken(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
 	}
 }
 
