@@ -15,7 +15,7 @@ import (
 	"gentle-odd/internal/tui"
 )
 
-var version = "1.6.5"
+var version = "1.6.6"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stderr))
