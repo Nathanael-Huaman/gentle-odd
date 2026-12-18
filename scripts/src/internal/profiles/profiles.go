@@ -206,6 +206,9 @@ func repoGitCommonDir(cwd string) string {
 	if strings.TrimSpace(cwd) == "" {
 		return ""
 	}
+	if paths, ok := gitutil.ResolveRepoPaths(cwd); ok && paths.CommonDir != "" {
+		return paths.CommonDir
+	}
 	dir, err := gitutil.RunGit(cwd, "rev-parse", "--git-common-dir")
 	if err != nil || dir == "" {
 		return ""
@@ -216,8 +219,7 @@ func repoGitCommonDir(cwd string) string {
 	return filepath.Join(cwd, dir)
 }
 
-func readRepoPin(cwd string) string {
-	gdir := repoGitCommonDir(cwd)
+func readRepoPinFromCommonDir(gdir string) string {
 	if gdir == "" {
 		return ""
 	}
@@ -232,8 +234,7 @@ func readRepoPin(cwd string) string {
 	return strings.TrimSpace(pin.Profile)
 }
 
-func readRepoMode(cwd string) string {
-	gdir := repoGitCommonDir(cwd)
+func readRepoModeFromCommonDir(gdir string) string {
 	if gdir == "" {
 		return ""
 	}
@@ -249,6 +250,14 @@ func readRepoMode(cwd string) string {
 		return m.Mode
 	}
 	return ""
+}
+
+func readRepoPin(cwd string) string {
+	return readRepoPinFromCommonDir(repoGitCommonDir(cwd))
+}
+
+func readRepoMode(cwd string) string {
+	return readRepoModeFromCommonDir(repoGitCommonDir(cwd))
 }
 
 // ReadRepoMode returns the repo-local orchestrator mode override, or "" if inherited.
@@ -296,13 +305,12 @@ func SetRepoPin(cwd, name string) error {
 	return writeJSONAtomic(target, repoPinFile{Profile: name})
 }
 
-// ResolveEffectiveProfile returns the active profile name and its source ("repo-pin", "global", or "default").
-func ResolveEffectiveProfile(cwd string) (string, string, *ProfilesFile, error) {
+func resolveEffectiveProfileWithCommonDir(gdir string) (string, string, *ProfilesFile, error) {
 	pf, exists, err := LoadProfiles()
 	if err != nil {
 		return "", "", nil, err
 	}
-	if pin := readRepoPin(cwd); pin != "" {
+	if pin := readRepoPinFromCommonDir(gdir); pin != "" {
 		if _, ok := pf.Profiles[pin]; ok {
 			return pin, "repo-pin", pf, nil
 		}
@@ -314,13 +322,19 @@ func ResolveEffectiveProfile(cwd string) (string, string, *ProfilesFile, error) 
 	return pf.Active, src, pf, nil
 }
 
+// ResolveEffectiveProfile returns the active profile name and its source ("repo-pin", "global", or "default").
+func ResolveEffectiveProfile(cwd string) (string, string, *ProfilesFile, error) {
+	return resolveEffectiveProfileWithCommonDir(repoGitCommonDir(cwd))
+}
+
 // ResolveEffectiveMode resolves organic vs full-delegation read-only.
 func ResolveEffectiveMode(cwd string) ResolvedMode {
-	profileName, _, pf, err := ResolveEffectiveProfile(cwd)
+	gdir := repoGitCommonDir(cwd)
+	profileName, _, pf, err := resolveEffectiveProfileWithCommonDir(gdir)
 	if err != nil || pf == nil {
 		return ResolvedMode{Mode: ModeOrganic, Source: "default", Profile: "default"}
 	}
-	if repoMode := readRepoMode(cwd); repoMode != "" {
+	if repoMode := readRepoModeFromCommonDir(gdir); repoMode != "" {
 		return ResolvedMode{Mode: repoMode, Source: "repo", Profile: profileName}
 	}
 	if wf, ok := pf.Workflow[profileName]; ok && (wf.OrchestratorMode == ModeOrganic || wf.OrchestratorMode == ModeFullDelegation) {

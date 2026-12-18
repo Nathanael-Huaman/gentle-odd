@@ -567,3 +567,76 @@ func TestProfileHelpExitsNil(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveEffectiveModeZeroGitSubprocesses(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	for _, k := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"} {
+		orig, had := os.LookupEnv(k)
+		_ = os.Unsetenv(k)
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(k, orig)
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		})
+	}
+
+	repo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+		{"add", "."},
+		{"commit", "-m", "chore: init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	wt := filepath.Join(t.TempDir(), "wt-linked")
+	cmd := exec.Command("git", "worktree", "add", "-b", "feat/wt", wt)
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add failed: %v\n%s", err, string(out))
+	}
+
+	if err := RunCLI([]string{"create", "pinned-fd", "--mode", ModeFullDelegation}); err != nil {
+		t.Fatalf("create profile failed: %v", err)
+	}
+	if err := RunCLI([]string{"pin", "pinned-fd", "--cwd", repo}); err != nil {
+		t.Fatalf("pin profile failed: %v", err)
+	}
+
+	nested := filepath.Join(repo, "nested", "dir")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clear PATH so any git subprocess invocation fails.
+	t.Setenv("PATH", "")
+
+	for _, dir := range []string{repo, nested, wt} {
+		got := ResolveEffectiveMode(dir)
+		if got.Mode != ModeFullDelegation || got.Profile != "pinned-fd" || got.Source != "profile:pinned-fd" {
+			t.Fatalf("ResolveEffectiveMode(%q) without PATH = %+v, want Mode=%q Profile=%q Source=%q", dir, got, ModeFullDelegation, "pinned-fd", "profile:pinned-fd")
+		}
+	}
+
+	// Repo-local mode override also resolves with PATH="" across repo and linked worktree.
+	if err := SetRepoMode(wt, ModeOrganic); err != nil {
+		t.Fatalf("SetRepoMode(%q) without PATH failed: %v", wt, err)
+	}
+	for _, dir := range []string{repo, nested, wt} {
+		got := ResolveEffectiveMode(dir)
+		if got.Mode != ModeOrganic || got.Profile != "pinned-fd" || got.Source != "repo" {
+			t.Fatalf("ResolveEffectiveMode(%q) with repo mode override and no PATH = %+v, want Mode=%q Profile=%q Source=%q", dir, got, ModeOrganic, "pinned-fd", "repo")
+		}
+	}
+}
