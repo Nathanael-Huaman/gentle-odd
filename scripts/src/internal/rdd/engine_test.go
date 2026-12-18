@@ -2159,3 +2159,149 @@ esac
 		t.Fatalf("expected native mode 'off' fallback without mode cache, got %q", gotNativeFallback)
 	}
 }
+
+func TestFastStatusTimeoutCooldownAndFullProbeBypass(t *testing.T) {
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv("HOME", homeDir)
+	ResetProbeCache()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	binDir := t.TempDir()
+	invLog := filepath.Join(binDir, "invocations.log")
+	sleepFlag := filepath.Join(binDir, "sleep.txt")
+	_ = os.WriteFile(sleepFlag, []byte("2"), 0o600)
+
+	stubBin := filepath.Join(binDir, "gentle-ai")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$*" >> %s
+s="$(cat %s)"
+if [ "$s" != "0" ]; then
+  sleep "$s"
+fi
+case "${1:-} ${2:-}" in
+  "review capabilities")
+    printf '%%s\n' %s
+    ;;
+  "review mode")
+    printf '{"status":{"effective":"on","source":"default"}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`, shellSingleQuote(invLog), shellSingleQuote(sleepFlag), shellSingleQuote(compatibleCapsJSON))
+	if err := os.WriteFile(stubBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", stubBin)
+
+	// 1. First FastStatus hits the 400ms cap and writes the short timeout cooldown to disk cache.
+	start1 := time.Now()
+	got1 := FastStatus(repo)
+	elapsed1 := time.Since(start1)
+	if elapsed1 >= 800*time.Millisecond {
+		t.Fatalf("1st FastStatus took %v, want <800ms", elapsed1)
+	}
+	if got1 == "" {
+		t.Fatalf("expected non-empty fallback status, got %q", got1)
+	}
+	raw1, err := os.ReadFile(invLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count1 := strings.Count(string(raw1), "\n"); count1 != 1 {
+		t.Fatalf("expected 1 subprocess call on 1st FastStatus timeout, got %d:\n%s", count1, string(raw1))
+	}
+
+	cachePath := filepath.Join(stateDir, probeDiskCacheFilename)
+	cacheInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("expected timeout cooldown disk cache at %s: %v", cachePath, err)
+	}
+	if cacheInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 disk cache perms, got %o", cacheInfo.Mode().Perm())
+	}
+
+	// 2. Second FastStatus immediately afterward (even after ResetProbeCache) invokes 0 subprocesses in <50ms.
+	ResetProbeCache()
+	start2 := time.Now()
+	got2 := FastStatus(repo)
+	elapsed2 := time.Since(start2)
+	if elapsed2 >= 50*time.Millisecond {
+		t.Fatalf("2nd FastStatus took %v, want <50ms via timeout cooldown", elapsed2)
+	}
+	if got2 == "" {
+		t.Fatalf("expected non-empty status on 2nd FastStatus, got %q", got2)
+	}
+	raw2, err := os.ReadFile(invLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count2 := strings.Count(string(raw2), "\n"); count2 != 1 {
+		t.Fatalf("expected 0 additional subprocess calls on 2nd FastStatus during cooldown, got total %d:\n%s", count2, string(raw2))
+	}
+
+	// 3. Full ProbeGentleAI() ignores the timeout-cooldown entry (both in-memory and on disk).
+	_ = os.WriteFile(sleepFlag, []byte("0"), 0o600)
+	// First test with in-memory cooldown still populated from FastStatus above.
+	prMem := ProbeGentleAI()
+	if !prMem.Available || prMem.Version != "5.2.0" {
+		t.Fatalf("ProbeGentleAI() must ignore in-memory timeout cooldown and probe live binary, got %+v", prMem)
+	}
+	raw3, _ := os.ReadFile(invLog)
+	if count3 := strings.Count(string(raw3), "\n"); count3 != 2 {
+		t.Fatalf("expected ProbeGentleAI() to invoke stub binary once, got total %d:\n%s", count3, string(raw3))
+	}
+
+	// Also test disk-only timeout cooldown (after ResetProbeCache) is ignored by ProbeGentleAI().
+	_ = os.WriteFile(sleepFlag, []byte("2"), 0o600)
+	ResetProbeCache()
+	_ = os.Remove(cachePath)
+	_ = FastStatus(repo) // writes disk timeout cooldown again
+	_ = os.WriteFile(sleepFlag, []byte("0"), 0o600)
+	ResetProbeCache()
+	prDisk := ProbeGentleAI()
+	if !prDisk.Available || prDisk.Version != "5.2.0" {
+		t.Fatalf("ProbeGentleAI() must ignore disk timeout cooldown and probe live binary, got %+v", prDisk)
+	}
+	raw4, _ := os.ReadFile(invLog)
+	if count4 := strings.Count(string(raw4), "\n"); count4 != 4 {
+		t.Fatalf("expected ProbeGentleAI() to bypass disk timeout cooldown, got total %d:\n%s", count4, string(raw4))
+	}
+
+	// 4. Expired timeout cooldown (>15s) misses on FastStatus and re-probes.
+	ResetProbeCache()
+	_ = os.WriteFile(sleepFlag, []byte("2"), 0o600)
+	_ = os.Remove(cachePath)
+	_ = FastStatus(repo)
+	rawCache, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(rawCache, &entry); err != nil {
+		t.Fatal(err)
+	}
+	entry["checked_at"] = time.Now().Add(-16 * time.Second).UTC().Format(time.RFC3339Nano)
+	expiredBytes, _ := json.Marshal(entry)
+	_ = os.WriteFile(cachePath, expiredBytes, 0o600)
+	_ = os.WriteFile(sleepFlag, []byte("0"), 0o600)
+	ResetProbeCache()
+	gotExpired := FastStatus(repo)
+	if gotExpired != "on" {
+		t.Fatalf("expected expired cooldown FastStatus = %q, want %q", gotExpired, "on")
+	}
+	raw5, _ := os.ReadFile(invLog)
+	lines5 := strings.Split(strings.TrimSpace(string(raw5)), "\n")
+	if len(lines5) != 7 || !strings.Contains(lines5[5], "review capabilities") || !strings.Contains(lines5[6], "review mode status") {
+		t.Fatalf("expected expired 15s timeout cooldown to re-probe capabilities and mode, got %d calls:\n%s", len(lines5), string(raw5))
+	}
+}

@@ -840,26 +840,64 @@ func TestRecordStatuslineUpdateCoalesced(t *testing.T) {
 		t.Errorf("partial RecordStatuslineUpdate clobbered fields: %+v", st.Session)
 	}
 
-	// Clamping >100 and invalid conversationID / transcriptPath rejection without mutating stored state.
+	// Clamping >100 and invalid transcript metadata handling:
+	// - When statusline fields are present alongside invalid conversationID/transcriptPath,
+	//   ActiveModel/ContextPct are persisted cleanly while transcript metadata is rejected and err != nil is returned.
+	// - When only invalid transcript metadata is present, disk is not touched and err != nil is returned.
 	if err := RecordStatuslineUpdate(repo, convID, "", 150, true, "", ""); err != nil {
 		t.Fatalf("RecordStatuslineUpdate clamp failed: %v", err)
-	}
-	if err := RecordStatuslineUpdate(repo, convID, "bad-model", 10, true, "../bad", ""); err == nil {
-		t.Fatal("expected error for invalid conversationID")
-	}
-	if err := RecordStatuslineUpdate(repo, convID, "bad-model", 10, true, convID, "/etc/passwd.jsonl"); err == nil {
-		t.Fatal("expected error for disallowed transcriptPath")
 	}
 	st, err = LoadSessionState(repo, convID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if st.Session.ContextPct != 100 || st.Session.ActiveModel != "model-b" {
-		t.Errorf("rejected RecordStatuslineUpdate mutated state or failed clamp: %+v", st.Session)
+		t.Fatalf("clamped RecordStatuslineUpdate mismatch: %+v", st.Session)
+	}
+
+	convID2 := "d2345678-1111-2222-3333-444444444444"
+	if err := RecordStatuslineUpdate(repo, convID, "model-invalid-conv", 10, true, "../bad", ""); err == nil {
+		t.Fatal("expected error for invalid conversationID")
+	}
+	st, err = LoadSessionState(repo, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "model-invalid-conv" || st.Session.ContextPct != 10 {
+		t.Errorf("expected statusline fields persisted despite invalid conversationID, got: %+v", st.Session)
+	}
+	if st.Session.ConversationID != convID || st.Session.TranscriptPath != filepath.Clean(tPath) {
+		t.Errorf("invalid conversationID mutated transcript metadata: %+v", st.Session)
+	}
+
+	if err := RecordStatuslineUpdate(repo, convID, "model-invalid-tp", 15, true, convID2, "/etc/passwd.jsonl"); err == nil {
+		t.Fatal("expected error for disallowed transcriptPath")
+	}
+	st, err = LoadSessionState(repo, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "model-invalid-tp" || st.Session.ContextPct != 15 {
+		t.Errorf("expected statusline fields persisted despite invalid transcriptPath, got: %+v", st.Session)
+	}
+	if st.Session.ConversationID != convID || st.Session.TranscriptPath != filepath.Clean(tPath) {
+		t.Errorf("invalid transcriptPath mutated transcript metadata: %+v", st.Session)
+	}
+
+	if err := RecordStatuslineUpdate(repo, "sess-invalid-only-1", "", -1, false, "../bad", ""); err == nil {
+		t.Fatal("expected error for transcript-only invalid conversationID")
+	}
+	if _, err := os.Stat(SessionStatePath(repo, "sess-invalid-only-1")); !os.IsNotExist(err) {
+		t.Fatalf("expected zero disk writes for transcript-only invalid conversationID, stat err=%v", err)
+	}
+	if err := RecordStatuslineUpdate(repo, "sess-invalid-only-2", "", -1, false, convID, "/etc/passwd.jsonl"); err == nil {
+		t.Fatal("expected error for transcript-only invalid transcriptPath")
+	}
+	if _, err := os.Stat(SessionStatePath(repo, "sess-invalid-only-2")); !os.IsNotExist(err) {
+		t.Fatalf("expected zero disk writes for transcript-only invalid transcriptPath, stat err=%v", err)
 	}
 
 	// Switching conversationID without transcriptPath clears prior TranscriptPath.
-	convID2 := "d2345678-1111-2222-3333-444444444444"
 	if err := RecordStatuslineUpdate(repo, convID, "model-c", 20, true, convID2, ""); err != nil {
 		t.Fatalf("RecordStatuslineUpdate conversation switch failed: %v", err)
 	}

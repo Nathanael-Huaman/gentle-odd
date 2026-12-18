@@ -179,7 +179,7 @@ func resolveFromGitDir(repoRoot, gitDir, commonDir string) (RepoPaths, bool) {
 		}
 		if strings.HasPrefix(ref, "refs/heads/") {
 			b := strings.TrimPrefix(ref, "refs/heads/")
-			if b == "" {
+			if b == "" || b == ".invalid" {
 				return RepoPaths{}, false
 			}
 			branch = b
@@ -201,11 +201,23 @@ func resolveFromGitDir(repoRoot, gitDir, commonDir string) (RepoPaths, bool) {
 }
 
 func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if finfo, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s changed during open", path)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err

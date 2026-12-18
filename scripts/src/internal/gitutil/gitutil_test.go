@@ -242,6 +242,57 @@ func TestResolveRepoPathsFallbacksAndValidation(t *testing.T) {
 		t.Errorf("invalid HEAD should return ok=false, got %+v", got)
 	}
 
+	// Reftable HEAD (ref: refs/heads/.invalid) -> ok=false
+	if err := os.WriteFile(filepath.Join(emptyGitRepo, ".git", "HEAD"), []byte("ref: refs/heads/.invalid\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ResolveRepoPaths(emptyGitRepo); ok {
+		t.Errorf("reftable .invalid HEAD should return ok=false, got %+v", got)
+	}
+
+	// Symlinked HEAD -> ok=false
+	symHeadRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(symHeadRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realHead := filepath.Join(t.TempDir(), "real-HEAD")
+	if err := os.WriteFile(realHead, []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realHead, filepath.Join(symHeadRepo, ".git", "HEAD")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if got, ok := ResolveRepoPaths(symHeadRepo); ok {
+		t.Errorf("symlinked HEAD should return ok=false, got %+v", got)
+	}
+
+	// Symlinked commondir -> ok=false
+	symCommonWork := t.TempDir()
+	symCommonMain := filepath.Join(t.TempDir(), "main-git")
+	symCommonWT := filepath.Join(t.TempDir(), "wt-git")
+	if err := os.MkdirAll(symCommonMain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(symCommonWT, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symCommonWT, "HEAD"), []byte("ref: refs/heads/wt-branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	realCommonFile := filepath.Join(t.TempDir(), "real-commondir")
+	if err := os.WriteFile(realCommonFile, []byte(symCommonMain+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realCommonFile, filepath.Join(symCommonWT, "commondir")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(symCommonWork, ".git"), []byte("gitdir: "+symCommonWT+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ResolveRepoPaths(symCommonWork); ok {
+		t.Errorf("symlinked commondir should return ok=false, got %+v", got)
+	}
+
 	// Malformed .git files
 	validTarget := filepath.Join(t.TempDir(), "real-git")
 	if err := os.MkdirAll(validTarget, 0o755); err != nil {

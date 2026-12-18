@@ -820,6 +820,8 @@ func RecordStatuslineForSession(repoRoot, sessionID, model string, contextPct in
 // RecordStatuslineUpdate atomically applies statusline model/context updates and optional
 // session transcript metadata in a single lock + atomic write, skipping directory sweeps
 // on the hot path and returning nil without touching disk when no fields are present.
+// Invalid transcript metadata does not suppress persisting valid statusline fields: the
+// statusline update is still written and the transcript validation error is returned.
 func RecordStatuslineUpdate(repoRoot, sessionID, model string, contextPct int, hasContext bool, conversationID, transcriptPath string) error {
 	sid := strings.TrimSpace(sessionID)
 	trimmedModel := strings.TrimSpace(model)
@@ -834,21 +836,26 @@ func RecordStatuslineUpdate(repoRoot, sessionID, model string, contextPct int, h
 	}
 
 	cleanTP := ""
+	var transcriptErr error
 	if id != "" && !ValidConversationID(id) {
-		return fmt.Errorf("invalid conversation ID %q", conversationID)
-	}
-	if tp != "" {
+		transcriptErr = fmt.Errorf("invalid conversation ID %q", conversationID)
+	} else if tp != "" {
 		var err error
 		cleanTP, err = validateExplicitTranscriptSyntax(tp)
 		if err != nil {
-			return err
+			transcriptErr = err
 		}
 	}
 
+	if !hasStatusline && transcriptErr != nil {
+		return transcriptErr
+	}
+
+	validTranscript := hasTranscript && transcriptErr == nil
 	canon := CanonicalRepoRoot(repoRoot)
 	targetPath, resolvedSID := statePathForSession(canon, sid)
-	return updateStateAtPathOpts(canon, targetPath, resolvedSID, true, func(st *RepoLiveState, now time.Time) {
-		if hasTranscript {
+	writeErr := updateStateAtPathOpts(canon, targetPath, resolvedSID, true, func(st *RepoLiveState, now time.Time) {
+		if validTranscript {
 			applySessionTranscriptMetadata(st, resolvedSID, id, cleanTP)
 		}
 		if hasStatusline {
@@ -856,6 +863,10 @@ func RecordStatuslineUpdate(repoRoot, sessionID, model string, contextPct int, h
 		}
 		st.Session.UpdatedAt = now
 	})
+	if writeErr != nil {
+		return writeErr
+	}
+	return transcriptErr
 }
 
 func validateRepoTaskRelPath(relPath string) (string, error) {
