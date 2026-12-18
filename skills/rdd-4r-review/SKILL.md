@@ -112,7 +112,7 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
    set -euo pipefail
 
    SCRATCH_DIR="$(mktemp -d)"
-   trap 'rm -rf "$SCRATCH_DIR"' EXIT
+   trap 'rc=$?; if [ "$rc" -eq 0 ]; then rm -rf "$SCRATCH_DIR"; else echo "Preserved RDD scratch for retry: $SCRATCH_DIR" >&2; fi' EXIT
 
    # <spec.json> accepts either a JSON array [...] or {cwd, timeoutSeconds, tasks}.
    gentle-odd agent run-parallel --spec "$SCRATCH_DIR/spec.json" --cwd "$REPO" --json > "$SCRATCH_DIR/parallel.json"

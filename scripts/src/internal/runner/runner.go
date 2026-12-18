@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1387,6 +1388,9 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			res.DeniedActions = parsed.DeniedActions
 		}
 		if unwrapped := strings.TrimSpace(parsed.Response); unwrapped != "" {
+			if strings.TrimSpace(spec.JSONSchema) != "" {
+				unwrapped = normalizeJSONSchemaResponse(unwrapped, spec.JSONSchema)
+			}
 			res.Output = unwrapped
 		}
 		lastResult = res
@@ -1463,6 +1467,300 @@ func parseAgyOutput(raw string) agyOutputEnvelope {
 		}
 	}
 	return agyOutputEnvelope{}
+}
+
+type jsonSchemaSegment struct {
+	raw    string
+	fenced bool
+	val    any
+}
+
+// normalizeJSONSchemaResponse normalizes `agy -p --json-schema` responses that
+// concatenate the model's raw (optionally ```json-fenced) output and the
+// schema-validated JSON object, failing closed (returning trimmed raw unchanged)
+// on non-JSON text or conflicting payloads.
+func normalizeJSONSchemaResponse(raw, schemaSpec string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	clean := strings.TrimSpace(strings.TrimPrefix(trimmed, "\xef\xbb\xbf"))
+	if clean == "" {
+		return trimmed
+	}
+	if json.Valid([]byte(clean)) {
+		return clean
+	}
+	segments, ok := parseJSONSchemaSegments(clean)
+	if !ok || len(segments) == 0 {
+		return trimmed
+	}
+	if len(segments) == 1 {
+		return segments[0].raw
+	}
+	if canonical, unambiguous := unifyJSONSchemaSegments(segments, schemaSpec); unambiguous {
+		return canonical
+	}
+	return trimmed
+}
+
+func parseJSONSchemaSegments(s string) ([]jsonSchemaSegment, bool) {
+	var segments []jsonSchemaSegment
+	pos := 0
+	for pos < len(s) {
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r') {
+			pos++
+		}
+		if pos >= len(s) {
+			break
+		}
+		if strings.HasPrefix(s[pos:], "```") {
+			seg, nextPos, ok := parseFencedJSONSegment(s, pos)
+			if !ok {
+				return nil, false
+			}
+			segments = append(segments, seg)
+			pos = nextPos
+			continue
+		}
+		if s[pos] != '{' && s[pos] != '[' {
+			return nil, false
+		}
+		val, endOffset, ok := decodeFirstJSONValue(s[pos:])
+		if !ok {
+			return nil, false
+		}
+		segRaw := strings.TrimSpace(s[pos : pos+endOffset])
+		segments = append(segments, jsonSchemaSegment{
+			raw:    segRaw,
+			fenced: false,
+			val:    val,
+		})
+		pos += endOffset
+	}
+	return segments, len(segments) > 0
+}
+
+func parseFencedJSONSegment(s string, start int) (jsonSchemaSegment, int, bool) {
+	if !strings.HasPrefix(s[start:], "```") {
+		return jsonSchemaSegment{}, 0, false
+	}
+	rest := s[start+3:]
+	bodyStartOffset := 0
+
+	if nl := strings.IndexByte(rest, '\n'); nl != -1 {
+		firstLine := strings.TrimSuffix(rest[:nl], "\r")
+		tag := strings.TrimSpace(firstLine)
+		if tag == "" || strings.EqualFold(tag, "json") {
+			bodyStartOffset = nl + 1
+		}
+	}
+	if bodyStartOffset == 0 {
+		trimmedLeft := strings.TrimLeft(rest, " \t")
+		consumed := len(rest) - len(trimmedLeft)
+		if len(trimmedLeft) >= 4 && strings.EqualFold(trimmedLeft[:4], "json") &&
+			(len(trimmedLeft) == 4 || trimmedLeft[4] == ' ' || trimmedLeft[4] == '\t' || trimmedLeft[4] == '{' || trimmedLeft[4] == '[') {
+			afterTag := strings.TrimLeft(trimmedLeft[4:], " \t")
+			consumed += len(trimmedLeft) - len(afterTag)
+		}
+		bodyStartOffset = consumed
+	}
+
+	body := rest[bodyStartOffset:]
+	bodyTrimLeft := strings.TrimLeft(body, " \t\r\n")
+	wsBeforeJSON := len(body) - len(bodyTrimLeft)
+	if bodyTrimLeft == "" || (bodyTrimLeft[0] != '{' && bodyTrimLeft[0] != '[') {
+		return jsonSchemaSegment{}, 0, false
+	}
+
+	val, endOffset, ok := decodeFirstJSONValue(bodyTrimLeft)
+	if !ok {
+		return jsonSchemaSegment{}, 0, false
+	}
+	segRaw := strings.TrimSpace(bodyTrimLeft[:endOffset])
+	afterJSON := bodyTrimLeft[endOffset:]
+	afterWS := strings.TrimLeft(afterJSON, " \t\r\n")
+	wsAfterJSON := len(afterJSON) - len(afterWS)
+	if !strings.HasPrefix(afterWS, "```") {
+		return jsonSchemaSegment{}, 0, false
+	}
+	afterClosing := afterWS[3:]
+	lineEnd := len(afterClosing)
+	for i := 0; i < len(afterClosing); i++ {
+		c := afterClosing[i]
+		if c == '\n' {
+			lineEnd = i + 1
+			break
+		}
+		if c != ' ' && c != '\t' && c != '\r' {
+			return jsonSchemaSegment{}, 0, false
+		}
+	}
+	nextPos := start + 3 + bodyStartOffset + wsBeforeJSON + endOffset + wsAfterJSON + 3 + lineEnd
+	return jsonSchemaSegment{
+		raw:    segRaw,
+		fenced: true,
+		val:    val,
+	}, nextPos, true
+}
+
+func decodeFirstJSONValue(s string) (any, int, bool) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return nil, 0, false
+	}
+	end := int(dec.InputOffset())
+	if end <= 0 || end > len(s) {
+		return nil, 0, false
+	}
+	return val, end, true
+}
+
+func unifyJSONSchemaSegments(segments []jsonSchemaSegment, schemaSpec string) (string, bool) {
+	last := segments[len(segments)-1]
+	allEqual := true
+	for _, seg := range segments[:len(segments)-1] {
+		if !reflect.DeepEqual(seg.val, last.val) {
+			allEqual = false
+			break
+		}
+	}
+	if allEqual {
+		return last.raw, true
+	}
+
+	lastMap, ok := last.val.(map[string]any)
+	if !ok {
+		return "", false
+	}
+
+	if lrMap, isWrapped := extractSingleCompactV2LensResult(lastMap); isWrapped {
+		allMatch := true
+		for _, seg := range segments[:len(segments)-1] {
+			if reflect.DeepEqual(seg.val, last.val) || isEquivalentUnwrappedLensMap(seg.val, lrMap) {
+				continue
+			}
+			allMatch = false
+			break
+		}
+		if allMatch {
+			return last.raw, true
+		}
+	}
+
+	required := parseJSONSchemaRequired(schemaSpec)
+	if len(required) == 1 && !last.fenced && objectHasAllKeys(lastMap, required) {
+		wrapKey := required[0]
+		allMatch := true
+		for _, seg := range segments[:len(segments)-1] {
+			if reflect.DeepEqual(seg.val, last.val) {
+				continue
+			}
+			segMap, isObj := seg.val.(map[string]any)
+			if seg.fenced && isObj && !objectHasAllKeys(segMap, required) && reflect.DeepEqual(seg.val, lastMap[wrapKey]) {
+				continue
+			}
+			allMatch = false
+			break
+		}
+		if allMatch {
+			return last.raw, true
+		}
+	}
+
+	return "", false
+}
+
+func extractSingleCompactV2LensResult(m map[string]any) (map[string]any, bool) {
+	if len(m) != 1 {
+		return nil, false
+	}
+	rr, ok := m["review_result"].(map[string]any)
+	if !ok || len(rr) != 1 {
+		return nil, false
+	}
+	lrs, ok := rr["lens_results"].([]any)
+	if !ok || len(lrs) != 1 {
+		return nil, false
+	}
+	lr, ok := lrs[0].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	return lr, true
+}
+
+func isEquivalentUnwrappedLensMap(val any, lr map[string]any) bool {
+	u, ok := val.(map[string]any)
+	if !ok || len(u) == 0 {
+		return false
+	}
+	for k := range u {
+		if k != "lens" && k != "findings" && k != "evidence" {
+			return false
+		}
+	}
+	findings, hasFindings := u["findings"]
+	if !hasFindings || !reflect.DeepEqual(findings, lr["findings"]) {
+		return false
+	}
+	if uLens, hasLens := u["lens"]; hasLens && !reflect.DeepEqual(uLens, lr["lens"]) {
+		return false
+	}
+	lrEv, hasLrEv := lr["evidence"]
+	if uEv, hasEv := u["evidence"]; hasEv {
+		if uEv == nil {
+			if !hasLrEv || lrEv == nil {
+				return true
+			}
+			arr, ok := lrEv.([]any)
+			return ok && len(arr) == 0
+		}
+		return hasLrEv && reflect.DeepEqual(uEv, lrEv)
+	}
+	if !hasLrEv || lrEv == nil {
+		return true
+	}
+	arr, ok := lrEv.([]any)
+	return ok && len(arr) == 0
+}
+
+func parseJSONSchemaRequired(schemaSpec string) []string {
+	trimmed := strings.TrimSpace(schemaSpec)
+	if trimmed == "" {
+		return nil
+	}
+	var data []byte
+	if strings.HasPrefix(trimmed, "{") {
+		data = []byte(trimmed)
+	} else {
+		readData, err := os.ReadFile(expandHomePath(trimmed))
+		if err != nil {
+			return nil
+		}
+		data = readData
+	}
+	var parsed struct {
+		Required []string `json:"required"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil
+	}
+	return parsed.Required
+}
+
+func objectHasAllKeys(m map[string]any, keys []string) bool {
+	if len(keys) == 0 || m == nil {
+		return false
+	}
+	for _, k := range keys {
+		if _, ok := m[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func formatDeniedActions(actions []DeniedAction) string {

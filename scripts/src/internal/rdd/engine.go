@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -374,8 +375,121 @@ func extractLensPayloadObject(raw []byte) ([]byte, error) {
 	case 1:
 		return candidates[0], nil
 	default:
+		if canonical, ok := resolveEquivalentLensCandidates(candidates); ok {
+			return canonical, nil
+		}
 		return nil, fmt.Errorf("ambiguous multi-object lens payload: found %d lens JSON objects (expected exactly 1)", len(candidates))
 	}
+}
+
+func decodeLensCandidateValue(raw []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return nil, false
+	}
+	return val, true
+}
+
+func extractSingleLensResultValue(val any) (map[string]any, bool) {
+	m, ok := val.(map[string]any)
+	if !ok || len(m) != 1 {
+		return nil, false
+	}
+	rr, ok := m["review_result"].(map[string]any)
+	if !ok || len(rr) != 1 {
+		return nil, false
+	}
+	lrs, ok := rr["lens_results"].([]any)
+	if !ok || len(lrs) != 1 {
+		return nil, false
+	}
+	lr, ok := lrs[0].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	return lr, true
+}
+
+func isEquivalentUnwrappedLensCandidate(val any, lr map[string]any) bool {
+	u, ok := val.(map[string]any)
+	if !ok || len(u) == 0 {
+		return false
+	}
+	for k := range u {
+		if k != "lens" && k != "findings" && k != "evidence" {
+			return false
+		}
+	}
+	findings, hasFindings := u["findings"]
+	if !hasFindings || !reflect.DeepEqual(findings, lr["findings"]) {
+		return false
+	}
+	if uLens, hasLens := u["lens"]; hasLens && !reflect.DeepEqual(uLens, lr["lens"]) {
+		return false
+	}
+	lrEv, hasLrEv := lr["evidence"]
+	if uEv, hasEv := u["evidence"]; hasEv {
+		if uEv == nil {
+			if !hasLrEv || lrEv == nil {
+				return true
+			}
+			arr, ok := lrEv.([]any)
+			return ok && len(arr) == 0
+		}
+		return hasLrEv && reflect.DeepEqual(uEv, lrEv)
+	}
+	if !hasLrEv || lrEv == nil {
+		return true
+	}
+	arr, ok := lrEv.([]any)
+	return ok && len(arr) == 0
+}
+
+func resolveEquivalentLensCandidates(candidates [][]byte) ([]byte, bool) {
+	if len(candidates) < 2 {
+		return nil, false
+	}
+	vals := make([]any, len(candidates))
+	for i, c := range candidates {
+		v, ok := decodeLensCandidateValue(c)
+		if !ok {
+			return nil, false
+		}
+		vals[i] = v
+	}
+
+	allEqual := true
+	for i := 1; i < len(vals); i++ {
+		if !reflect.DeepEqual(vals[i], vals[0]) {
+			allEqual = false
+			break
+		}
+	}
+	if allEqual {
+		return candidates[len(candidates)-1], true
+	}
+
+	wrappedIdx := -1
+	var wrappedLR map[string]any
+	for i := len(vals) - 1; i >= 0; i-- {
+		if lr, ok := extractSingleLensResultValue(vals[i]); ok {
+			wrappedIdx = i
+			wrappedLR = lr
+			break
+		}
+	}
+	if wrappedIdx == -1 {
+		return nil, false
+	}
+	for _, v := range vals {
+		if reflect.DeepEqual(v, vals[wrappedIdx]) || isEquivalentUnwrappedLensCandidate(v, wrappedLR) {
+			continue
+		}
+		return nil, false
+	}
+	return candidates[wrappedIdx], true
 }
 
 func normalizeUnwrappedCompactV2(expectedLens string, extracted []byte, top map[string]json.RawMessage) ([]byte, error) {

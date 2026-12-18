@@ -3731,5 +3731,210 @@ func TestTaskSpecSurfaceAliasesAndConflictRejection(t *testing.T) {
 	}
 }
 
+func TestNormalizeJSONSchemaResponse(t *testing.T) {
+	compactV2 := `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Inspected auth.go:1-10"]}]}}`
+	compactV2Pretty := "{\n  \"review_result\": {\n    \"lens_results\": [\n      {\n        \"evidence\": [\"Inspected auth.go:1-10\"],\n        \"findings\": [],\n        \"lens\": \"review-risk\"\n      }\n    ]\n  }\n}"
+	unwrapped := `{"lens":"review-risk","findings":[],"evidence":["Inspected auth.go:1-10"]}`
+	unwrappedWithFinding := `{"lens":"review-risk","findings":[{"id":"R1-001","lens":"review-risk","location":"auth.go:5","severity":"WARNING","claim":"Missing check","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["auth.go:5"]}],"evidence":["Inspected auth.go:1-10"]}`
+	wrappedWithFinding := `{"review_result":{"lens_results":[` + unwrappedWithFinding + `]}}`
+
+	schemaDir := t.TempDir()
+	compactSchemaPath := filepath.Join(schemaDir, "compact-v2.schema.json")
+	if err := os.WriteFile(compactSchemaPath, []byte(`{"type":"object","required":["review_result"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("normalizes unambiguous shapes", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			raw    string
+			schema string
+			want   string
+		}{
+			{
+				name:   "single valid JSON object",
+				raw:    "  " + compactV2 + " \n",
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "single fenced json block",
+				raw:    "```json\n" + compactV2 + "\n```",
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "single plain fenced block",
+				raw:    "```\n" + compactV2 + "\n```",
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "single-line fenced json block",
+				raw:    "```json " + compactV2 + "```",
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "fenced unwrapped + wrapped review_result (review-risk repro)",
+				raw:    "```json\n" + unwrapped + "\n```\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "fenced unwrapped with finding + wrapped review_result",
+				raw:    "```json\n" + unwrappedWithFinding + "\n```\n" + wrappedWithFinding,
+				schema: compactSchemaPath,
+				want:   wrappedWithFinding,
+			},
+			{
+				name:   "duplicated identical review_result objects (review-readability/reliability repro)",
+				raw:    compactV2 + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "semantically identical review_result with different formatting/key order",
+				raw:    "```json\n" + compactV2Pretty + "\n```\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "fenced inner payload + inline schema-required wrapper",
+				raw:    "```json\n{\"value\":42}\n```\n{\"result\":{\"value\":42}}",
+				schema: `{"type":"object","required":["result"]}`,
+				want:   `{"result":{"value":42}}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := normalizeJSONSchemaResponse(tc.raw, tc.schema)
+				if got != tc.want {
+					t.Fatalf("normalizeJSONSchemaResponse() =\n%s\nwant:\n%s", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("fails closed preserving raw on conflicts and non-JSON", func(t *testing.T) {
+		conflictA := `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["a.go:1"]}]}}`
+		conflictB := `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["b.go:2"]}]}}`
+		cases := []struct {
+			name   string
+			raw    string
+			schema string
+		}{
+			{
+				name:   "two conflicting review_result objects",
+				raw:    conflictA + "\n" + conflictB,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "fenced unwrapped + conflicting wrapped review_result (different findings)",
+				raw:    "```json\n" + unwrappedWithFinding + "\n```\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "fenced unwrapped + conflicting wrapped review_result (different lens)",
+				raw:    "```json\n" + strings.ReplaceAll(unwrapped, "review-risk", "review-readability") + "\n```\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "fenced payload + conflicting schema-required wrapper",
+				raw:    "```json\n{\"value\":42}\n```\n{\"result\":{\"value\":99}}",
+				schema: `{"type":"object","required":["result"]}`,
+			},
+			{
+				name:   "non-JSON error text",
+				raw:    "Error: model failed to produce JSON output",
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "valid JSON followed by trailing prose",
+				raw:    compactV2 + "\nExtra prose that invalidates strict JSON",
+				schema: compactSchemaPath,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				want := strings.TrimSpace(tc.raw)
+				got := normalizeJSONSchemaResponse(tc.raw, tc.schema)
+				if got != want {
+					t.Fatalf("expected fail-closed raw preservation:\ngot:\n%s\nwant:\n%s", got, want)
+				}
+			})
+		}
+	})
+}
+
+func TestRunTaskAndParallelJSONSchemaNormalization(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearRunnerChildAndOutputEnv(t)
+
+	repoDir := organicWorkspace(t, "")
+	schemaFile := filepath.Join(t.TempDir(), "compact-v2.schema.json")
+	if err := os.WriteFile(schemaFile, []byte(`{"type":"object","required":["review_result"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	riskWrapped := `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Inspected auth.go:1"]}]}}`
+	riskDual := "```json\n{\"lens\":\"review-risk\",\"findings\":[],\"evidence\":[\"Inspected auth.go:1\"]}\n```\n" + riskWrapped
+	relWrapped := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected auth_test.go:1"]}]}}`
+	relDual := relWrapped + "\n" + relWrapped
+	conflictDual := `{"review_result":{"lens_results":[{"lens":"review-readability","findings":[],"evidence":["a.go:1"]}]}}` + "\n" +
+		`{"review_result":{"lens_results":[{"lens":"review-readability","findings":[],"evidence":["b.go:2"]}]}}`
+	nonJSONText := "Error: upstream schema timeout"
+
+	// Write stub agy reading MODE from prompt substring and returning agyOutputEnvelope JSON.
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-jsonschema-stub.sh")
+	envJSON := func(resp string) string {
+		b, err := json.Marshal(map[string]string{
+			"status":   "SUCCESS",
+			"response": resp,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	script := "#!/bin/sh\nPROMPT=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-p\" ]; then PROMPT=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncase \"$PROMPT\" in\n  *CASE_RISK*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(riskDual)) + " ;;\n  *CASE_REL*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(relDual)) + " ;;\n  *CASE_CONFLICT*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(conflictDual)) + " ;;\n  *CASE_ERR*) printf '%s\\n' " + shellSingleQuoteRunnerTest(envJSON(nonJSONText)) + " ;;\n  *) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	results, err := RunParallel(context.Background(), []TaskSpec{
+		{ID: "r1", Role: "review-risk", Cwd: repoDir, Prompt: "CASE_RISK", JSONSchema: schemaFile},
+		{ID: "r3", Role: "review-reliability", Cwd: repoDir, Prompt: "CASE_REL", JSONSchema: schemaFile},
+		{ID: "r2", Role: "review-readability", Cwd: repoDir, Prompt: "CASE_CONFLICT", JSONSchema: schemaFile},
+		{ID: "r4", Role: "review-resilience", Cwd: repoDir, Prompt: "CASE_ERR", JSONSchema: schemaFile},
+		{ID: "no-schema", Role: "review-risk", Cwd: repoDir, Prompt: "CASE_RISK"},
+	}, 4)
+	if err != nil {
+		t.Fatalf("RunParallel failed: %v", err)
+	}
+	if results[0].Output != riskWrapped {
+		t.Errorf("risk dual fenced+wrapped output not normalized:\ngot:  %s\nwant: %s", results[0].Output, riskWrapped)
+	}
+	if results[1].Output != relWrapped {
+		t.Errorf("reliability duplicated output not normalized:\ngot:  %s\nwant: %s", results[1].Output, relWrapped)
+	}
+	if results[2].Output != conflictDual {
+		t.Errorf("conflicting output must be preserved unmodified:\ngot:  %s\nwant: %s", results[2].Output, conflictDual)
+	}
+	if results[3].Output != nonJSONText {
+		t.Errorf("non-JSON output must be preserved unmodified:\ngot:  %s\nwant: %s", results[3].Output, nonJSONText)
+	}
+	if results[4].Output != riskDual {
+		t.Errorf("task without JSONSchema must leave response untouched:\ngot:  %s\nwant: %s", results[4].Output, riskDual)
+	}
+}
+
+func shellSingleQuoteRunnerTest(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+
 
 

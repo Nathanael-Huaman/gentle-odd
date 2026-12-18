@@ -1558,3 +1558,108 @@ func TestValidateCompactV2ExtractionAndNormalizationS3(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateCompactV2DuplicateIdenticalVsConflictingMultiObject(t *testing.T) {
+	finding := `{"id":"R1-001","lens":"review-risk","location":"internal/runner/runner.go:1390","severity":"WARNING","claim":"Duplicate output needs normalization","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["internal/runner/runner.go:1390"]}`
+	unwrappedClean := `{"lens":"review-risk","findings":[],"evidence":["Inspected internal/runner/runner.go:1385-1395"]}`
+	wrappedClean := `{"review_result":{"lens_results":[` + unwrappedClean + `]}}`
+	wrappedCleanPretty := "{\n  \"review_result\": {\n    \"lens_results\": [\n      {\n        \"evidence\": [\"Inspected internal/runner/runner.go:1385-1395\"],\n        \"findings\": [],\n        \"lens\": \"review-risk\"\n      }\n    ]\n  }\n}"
+	unwrappedFinding := `{"lens":"review-risk","findings":[` + finding + `],"evidence":["Inspected internal/runner/runner.go:1385-1395"]}`
+	wrappedFinding := `{"review_result":{"lens_results":[` + unwrappedFinding + `]}}`
+
+	t.Run("accepts identical or equivalent duplicate emissions", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			raw          []byte
+			wantFindings int
+		}{
+			{
+				name: "duplicated identical review_result objects",
+				raw:  []byte(wrappedClean + "\n" + wrappedClean),
+			},
+			{
+				name:         "duplicated identical review_result objects with findings",
+				raw:          []byte(wrappedFinding + "\n" + wrappedFinding),
+				wantFindings: 1,
+			},
+			{
+				name: "fenced pretty review_result + compact review_result",
+				raw:  []byte("```json\n" + wrappedCleanPretty + "\n```\n" + wrappedClean),
+			},
+			{
+				name: "fenced bare unwrapped + wrapped review_result (review-risk repro)",
+				raw:  []byte("```json\n" + unwrappedClean + "\n```\n" + wrappedClean),
+			},
+			{
+				name:         "fenced bare unwrapped with finding + wrapped review_result",
+				raw:          []byte("```json\n" + unwrappedFinding + "\n```\n" + wrappedFinding),
+				wantFindings: 1,
+			},
+			{
+				name: "bare unwrapped omitting lens + matching wrapped review_result",
+				raw:  []byte(`{"findings":[],"evidence":["Inspected internal/runner/runner.go:1385-1395"]}` + "\n" + wrappedClean),
+			},
+			{
+				name: "duplicated identical unwrapped objects",
+				raw:  []byte(unwrappedClean + "\n" + unwrappedClean),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				lr, err := ValidateCompactV2("review-risk", tc.raw)
+				if err != nil {
+					t.Fatalf("expected duplicate identical payload to pass, got %v", err)
+				}
+				if lr.Lens != "review-risk" || len(lr.Findings) != tc.wantFindings {
+					t.Fatalf("unexpected LensResult: %+v", lr)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects conflicting multi-object payloads fail-closed", func(t *testing.T) {
+		otherWrappedEvidence := `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Inspected other.go:1"]}]}}`
+		otherWrappedLens := `{"review_result":{"lens_results":[{"lens":"review-readability","findings":[],"evidence":["Inspected internal/runner/runner.go:1385-1395"]}]}}`
+		cases := []struct {
+			name string
+			raw  []byte
+		}{
+			{
+				name: "conflicting review_result objects (clean vs finding)",
+				raw:  []byte(wrappedFinding + "\n" + wrappedClean),
+			},
+			{
+				name: "conflicting review_result objects (different evidence)",
+				raw:  []byte(wrappedClean + "\n" + otherWrappedEvidence),
+			},
+			{
+				name: "conflicting review_result objects (different lens)",
+				raw:  []byte(wrappedClean + "\n" + otherWrappedLens),
+			},
+			{
+				name: "fenced unwrapped with finding + wrapped clean review_result",
+				raw:  []byte("```json\n" + unwrappedFinding + "\n```\n" + wrappedClean),
+			},
+			{
+				name: "fenced unwrapped + wrapped with different evidence",
+				raw:  []byte("```json\n" + unwrappedClean + "\n```\n" + otherWrappedEvidence),
+			},
+			{
+				name: "fenced unwrapped + wrapped with different lens",
+				raw:  []byte("```json\n" + unwrappedClean + "\n```\n" + otherWrappedLens),
+			},
+			{
+				name: "conflicting unwrapped objects",
+				raw:  []byte(unwrappedFinding + "\n" + unwrappedClean),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ValidateCompactV2("review-risk", tc.raw)
+				if err == nil || !strings.Contains(err.Error(), "ambiguous multi-object lens payload") {
+					t.Fatalf("expected ambiguous multi-object lens payload error, got %v", err)
+				}
+			})
+		}
+	})
+}
