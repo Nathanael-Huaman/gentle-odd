@@ -1261,8 +1261,10 @@ func isRouteMetadataSegment(low string) bool {
 
 // stripLeadingCommitSHA strips a leading 7-40 lowercase hex git commit SHA
 // (optionally wrapped in inline markdown and/or followed by `:`, `—`, `–`, or `- `)
-// when non-empty trailing title text follows. SHA-only strings and non-SHA
-// prefixes (including <7-char English hex-like words) are returned unchanged.
+// when non-empty trailing title text follows. Inline-markdown-wrapped tokens strip
+// any valid 7-40 lowercase hex SHA; bare tokens strip only when they contain both an
+// ASCII digit (0-9) and a lowercase hex letter (a-f), preserving bare English words
+// and numeric counts. SHA-only strings without trailing prose are returned unchanged.
 func stripLeadingCommitSHA(s string) string {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
@@ -1287,7 +1289,7 @@ func stripLeadingCommitSHA(s string) string {
 			}
 			prefix := strings.TrimSpace(trimmed[:i])
 			rest := strings.TrimSpace(trimmed[i:])
-			if bareGitSHARe.MatchString(stripInlineMarkdown(prefix)) {
+			if isBareOrWrappedCommitSHA(prefix) {
 				if cleanRest := trimLeadingTitleSeparator(rest); cleanRest != "" {
 					return cleanRest
 				}
@@ -1301,17 +1303,48 @@ func stripLeadingCommitSHA(s string) string {
 }
 
 func isLeadingCommitSHAToken(tok string) bool {
-	unwrapped := stripInlineMarkdown(tok)
-	if bareGitSHARe.MatchString(unwrapped) {
+	trimmed := strings.TrimSpace(tok)
+	if isBareOrWrappedCommitSHA(trimmed) {
 		return true
 	}
-	if strings.HasSuffix(tok, ":") {
-		if bareGitSHARe.MatchString(stripInlineMarkdown(strings.TrimSuffix(tok, ":"))) {
+	if strings.HasSuffix(trimmed, ":") {
+		if isBareOrWrappedCommitSHA(strings.TrimSuffix(trimmed, ":")) {
 			return true
 		}
 	}
-	if strings.HasSuffix(unwrapped, ":") {
-		if bareGitSHARe.MatchString(stripInlineMarkdown(strings.TrimSuffix(unwrapped, ":"))) {
+	unwrapped := stripInlineMarkdown(trimmed)
+	if unwrapped != trimmed && strings.HasSuffix(unwrapped, ":") {
+		inner := stripInlineMarkdown(strings.TrimSuffix(unwrapped, ":"))
+		return matchesCommitSHA(inner, true)
+	}
+	return false
+}
+
+func isBareOrWrappedCommitSHA(tok string) bool {
+	trimmed := strings.TrimSpace(tok)
+	unwrapped := stripInlineMarkdown(trimmed)
+	return matchesCommitSHA(unwrapped, unwrapped != trimmed)
+}
+
+func matchesCommitSHA(unwrapped string, wrapped bool) bool {
+	if !bareGitSHARe.MatchString(unwrapped) {
+		return false
+	}
+	return wrapped || hasDigitAndHexLetter(unwrapped)
+}
+
+func hasDigitAndHexLetter(s string) bool {
+	hasDigit := false
+	hasLetter := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'f':
+			hasLetter = true
+		}
+		if hasDigit && hasLetter {
 			return true
 		}
 	}

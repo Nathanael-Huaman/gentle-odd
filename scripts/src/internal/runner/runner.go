@@ -1081,16 +1081,22 @@ func linkVerifierScratchSharedDirs(origRepoRoot, scratchDir string, dirNames ...
 	return nil
 }
 
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func prependVerifierScratchContext(prompt, scratchDir, origRepoRoot string) string {
 	if strings.TrimSpace(scratchDir) == "" || strings.TrimSpace(origRepoRoot) == "" {
 		return prompt
 	}
+	quotedScratch := shellSingleQuote(scratchDir)
+	quotedRepoRoot := shellSingleQuote(origRepoRoot)
 	notice := fmt.Sprintf(
 		"## Runner-Provisioned Verifier Scratch Context\n"+
 			"- Isolated scratch cwd: %s (exported from `git archive HEAD` — no `.git` dir; repo `node_modules` and untracked `vendor` dirs are symlink-bridged; package-manager caches point to a disposable temp dir).\n"+
-			"- Original repository root is `$GENTLE_ODD_REPO_ROOT` (`%s`): use read-only `git -C \"$GENTLE_ODD_REPO_ROOT\" diff|show|log|status` to inspect diffs/commits instead of running `git status` inside scratch.\n"+
+			"- Original repository root (`GENTLE_ODD_REPO_ROOT`): %s — use read-only `git -C %s diff|show|log|status` (pass the literal repository path directly rather than a `$...` shell variable, as the child guard blocks variable expansion in `-C`) instead of running `git status` inside scratch.\n"+
 			"- For Go monorepos where `go.mod` is in `<subdir>`, run `go -C <subdir> test ./...` and `go -C <subdir> vet ./...` (`-C` before the subcommand; no `cd` or synthetic `go.work` needed).",
-		scratchDir, origRepoRoot,
+		quotedScratch, quotedRepoRoot, quotedRepoRoot,
 	)
 	if strings.TrimSpace(prompt) == "" {
 		return notice

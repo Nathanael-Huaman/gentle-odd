@@ -4001,15 +4001,106 @@ printf '{"status":"SUCCESS","response":"ok"}\n'
 	captured := string(capturedBytes)
 	for _, want := range []string{
 		"GENTLE_ODD_REPO_ROOT",
-		"git -C",
+		"git -C " + shellSingleQuoteRunnerTest(eval(repoDir)) + " diff|show|log|status",
 		"go -C <subdir> test",
-		eval(repoDir),
-		eval(res.ScratchDir),
+		shellSingleQuoteRunnerTest(eval(res.ScratchDir)),
 		origPrompt,
 	} {
 		if !strings.Contains(captured, want) {
 			t.Errorf("verifier scratch prompt missing %q:\n%s", want, captured)
 		}
+	}
+	if strings.Contains(captured, `git -C "$GENTLE_ODD_REPO_ROOT"`) || strings.Contains(captured, `git -C $GENTLE_ODD_REPO_ROOT`) {
+		t.Errorf("verifier scratch prompt must NOT instruct variable expansion in git -C:\n%s", captured)
+	}
+	if reason, blocked := guard.CheckChildShellMutationForRole(
+		"git -C "+shellSingleQuoteRunnerTest(eval(repoDir))+" diff",
+		eval(repoDir),
+		true,
+		nil,
+		"gentle-ai-verify",
+		eval(res.ScratchDir),
+	); blocked {
+		t.Errorf("documented git -C command was blocked by child guard: %s", reason)
+	}
+
+	// Safely quotes paths containing spaces and single quotes, and stays accepted by child guard.
+	spacedScratch := "/tmp/scratch dir/Bob's copy"
+	spacedRepo := "/Users/alice/My Projects/Bob's repo"
+	quotedSpaced := prependVerifierScratchContext(origPrompt, spacedScratch, spacedRepo)
+	wantSpacedScratch := shellSingleQuoteRunnerTest(spacedScratch)
+	wantSpacedRepo := shellSingleQuoteRunnerTest(spacedRepo)
+	for _, want := range []string{
+		wantSpacedScratch,
+		"git -C " + wantSpacedRepo + " diff|show|log|status",
+		origPrompt,
+	} {
+		if !strings.Contains(quotedSpaced, want) {
+			t.Errorf("quoted scratch context missing %q:\n%s", want, quotedSpaced)
+		}
+	}
+	if strings.Contains(quotedSpaced, `git -C "$GENTLE_ODD_REPO_ROOT"`) {
+		t.Errorf("quoted scratch context must NOT instruct variable expansion in git -C:\n%s", quotedSpaced)
+	}
+
+	// End-to-end RunTask on a repo path containing spaces and a single quote.
+	specialParent := t.TempDir()
+	specialRepo := filepath.Join(specialParent, "Bob's repo")
+	if err := os.MkdirAll(specialRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Tester"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = specialRepo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(specialRepo, "tracked.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "tracked.txt"},
+		{"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = specialRepo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	resSpecial, err := RunTask(context.Background(), TaskSpec{
+		ID:             "v-ctx-special",
+		Role:           "gentle-ai-verify",
+		Cwd:            specialRepo,
+		IsolateScratch: true,
+		Prompt:         origPrompt,
+	})
+	if err != nil {
+		t.Fatalf("RunTask verifier special path failed: %v res=%+v", err, resSpecial)
+	}
+	specialCapturedBytes, err := os.ReadFile(promptOutFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specialCaptured := string(specialCapturedBytes)
+	wantSpecialGitCmd := "git -C " + shellSingleQuoteRunnerTest(eval(specialRepo)) + " diff|show|log|status"
+	if !strings.Contains(specialCaptured, wantSpecialGitCmd) {
+		t.Errorf("special-path verifier scratch prompt missing %q:\n%s", wantSpecialGitCmd, specialCaptured)
+	}
+	if reason, blocked := guard.CheckChildShellMutationForRole(
+		"git -C "+shellSingleQuoteRunnerTest(eval(specialRepo))+" diff",
+		eval(specialRepo),
+		true,
+		nil,
+		"gentle-ai-verify",
+		eval(resSpecial.ScratchDir),
+	); blocked {
+		t.Errorf("special-path documented git -C command was blocked by child guard: %s", reason)
 	}
 
 	// 2. Verifier in pre-built disjoint scratch (runner did NOT provision scratchDir) must NOT get scratch context notice.

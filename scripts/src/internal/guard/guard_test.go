@@ -3160,6 +3160,9 @@ func TestChildGoAndGitDashCContainment_S1_2(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(scratch, "evil-link")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(outside, filepath.Join(scratchBackend, "evil-link")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("/nonexistent-outside-dir", filepath.Join(scratch, "dangling-link")); err != nil {
 		t.Fatal(err)
 	}
@@ -3273,6 +3276,7 @@ func TestChildGoAndGitDashCContainment_S1_2(t *testing.T) {
 	// git -C containment from scratch verifier and repo child.
 	gitAllowedScratch := []string{
 		"git -C " + repo + " diff",
+		"git -C '" + repo + "' diff",
 		"git -C " + repo + " diff --stat",
 		"git -C " + repo + " log -n 5",
 		"git -C " + repo + " show HEAD",
@@ -3288,6 +3292,9 @@ func TestChildGoAndGitDashCContainment_S1_2(t *testing.T) {
 	gitBlockedScratch := []string{
 		"git -C /etc status",
 		"git -C/etc status",
+		"git -Cbackend -C/etc status",
+		"git -C backend -C evil-link status",
+		`git -C "$GENTLE_ODD_REPO_ROOT" diff`,
 		"git -C ../../outside diff",
 		"git -C evil-link status",
 		"git -C dangling-link diff",
@@ -3306,6 +3313,14 @@ func TestChildGoAndGitDashCContainment_S1_2(t *testing.T) {
 
 	if reason, blocked := CheckChildShellMutation("git -C backend status", repo, true, nil); blocked {
 		t.Errorf("repo child should allow git -C backend status, blocked: %s", reason)
+	}
+	spacedRepo := filepath.Join(t.TempDir(), "Bob's repo")
+	if err := os.MkdirAll(spacedRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	quotedSpacedRepo := "'" + strings.ReplaceAll(spacedRepo, "'", `'\''`) + "'"
+	if reason, blocked := CheckChildShellMutationForRole("git -C "+quotedSpacedRepo+" diff", spacedRepo, true, nil, "gentle-ai-verify", scratch); blocked {
+		t.Errorf("scratch verifier should allow single-quoted spaced/apostrophe repo path, blocked: %s", reason)
 	}
 	for _, cmd := range []string{"git -C /etc status", "git -C ../../outside diff", "git -C evil-link status"} {
 		if _, blocked := CheckChildShellMutation(cmd, repo, true, nil); !blocked {
