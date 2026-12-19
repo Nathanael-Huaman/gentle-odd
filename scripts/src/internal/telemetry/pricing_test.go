@@ -29,6 +29,11 @@ func TestLookupModelPriceBuiltIn(t *testing.T) {
 		{"gemini-4-hydrogen-tiered-xhigh", ModelPrice{1.50, 7.50, 0.075}, true},
 		{"hydrogen-tiered-xhigh", ModelPrice{1.50, 7.50, 0.075}, true},
 		{"hydrogen-tiered-high", ModelPrice{1.50, 7.50, 0.075}, true},
+		{"gemini-helium-high", ModelPrice{1.50, 7.50, 0.075}, true},
+		{"gemini-helium-xhigh", ModelPrice{1.50, 7.50, 0.075}, true},
+		{"Gemini Helium (High)", ModelPrice{1.50, 7.50, 0.075}, true},
+		{"gemini-4-helium-high", ModelPrice{1.50, 7.50, 0.075}, true},
+		{"helium-low", ModelPrice{1.50, 7.50, 0.075}, true},
 		{"gemini-4-carbon-high", ModelPrice{4.00, 20.00, 0.20}, true},
 		{"gemini-pro-orchestrator", ModelPrice{4.00, 20.00, 0.20}, true},
 		{"claude-opus-5-5-high", ModelPrice{4.00, 20.00, 0.20}, true},
@@ -80,6 +85,7 @@ func TestEstimateCostUSDExactAndNoThinkingDoubleCount(t *testing.T) {
 		{"gemini-4-neon-high", 3.00 + 0.5*15.00 + 2.0*0.15},         // 10.80
 		{"gemini-4-hydrogen-high", 1.50 + 0.5*7.50 + 2.0*0.075},    // 5.40
 		{"hydrogen-tiered-xhigh", 1.50 + 0.5*7.50 + 2.0*0.075},     // 5.40
+		{"gemini-helium-high", 1.50 + 0.5*7.50 + 2.0*0.075},        // 5.40
 		{"gemini-4-carbon-high", 4.00 + 0.5*20.00 + 2.0*0.20},      // 14.40
 		{"gemini-pro-orchestrator-neon", 3.00 + 0.5*15.00 + 2.0*0.15},
 		{"gemini-pro-orchestrator", 4.00 + 0.5*20.00 + 2.0*0.20},

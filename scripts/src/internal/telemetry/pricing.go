@@ -26,6 +26,11 @@ var builtInPriceCatalog = map[string]ModelPrice{
 	"hydrogen-tiered":   {InputPer1M: 1.50, OutputPer1M: 7.50, CacheReadPer1M: 0.075},
 	"hydrogen":          {InputPer1M: 1.50, OutputPer1M: 7.50, CacheReadPer1M: 0.075},
 
+	// Gemini Helium ($1.50 / $7.50 / $0.075)
+	"gemini-helium":   {InputPer1M: 1.50, OutputPer1M: 7.50, CacheReadPer1M: 0.075},
+	"gemini-4-helium": {InputPer1M: 1.50, OutputPer1M: 7.50, CacheReadPer1M: 0.075},
+	"helium":          {InputPer1M: 1.50, OutputPer1M: 7.50, CacheReadPer1M: 0.075},
+
 	// Gemini 4 Neon ($3.00 / $15.00 / $0.15)
 	"gemini-pro-orchestrator-neon": {InputPer1M: 3.00, OutputPer1M: 15.00, CacheReadPer1M: 0.15},
 	"orchestrator-neon":            {InputPer1M: 3.00, OutputPer1M: 15.00, CacheReadPer1M: 0.15},

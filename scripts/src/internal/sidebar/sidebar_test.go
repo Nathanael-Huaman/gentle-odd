@@ -1327,3 +1327,31 @@ func TestRenderQuotaDisabledAndPctAlignment(t *testing.T) {
 	})
 }
 
+func TestModelUsageHeliumBuiltInPricing(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_PRICING_FILE", filepath.Join(t.TempDir(), "missing-pricing.json"))
+
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+	snap.Live.Models = map[string]telemetry.ModelUsageEntry{
+		"gemini-helium-high": {
+			Model: "gemini-helium-high",
+			Runs:  2,
+			Usage: telemetry.TokenUsage{
+				InputTokens:     1_000_000,
+				OutputTokens:    500_000,
+				CacheReadTokens: 2_000_000,
+				ThinkingTokens:  400_000, // already included in OutputTokens by agy
+			},
+		},
+	}
+
+	out := Render(snap, ViewState{Width: 50}, false)
+	if !strings.Contains(out, "MODEL USAGE · 2 runs · ~$5.40 · hit 67%") {
+		t.Fatalf("missing Helium cost total in MODEL USAGE header:\n%s", out)
+	}
+	if !strings.Contains(out, "helium-high (2×) · ~$5.40") {
+		t.Fatalf("missing Helium model line with cost:\n%s", out)
+	}
+}
+
