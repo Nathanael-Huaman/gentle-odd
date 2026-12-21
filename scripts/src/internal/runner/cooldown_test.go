@@ -1,7 +1,9 @@
 package runner
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -27,6 +29,11 @@ func TestCooldownConfigAndPath(t *testing.T) {
 		{"0", 0},
 		{"-10", 0},
 		{"not-a-number", 300 * time.Second},
+		{"86400", 86400 * time.Second},
+		{"86401", 86400 * time.Second},
+		{"999999999999", 86400 * time.Second},
+		{"99999999999999999999999", 86400 * time.Second},
+		{"-99999999999999999999999", 0},
 	}
 	for _, tc := range cases {
 		t.Run("ttl_"+tc.env, func(t *testing.T) {
@@ -35,6 +42,14 @@ func TestCooldownConfigAndPath(t *testing.T) {
 				t.Fatalf("failoverCooldownTTL(%q) = %v, want %v", tc.env, got, tc.want)
 			}
 		})
+	}
+
+	// UID-scoped temp fallback when GENTLE_ODD_STATE_DIR and HOME are unset.
+	t.Setenv("GENTLE_ODD_STATE_DIR", "")
+	t.Setenv("HOME", "")
+	wantFallback := filepath.Join(os.TempDir(), fmt.Sprintf("gentle-odd-state-%d", os.Getuid()), modelCooldownFileName)
+	if got := cooldownStatePath(); got != wantFallback {
+		t.Fatalf("cooldownStatePath() fallback = %q, want %q", got, wantFallback)
 	}
 }
 
@@ -70,6 +85,13 @@ func TestCooldownRecordReorderClearExpiryAndPermissions(t *testing.T) {
 		t.Fatalf("reorderModelsForCooldown() = %v, want %v", got, want)
 	}
 
+	// Exact expiry boundary (until.Equal(now)) is NOT cooled down.
+	exactExpiry := base.Add(120 * time.Second)
+	got = reorderModelsForCooldown([]string{"primary", "fb-1", "fb-2"}, exactExpiry)
+	if !slices.Equal(got, []string{"primary", "fb-1", "fb-2"}) {
+		t.Fatalf("at exact expiry order = %v, want original", got)
+	}
+
 	// After expiry, original order is restored and expired entry is pruned on write.
 	afterExpiry := base.Add(121 * time.Second)
 	got = reorderModelsForCooldown([]string{"primary", "fb-1", "fb-2"}, afterExpiry)
@@ -77,32 +99,27 @@ func TestCooldownRecordReorderClearExpiryAndPermissions(t *testing.T) {
 		t.Fatalf("after expiry order = %v, want original", got)
 	}
 
-	// Record two entries: one expired, one active; writing prunes the expired one.
+	// Record two entries relative to base: old-model expires exactly at base+120s while new-model remains active.
 	recordModelCooldowns([]string{"old-model"}, "", base)
-	recordModelCooldowns([]string{"new-model"}, "", base.Add(100*time.Second))
+	recordModelCooldowns([]string{"new-model"}, "", base.Add(10*time.Second))
+	// Calling recordModelCooldowns at exactExpiry prunes old-model (until.Equal(now)) and keeps new-model.
+	recordModelCooldowns(nil, "unrelated", exactExpiry)
 	store := loadCooldownStore()
-	if _, hasOld := store.Models["old-model"]; !hasOld {
-		// Force a write after old-model expires relative to now using real time check.
-		t.Log("old-model already pruned relative to wall clock")
+	if _, hasOld := store.Models["old-model"]; hasOld {
+		t.Fatalf("expected old-model to be pruned at exact expiry boundary, got %+v", store.Models)
+	}
+	if _, hasNew := store.Models["new-model"]; !hasNew {
+		t.Fatalf("expected new-model to remain active, got %+v", store.Models)
 	}
 
-	// Test explicit pruning via recordModelCooldowns(now) with relative future/past timestamps.
-	past := time.Now().Add(-10 * time.Minute)
-	recordModelCooldowns([]string{"expired-model"}, "", past)
-	recordModelCooldowns([]string{"active-model"}, "", time.Now())
-	pruned := loadCooldownStore()
-	if _, exists := pruned.Models["expired-model"]; exists {
-		t.Fatalf("expected expired-model to be pruned on write, got %+v", pruned.Models)
+	// Clear on success removes new-model and deletes the state file when empty.
+	recordModelCooldowns(nil, "new-model", exactExpiry)
+	if _, err := os.Stat(filePath); !os.IsNotExist(err) {
+		t.Fatalf("expected cooldown file to be removed when empty, stat err=%v", err)
 	}
-	if _, exists := pruned.Models["active-model"]; !exists {
-		t.Fatalf("expected active-model to remain, got %+v", pruned.Models)
-	}
-
-	// Clear on success removes active-model.
-	recordModelCooldowns(nil, "active-model", time.Now())
 	cleared := loadCooldownStore()
-	if _, exists := cleared.Models["active-model"]; exists {
-		t.Fatalf("expected active-model to be cleared on success, got %+v", cleared.Models)
+	if len(cleared.Models) != 0 {
+		t.Fatalf("expected empty store after clearing last model, got %+v", cleared.Models)
 	}
 }
 
@@ -138,13 +155,20 @@ func TestCooldownDisabledAndCorruptFileFailOpen(t *testing.T) {
 
 func TestIsQuotaCooldownError(t *testing.T) {
 	matches := []string{
+		"429",
 		"HTTP 429 from upstream",
+		"status:429",
 		"quota exceeded for project",
 		"rate limit reached",
 		"rate_limit_exceeded",
 		"Too Many Requests",
 		"RESOURCE_EXHAUSTED",
+		"capacity exhausted",
+		"at capacity",
 		"insufficient capacity",
+		"over capacity",
+		"model capacity",
+		"server capacity",
 		"server overloaded",
 	}
 	for _, msg := range matches {
@@ -160,6 +184,9 @@ func TestIsQuotaCooldownError(t *testing.T) {
 		"context deadline exceeded",
 		"exit status 1",
 		"500 internal error",
+		"port 14290",
+		"error at file.go:4290",
+		"slice capacity",
 	}
 	for _, msg := range nonMatches {
 		if isQuotaCooldownError(msg) {
@@ -172,18 +199,82 @@ func TestCooldownConcurrentUpdates(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv(EnvFailoverCooldownSec, "60")
 
+	now := time.Now()
+	const workers = 8
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
 			model := "m-" + string(rune('a'+id))
 			for j := 0; j < 10; j++ {
-				recordModelCooldowns([]string{model}, "", time.Now())
-				_ = reorderModelsForCooldown([]string{model, "fallback"}, time.Now())
-				recordModelCooldowns(nil, model, time.Now())
+				recordModelCooldowns([]string{model}, "", now)
+				_ = reorderModelsForCooldown([]string{model, "fallback"}, now)
 			}
 		}(i)
 	}
 	wg.Wait()
+
+	store := loadCooldownStore()
+	if len(store.Models) != workers {
+		t.Fatalf("expected %d distinct models after concurrent updates, got %d (%+v)", workers, len(store.Models), store.Models)
+	}
+	for i := 0; i < workers; i++ {
+		model := "m-" + string(rune('a'+i))
+		if until, ok := store.Models[model]; !ok || !until.After(now) {
+			t.Errorf("missing or expired model %q after concurrent updates: ok=%v until=%v", model, ok, until)
+		}
+	}
+}
+
+func TestCooldownHelperProcess(t *testing.T) {
+	if os.Getenv("GENTLE_ODD_COOLDOWN_HELPER") != "1" {
+		return
+	}
+	model := os.Getenv("GENTLE_ODD_COOLDOWN_MODEL")
+	for i := 0; i < 20; i++ {
+		recordModelCooldowns([]string{fmt.Sprintf("%s-%d", model, i)}, "", time.Now())
+	}
+	os.Exit(0)
+}
+
+func TestCooldownCrossProcessLockNoLostUpdates(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv(EnvFailoverCooldownSec, "300")
+
+	const procs = 6
+	const perProc = 20
+	cmds := make([]*exec.Cmd, procs)
+	for i := 0; i < procs; i++ {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestCooldownHelperProcess$")
+		cmd.Env = append(os.Environ(),
+			"GENTLE_ODD_STATE_DIR="+stateDir,
+			EnvFailoverCooldownSec+"=300",
+			"GENTLE_ODD_COOLDOWN_HELPER=1",
+			fmt.Sprintf("GENTLE_ODD_COOLDOWN_MODEL=proc-%d", i),
+		)
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start helper proc %d: %v", i, err)
+		}
+		cmds[i] = cmd
+	}
+	for i, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("helper proc %d failed: %v", i, err)
+		}
+	}
+
+	store := loadCooldownStore()
+	wantCount := procs * perProc
+	if len(store.Models) != wantCount {
+		t.Fatalf("cross-process lock lost updates: got %d models, want %d", len(store.Models), wantCount)
+	}
+	lockInfo, err := os.Stat(filepath.Join(stateDir, "model-cooldowns.lock"))
+	if err != nil {
+		t.Fatalf("expected model-cooldowns.lock file to exist: %v", err)
+	}
+	if perm := lockInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("lock file perm = %o, want 600", perm)
+	}
 }

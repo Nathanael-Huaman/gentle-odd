@@ -30,6 +30,10 @@ func TestBracketedRouteSurfacesMatch(t *testing.T) {
 		{"dir prefix without slash matches child", "apps/web/src/app/[...slug]", "apps/web/src/app/[...slug]/page.tsx", true},
 		{"dir prefix without slash matches exact", "apps/web/src/app/[...slug]", "apps/web/src/app/[...slug]", true},
 		{"dir prefix without slash rejects sibling prefix", "apps/web/src/app/[...slug]", "apps/web/src/app/[...slug]-other/page.tsx", false},
+		{"char class glob does not match literal dir prefix", "src/[a-z]", "src/[a-z]/foo.go", false},
+		{"char class digit glob does not match literal dir prefix", "src/[0-9]", "src/[0-9]/foo.go", false},
+		{"char class negated glob does not match literal dir prefix", "src/[^0-9]", "src/[^0-9]/foo.go", false},
+		{"char class glob still matches exact literal", "src/[a-z]", "src/[a-z]", true},
 
 		// Double-star and single-star globs with literal bracketed segments
 		{"doublestar matches direct child", "apps/web/src/app/[...path]/**", "apps/web/src/app/[...path]/route.ts", true},

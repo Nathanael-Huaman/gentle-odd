@@ -242,7 +242,7 @@ func MatchesSurface(relPath string, surface string) bool {
 	}
 	// Check exact file match and literal directory prefix before path.Match
 	// interprets bracketed route segments (e.g. [...path], [id]) as character classes.
-	if relPath == surface || (!strings.ContainsAny(surface, "*?") && strings.HasPrefix(relPath, surface+"/")) {
+	if relPath == surface || (!hasGlob(surface) && strings.HasPrefix(relPath, surface+"/")) {
 		return true
 	}
 	if strings.Contains(surface, "**") || strings.Contains(surface, "[") {

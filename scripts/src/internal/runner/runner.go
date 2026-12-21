@@ -1461,7 +1461,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			finishTelemetry(res, rawOutput, nil)
 			return res, nil
 		}
-		if idx+1 < len(candidates) && ctx.Err() == nil && isRetryableModelFailure(res.Stderr, rawOutput, errMsg) {
+		if len(parsed.DeniedActions) == 0 && idx+1 < len(candidates) && ctx.Err() == nil && isRetryableModelFailure(res.Stderr, rawOutput, errMsg) {
 			if isQuotaCooldownError(res.Stderr, rawOutput, errMsg) {
 				quotaFailedModels = append(quotaFailedModels, model)
 			}
@@ -1499,6 +1499,12 @@ func cleanupChildConversation(spec TaskSpec, parsed agyOutputEnvelope) {
 	}
 	convID := extractChildConversationID(parsed)
 	if !validConversationIDRe.MatchString(convID) {
+		return
+	}
+	if parentID := strings.TrimSpace(os.Getenv(telemetry.EnvAntigravityConversationID)); parentID != "" && convID == parentID {
+		return
+	}
+	if rootID := strings.TrimSpace(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID")); rootID != "" && convID == rootID {
 		return
 	}
 	cleanCtx, cancel := context.WithTimeout(context.Background(), childSessionCleanupTimeout)

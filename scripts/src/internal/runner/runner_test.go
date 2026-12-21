@@ -5278,6 +5278,72 @@ esac
 	if got := readCleaned(); len(got) != 0 {
 		t.Fatalf("GENTLE_ODD_KEEP_CHILD_SESSIONS=1 must skip cleanup, got %v", got)
 	}
+
+	// 8. Parent and root conversation IDs must NEVER be deleted even if emitted by child stdout.
+	t.Setenv(EnvKeepChildSessions, "")
+	t.Setenv(telemetry.EnvAntigravityConversationID, "conv-valid-12345")
+	setMode("conv")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask parent protection failed: %v", err)
+	}
+	if got := readCleaned(); len(got) != 0 {
+		t.Fatalf("parent conversation ID must never be deleted, got %v", got)
+	}
+
+	t.Setenv(telemetry.EnvAntigravityConversationID, "")
+	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "sess-valid-67890")
+	setMode("sess")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask root protection failed: %v", err)
+	}
+	if got := readCleaned(); len(got) != 0 {
+		t.Fatalf("root conversation ID must never be deleted, got %v", got)
+	}
+}
+
+func TestRunTaskNonZeroExitDeniedActionsNoRetryNoCooldown(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+	t.Setenv(EnvFailoverCooldownSec, "120")
+
+	stubDir := t.TempDir()
+	callsFile := filepath.Join(stubDir, "calls.txt")
+	stub := filepath.Join(stubDir, "agy-denied-nonzero.sh")
+	script := `#!/bin/sh
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '%s\n' "$MODEL" >> "` + callsFile + `"
+printf '{"status":"ERROR","denied_actions":[{"action":"command","display_name":"run_command"}]}\n'
+echo "429 quota exceeded" >&2
+exit 1
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"})
+	if err == nil {
+		t.Fatalf("expected error on non-zero exit with denied_actions")
+	}
+	if len(res.DeniedActions) != 1 {
+		t.Fatalf("expected 1 denied action, got %+v", res.DeniedActions)
+	}
+	b, _ := os.ReadFile(callsFile)
+	calls := strings.Fields(string(b))
+	if len(calls) != 1 {
+		t.Fatalf("non-zero exit with denied_actions must not retry, got calls=%v", calls)
+	}
+	if store := loadCooldownStore(); len(store.Models) != 0 {
+		t.Fatalf("non-zero exit with denied_actions must not record cooldowns, got %+v", store.Models)
+	}
 }
 
 

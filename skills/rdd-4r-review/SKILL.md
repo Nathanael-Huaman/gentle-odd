@@ -184,7 +184,8 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
    # <spec.json> accepts either a JSON array [...] or {cwd, timeoutSeconds, tasks}.
    gentle-odd agent run-parallel --spec "$SCRATCH_DIR/spec.json" --cwd "$REPO" --json > "$SCRATCH_DIR/parallel.json"
 
-   for lens in review-risk review-reliability; do
+   IFS=',' read -r -a LENS_LIST <<< "$LENSES"
+   for lens in "${LENS_LIST[@]}"; do
      jq -e -r --arg lens "$lens" '.results[] | select(.role == $lens) | .output' \
        "$SCRATCH_DIR/parallel.json" > "$SCRATCH_DIR/${lens}.json"
      jq -e '.review_result.lens_results[0]' "$SCRATCH_DIR/${lens}.json" > /dev/null
@@ -196,7 +197,7 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
    done
 
    # Run ack only after explicit user confirmation (set ACK_AFTER_CONFIRM=1).
-   if [ "${ACK_AFTER_CONFIRM:-0}" -eq 1 ]; then
+   if [ "${ACK_AFTER_CONFIRM:-0}" = "1" ]; then
      gentle-odd rdd ack --cwd "$REPO" --lineage "$LINEAGE_ID" --json > "$SCRATCH_DIR/ack.json"
      jq -er --arg slice "$SLICE_INDEX" \
        '"SLICE " + $slice + " | " + (.lineage_id // "unknown") + " | ack | status=" + (.status // "unknown") + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
