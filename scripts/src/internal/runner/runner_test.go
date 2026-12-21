@@ -4906,6 +4906,380 @@ func TestMissingSurfaceHint(t *testing.T) {
 	})
 }
 
+func TestVerifierScratchCleanupOnCancelAndTimeout(t *testing.T) {
+	repoDir := committedWorkspace(t)
+	clearRunnerChildAndOutputEnv(t)
+
+	stubDir := t.TempDir()
+	envFile := filepath.Join(stubDir, "cache-env.txt")
+	startedFile := filepath.Join(stubDir, "started")
+	stub := filepath.Join(stubDir, "agy-sleep-cancel.sh")
+	script := `#!/bin/sh
+printf '%s\n' "$XDG_CACHE_HOME" > "` + envFile + `"
+touch "` + startedFile + `"
+exec sleep 10
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(startedFile); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	res, err := RunTask(ctx, TaskSpec{
+		ID:     "v-cancel-clean",
+		Role:   "gentle-ai-verify",
+		Cwd:    repoDir,
+		Prompt: "Risk: item 2 (verify)\nprobe cancel",
+	})
+	if err == nil {
+		t.Fatalf("expected cancellation error, got res=%+v", res)
+	}
+	if res.ScratchDir == "" {
+		t.Fatalf("expected ScratchDir to be set")
+	}
+	if _, statErr := os.Stat(res.ScratchDir); !os.IsNotExist(statErr) {
+		t.Fatalf("ScratchDir %q must be removed on cancel, stat err=%v", res.ScratchDir, statErr)
+	}
+	cacheBytes, rErr := os.ReadFile(envFile)
+	if rErr != nil {
+		t.Fatalf("read cache env file: %v", rErr)
+	}
+	if cacheDir := strings.TrimSpace(string(cacheBytes)); cacheDir != "" {
+		if _, statErr := os.Stat(cacheDir); !os.IsNotExist(statErr) {
+			t.Fatalf("cacheDir %q must be removed on cancel, stat err=%v", cacheDir, statErr)
+		}
+	}
+
+	// KeepScratch=true preserves ScratchDir on timeout while still removing cacheDir.
+	_ = os.Remove(startedFile)
+	_ = os.Remove(envFile)
+	resKeep, err := RunTask(context.Background(), TaskSpec{
+		ID:          "v-timeout-keep",
+		Role:        "gentle-ai-verify",
+		Cwd:         repoDir,
+		KeepScratch: true,
+		Timeout:     300 * time.Millisecond,
+		Prompt:      "Risk: item 2 (verify)\nprobe timeout keep",
+	})
+	if err == nil {
+		t.Fatalf("expected timeout error, got res=%+v", resKeep)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(resKeep.ScratchDir) })
+	if resKeep.ScratchDir == "" {
+		t.Fatalf("expected ScratchDir to be set")
+	}
+	if _, statErr := os.Stat(resKeep.ScratchDir); statErr != nil {
+		t.Fatalf("KeepScratch ScratchDir %q must survive timeout, stat err=%v", resKeep.ScratchDir, statErr)
+	}
+	cacheBytes, rErr = os.ReadFile(envFile)
+	if rErr == nil {
+		if cacheDir := strings.TrimSpace(string(cacheBytes)); cacheDir != "" {
+			if _, statErr := os.Stat(cacheDir); !os.IsNotExist(statErr) {
+				t.Fatalf("cacheDir %q must be removed on timeout even with KeepScratch, stat err=%v", cacheDir, statErr)
+			}
+		}
+	}
+}
+
+func TestRunTaskQuotaCooldownSkipClearAndNoRecordRules(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+	t.Setenv(EnvFailoverCooldownSec, "120")
+
+	stubDir := t.TempDir()
+	callsFile := filepath.Join(stubDir, "calls.txt")
+	modeFile := filepath.Join(stubDir, "mode.txt")
+	stub := filepath.Join(stubDir, "agy-cooldown.sh")
+	script := `#!/bin/sh
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+MODE=$(cat "` + modeFile + `" 2>/dev/null || echo quota)
+printf '%s\n' "$MODEL" >> "` + callsFile + `"
+if [ "$MODE" = "quota" ] && [ "$MODEL" = "gemini-4-carbon-low" ]; then
+  echo "429 resource_exhausted quota exceeded" >&2
+  exit 1
+fi
+if [ "$MODE" = "all-quota" ]; then
+  echo "429 quota exceeded" >&2
+  exit 1
+fi
+if [ "$MODE" = "auth" ] && [ "$MODEL" = "gemini-4-carbon-low" ]; then
+  echo "401 unauthorized permission denied" >&2
+  exit 1
+fi
+if [ "$MODE" = "fallbacks-down" ] && [ "$MODEL" != "gemini-4-carbon-low" ]; then
+  echo "429 quota exceeded" >&2
+  exit 1
+fi
+printf '{"status":"SUCCESS","response":"ok:%s"}\n' "$MODEL"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	readCalls := func() []string {
+		b, err := os.ReadFile(callsFile)
+		if err != nil {
+			return nil
+		}
+		return strings.Fields(string(b))
+	}
+	resetCalls := func(mode string) {
+		_ = os.Remove(callsFile)
+		if err := os.WriteFile(modeFile, []byte(mode), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. All candidates fail with quota -> MUST NOT record cooldown.
+	resetCalls("all-quota")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err == nil {
+		t.Fatalf("expected all-quota failure")
+	}
+	if store := loadCooldownStore(); len(store.Models) != 0 {
+		t.Fatalf("all-failed run must not record cooldowns, got %+v", store.Models)
+	}
+
+	// 2. Non-quota auth failure -> MUST NOT record cooldown or retry.
+	resetCalls("auth")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err == nil {
+		t.Fatalf("expected auth failure")
+	}
+	if store := loadCooldownStore(); len(store.Models) != 0 {
+		t.Fatalf("auth failure must not record cooldowns, got %+v", store.Models)
+	}
+
+	// 3. Quota failure on primary + fallback success records cooldown for primary.
+	resetCalls("quota")
+	res1, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"})
+	if err != nil {
+		t.Fatalf("expected fallback success, got %v", err)
+	}
+	if !res1.FallbackUsed || res1.Model != "gemini-4-hydrogen-low" {
+		t.Fatalf("unexpected res1: %+v", res1)
+	}
+	if calls := readCalls(); !slices.Equal(calls, []string{"gemini-4-carbon-low", "gemini-4-hydrogen-low"}) {
+		t.Fatalf("res1 calls = %v", calls)
+	}
+
+	// 4. Subsequent run skips cooled-down primary straight to fallback at idx==0, FallbackUsed STILL true.
+	resetCalls("ok")
+	res2, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"})
+	if err != nil {
+		t.Fatalf("expected cached fallback success, got %v", err)
+	}
+	if !res2.FallbackUsed || res2.Model != "gemini-4-hydrogen-low" {
+		t.Fatalf("expected FallbackUsed=true on skipped primary, got %+v", res2)
+	}
+	if calls := readCalls(); !slices.Equal(calls, []string{"gemini-4-hydrogen-low"}) {
+		t.Fatalf("res2 should skip cooled-down primary, got calls=%v", calls)
+	}
+
+	// 5. When healthy fallbacks fail, last-resort primary runs, succeeds, and clears its cooldown.
+	resetCalls("fallbacks-down")
+	res3, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"})
+	if err != nil {
+		t.Fatalf("expected last-resort primary success, got %v", err)
+	}
+	if res3.FallbackUsed || res3.Model != "gemini-4-carbon-low" {
+		t.Fatalf("unexpected res3: %+v", res3)
+	}
+	if _, stillCooled := loadCooldownStore().Models["gemini-4-carbon-low"]; stillCooled {
+		t.Fatalf("expected primary cooldown cleared after last-resort success")
+	}
+}
+
+func TestChildConversationCleanupAndOptOuts(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+	t.Setenv(EnvKeepChildSessions, "")
+
+	stubDir := t.TempDir()
+	cleanedFile := filepath.Join(stubDir, "cleaned.txt")
+	modeFile := filepath.Join(stubDir, "mode.txt")
+	stub := filepath.Join(stubDir, "agy-conv-clean.sh")
+	script := `#!/bin/sh
+if [ "$1" = "conversations" ] && [ "$2" = "clean" ] && [ "$3" = "-y" ]; then
+  printf '%s\n' "$4" >> "` + cleanedFile + `"
+  if [ "$(cat "` + modeFile + `" 2>/dev/null)" = "clean-fail" ]; then
+    exit 9
+  fi
+  exit 0
+fi
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+MODE=$(cat "` + modeFile + `" 2>/dev/null || echo conv)
+case "$MODE" in
+  conv|clean-fail)
+    printf '{"conversation_id":"conv-valid-12345","status":"SUCCESS","response":"ok"}\n'
+    ;;
+  sess)
+    printf '{"session_id":"sess-valid-67890","status":"SUCCESS","response":"ok"}\n'
+    ;;
+  invalid)
+    printf '{"conversation_id":"../bad id","status":"SUCCESS","response":"ok"}\n'
+    ;;
+  flag)
+    printf '{"conversation_id":"--all-sessions","status":"SUCCESS","response":"ok"}\n'
+    ;;
+  short)
+    printf '{"conversation_id":"abc123","status":"SUCCESS","response":"ok"}\n'
+    ;;
+  fallback)
+    if [ "$MODEL" = "gemini-4-carbon-low" ]; then
+      printf '{"conversation_id":"conv-fail-11111","status":"ERROR","response":""}\n'
+      echo "429 quota exceeded" >&2
+      exit 1
+    fi
+    printf '{"conversation_id":"conv-good-22222","status":"SUCCESS","response":"ok"}\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	readCleaned := func() []string {
+		b, err := os.ReadFile(cleanedFile)
+		if err != nil {
+			return nil
+		}
+		return strings.Fields(string(b))
+	}
+	setMode := func(mode string) {
+		_ = os.Remove(cleanedFile)
+		if err := os.WriteFile(modeFile, []byte(mode), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// JSON aliases for keep_session / keepSession.
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{`{"role":"gentle-ai-explore","keep_session":true}`, true},
+		{`{"role":"gentle-ai-explore","keepSession":true}`, true},
+		{`{"role":"gentle-ai-explore"}`, false},
+	} {
+		var sp TaskSpec
+		if err := json.Unmarshal([]byte(tc.raw), &sp); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.raw, err)
+		}
+		if sp.KeepSession != tc.want {
+			t.Fatalf("unmarshal %s KeepSession=%v, want %v", tc.raw, sp.KeepSession, tc.want)
+		}
+	}
+
+	// 1. Valid conversation_id cleaned on success.
+	setMode("conv")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask conv failed: %v", err)
+	}
+	if got := readCleaned(); !slices.Equal(got, []string{"conv-valid-12345"}) {
+		t.Fatalf("cleaned = %v, want [conv-valid-12345]", got)
+	}
+
+	// 2. Fallback to session_id when conversation_id absent.
+	setMode("sess")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask sess failed: %v", err)
+	}
+	if got := readCleaned(); !slices.Equal(got, []string{"sess-valid-67890"}) {
+		t.Fatalf("cleaned = %v, want [sess-valid-67890]", got)
+	}
+
+	// 3. Cleanup failure never fails the agent run.
+	setMode("clean-fail")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("cleanup failure must not fail RunTask, got %v", err)
+	}
+	if got := readCleaned(); !slices.Equal(got, []string{"conv-valid-12345"}) {
+		t.Fatalf("cleaned = %v, want [conv-valid-12345]", got)
+	}
+
+	// 4. Both failed attempt and successful fallback attempt are cleaned.
+	setMode("fallback")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask fallback failed: %v", err)
+	}
+	if got := readCleaned(); !slices.Equal(got, []string{"conv-fail-11111", "conv-good-22222"}) {
+		t.Fatalf("cleaned = %v, want [conv-fail-11111 conv-good-22222]", got)
+	}
+
+	// 5. Invalid IDs are rejected fail-closed.
+	for _, badMode := range []string{"invalid", "flag", "short"} {
+		setMode(badMode)
+		if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+			t.Fatalf("RunTask %s failed: %v", badMode, err)
+		}
+		if got := readCleaned(); len(got) != 0 {
+			t.Fatalf("mode %s must not clean invalid ID, got %v", badMode, got)
+		}
+	}
+
+	// 6. Opt-out via --keep-session CLI flag (run and run-parallel).
+	setMode("conv")
+	if _, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run", "--role", "gentle-ai-explore", "--cwd", dir, "--prompt", "scan", "--keep-session", "--json"})
+	}); err != nil {
+		t.Fatalf("agent run --keep-session failed: %v", err)
+	}
+	if got := readCleaned(); len(got) != 0 {
+		t.Fatalf("--keep-session must skip cleanup, got %v", got)
+	}
+
+	specPath := filepath.Join(stubDir, "keep-par.json")
+	if err := os.WriteFile(specPath, []byte(`[{"id":"e1","role":"gentle-ai-explore","cwd":"`+dir+`","prompt":"scan"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdoutRunner(t, func() error {
+		return RunCLI([]string{"run-parallel", "--spec", specPath, "--keep-session", "--json"})
+	}); err != nil {
+		t.Fatalf("agent run-parallel --keep-session failed: %v", err)
+	}
+	if got := readCleaned(); len(got) != 0 {
+		t.Fatalf("run-parallel --keep-session must skip cleanup, got %v", got)
+	}
+
+	// 7. Opt-out via GENTLE_ODD_KEEP_CHILD_SESSIONS=1.
+	t.Setenv(EnvKeepChildSessions, "1")
+	setMode("conv")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask env opt-out failed: %v", err)
+	}
+	if got := readCleaned(); len(got) != 0 {
+		t.Fatalf("GENTLE_ODD_KEEP_CHILD_SESSIONS=1 must skip cleanup, got %v", got)
+	}
+}
+
 
 
 

@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"gentle-odd/internal/cliout"
@@ -37,11 +39,13 @@ const (
 	EnvRepoRoot        = "GENTLE_ODD_REPO_ROOT"
 	EnvTelemetryCwd    = "GENTLE_ODD_TELEMETRY_CWD"
 	EnvAllowedSurfaces = "GENTLE_ODD_ALLOWED_SURFACES"
-	EnvDepth           = "GENTLE_ODD_DEPTH"
-	EnvAgyBin          = "GENTLE_ODD_AGY_BIN"
+	EnvDepth             = "GENTLE_ODD_DEPTH"
+	EnvAgyBin            = "GENTLE_ODD_AGY_BIN"
+	EnvKeepChildSessions = "GENTLE_ODD_KEEP_CHILD_SESSIONS"
 
-	DefaultTimeoutSec = 600
-	DefaultTimeout    = DefaultTimeoutSec * time.Second
+	DefaultTimeoutSec          = 600
+	DefaultTimeout             = DefaultTimeoutSec * time.Second
+	childSessionCleanupTimeout = 5 * time.Second
 )
 
 var (
@@ -80,6 +84,7 @@ type TaskSpec struct {
 	TimeoutSec     int           `json:"timeoutSeconds,omitempty"`
 	IsolateScratch bool          `json:"isolate_scratch,omitempty"`
 	KeepScratch    bool          `json:"keep_scratch,omitempty"`
+	KeepSession    bool          `json:"keep_session,omitempty"`
 }
 
 // ParallelDefaults supplies CLI-level fallback defaults for `agent run-parallel`.
@@ -87,6 +92,7 @@ type ParallelDefaults struct {
 	Cwd          string
 	TelemetryCwd string
 	TimeoutSec   int
+	KeepSession  bool
 }
 
 // ParallelSpecFile describes the object spec format supported by `agent run-parallel --spec`.
@@ -119,6 +125,7 @@ func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 		IsolateScratchCamel      bool     `json:"isolateScratch,omitempty"`
 		Scratch                  bool     `json:"scratch,omitempty"`
 		KeepScratchCamel         bool     `json:"keepScratch,omitempty"`
+		KeepSessionCamel         bool     `json:"keepSession,omitempty"`
 		AllowedSurfaces          []string `json:"allowed_surfaces,omitempty"`
 		AllowedEditSurfaces      []string `json:"allowed_edit_surfaces,omitempty"`
 		AllowedSurfacesCamel     []string `json:"allowedSurfaces,omitempty"`
@@ -167,6 +174,9 @@ func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 	}
 	if !t.KeepScratch && raw.KeepScratchCamel {
 		t.KeepScratch = true
+	}
+	if !t.KeepSession && raw.KeepSessionCamel {
+		t.KeepSession = true
 	}
 	if strings.TrimSpace(t.Cwd) != "" {
 		t.Cwd = expandHomePath(t.Cwd)
@@ -1224,6 +1234,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			candidates = append(candidates, fb)
 		}
 	}
+	candidates = reorderModelsForCooldown(candidates, time.Now())
 
 	timeout := spec.Timeout
 	if timeout <= 0 {
@@ -1348,6 +1359,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	}
 
 	var attempted []string
+	var quotaFailedModels []string
 	var lastResult RunResult
 	var lastRawOutput string
 
@@ -1403,7 +1415,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			Model:          model,
 			Effort:         resolved.Effort,
 			Attempted:      append([]string(nil), attempted...),
-			FallbackUsed:   idx > 0,
+			FallbackUsed:   model != resolved.Model,
 			ExitCode:       exitCode,
 			DurationMs:     elapsed,
 			Output:         rawOutput,
@@ -1413,6 +1425,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			ScratchDir:     scratchDir,
 		}
 		parsed := parseAgyOutput(rawOutput)
+		cleanupChildConversation(spec, parsed)
 		if len(parsed.DeniedActions) > 0 {
 			res.DeniedActions = parsed.DeniedActions
 		}
@@ -1432,11 +1445,15 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 				lastResult = res
 				failErr := fmt.Errorf("%s", failMsg)
 				if len(parsed.DeniedActions) == 0 && idx+1 < len(candidates) && ctx.Err() == nil && isRetryableModelFailure(rawOutput, res.Stderr) {
+					if isQuotaCooldownError(rawOutput, res.Stderr) {
+						quotaFailedModels = append(quotaFailedModels, model)
+					}
 					continue
 				}
 				finishTelemetry(res, rawOutput, failErr)
 				return res, failErr
 			}
+			recordModelCooldowns(quotaFailedModels, model, time.Now())
 			if res.ExitCode == 0 && res.Error == "" {
 				res.Stderr = ""
 				res.AllowedSurface = nil
@@ -1445,6 +1462,9 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			return res, nil
 		}
 		if idx+1 < len(candidates) && ctx.Err() == nil && isRetryableModelFailure(res.Stderr, rawOutput, errMsg) {
+			if isQuotaCooldownError(res.Stderr, rawOutput, errMsg) {
+				quotaFailedModels = append(quotaFailedModels, model)
+			}
 			continue
 		}
 		finishTelemetry(res, rawOutput, runErr)
@@ -1462,6 +1482,31 @@ type agyOutputEnvelope struct {
 	DeniedActions  []DeniedAction `json:"denied_actions"`
 	ConversationID string         `json:"conversation_id"`
 	SessionID      string         `json:"session_id"`
+}
+
+var validConversationIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$`)
+
+func extractChildConversationID(parsed agyOutputEnvelope) string {
+	if id := strings.TrimSpace(parsed.ConversationID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(parsed.SessionID)
+}
+
+func cleanupChildConversation(spec TaskSpec, parsed agyOutputEnvelope) {
+	if spec.KeepSession || strings.TrimSpace(os.Getenv(EnvKeepChildSessions)) == "1" {
+		return
+	}
+	convID := extractChildConversationID(parsed)
+	if !validConversationIDRe.MatchString(convID) {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(context.Background(), childSessionCleanupTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cleanCtx, AgyBinary(), "conversations", "clean", "-y", convID)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	_ = cmd.Run()
 }
 
 func isAgyEnvelope(env agyOutputEnvelope) bool {
@@ -2151,7 +2196,7 @@ func classifyHeadlessFailure(parsed agyOutputEnvelope) string {
 func isRetryableModelFailure(parts ...string) bool {
 	lower := strings.ToLower(strings.Join(parts, "\n"))
 	triggers := []string{
-		"quota", "rate limit", "rate_limit", "429", "resource_exhausted",
+		"quota", "rate limit", "rate_limit", "too many requests", "429", "resource_exhausted",
 		"overloaded", "503", "capacity", "model not available", "temporarily unavailable",
 	}
 	for _, t := range triggers {
@@ -2351,6 +2396,9 @@ func parseParallelSpecData(data []byte, cliDefaults ParallelDefaults) ([]TaskSpe
 		if specs[i].Timeout <= 0 && specs[i].TimeoutSec <= 0 {
 			specs[i].TimeoutSec = defaultTimeoutSec
 		}
+		if cliDefaults.KeepSession {
+			specs[i].KeepSession = true
+		}
 	}
 	return specs, nil
 }
@@ -2447,6 +2495,7 @@ func RunCLI(args []string) error {
 		timeoutSec := fs.Int("timeout", DefaultTimeoutSec, "timeout in seconds")
 		isolateScratch := fs.Bool("scratch", false, "provision an isolated git archive HEAD scratch directory for gentle-ai-verify")
 		keepScratch := fs.Bool("keep-scratch", false, "preserve auto-created verifier scratch directory after exit")
+		keepSession := fs.Bool("keep-session", false, "keep the temporary child agy conversation after exit")
 		var surfaces stringList
 		fs.Var(&surfaces, "surface", "allowed edit surface (repeatable; required for writers)")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
@@ -2473,8 +2522,11 @@ func RunCLI(args []string) error {
 			TimeoutSec:     *timeoutSec,
 			IsolateScratch: *isolateScratch,
 			KeepScratch:    *keepScratch,
+			KeepSession:    *keepSession,
 		}
-		res, runErr := RunTask(context.Background(), spec)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		res, runErr := RunTask(ctx, spec)
 		if pretty {
 			printAgentRun(res)
 		} else {
@@ -2489,6 +2541,7 @@ func RunCLI(args []string) error {
 		telemetryCwd := fs.String("telemetry-cwd", "", "default repo directory for telemetry when tasks omit telemetry_cwd")
 		timeoutSec := fs.Int("timeout", 0, "default timeout in seconds for tasks omitting timeout (default 600)")
 		maxConc := fs.Int("concurrency", 4, "max concurrent children")
+		keepSession := fs.Bool("keep-session", false, "keep temporary child agy conversations after exit")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
 		fs.Usage = func() {
 			out := fs.Output()
@@ -2514,6 +2567,7 @@ TaskSpec JSON schema (--spec):
     timeout_seconds  optional int >= 0 (default 600)
     scratch          optional bool (gentle-ai-verify only)
     keep_scratch     optional bool (preserve verifier scratch dir)
+    keep_session     optional bool (keep child agy conversation after exit)
 
   Example:
     {
@@ -2551,11 +2605,14 @@ TaskSpec JSON schema (--spec):
 			Cwd:          *cwd,
 			TelemetryCwd: *telemetryCwd,
 			TimeoutSec:   *timeoutSec,
+			KeepSession:  *keepSession,
 		})
 		if err != nil {
 			return err
 		}
-		results, runErr := RunParallel(context.Background(), specs, *maxConc)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		results, runErr := RunParallel(ctx, specs, *maxConc)
 		if pretty {
 			printAgentParallel(results)
 		} else {
