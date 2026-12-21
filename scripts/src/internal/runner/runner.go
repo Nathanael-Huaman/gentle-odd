@@ -1957,6 +1957,12 @@ func isNonSchemaDraftPrefix(segVal any, lastMap map[string]any, required []strin
 			return false
 		}
 	}
+	if evidenceVal, hasEv := segMap["evidence"]; hasEv && evidenceVal != nil {
+		ev, isSlice := evidenceVal.([]any)
+		if !isSlice || len(ev) != 0 {
+			return false
+		}
+	}
 	if len(required) == 1 && required[0] != "review_result" {
 		if lastInner, isObj := lastMap[required[0]].(map[string]any); isObj {
 			for k := range segMap {

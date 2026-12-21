@@ -3996,6 +3996,26 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 				raw:    `{"review_result":{"lens_results":[{"lens":"","findings":[],"evidence":["a.go:1"]}]}}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
 				schema: compactSchemaPath,
 			},
+			{
+				name:   "bare prefix with non-empty evidence (compact-v2 schema) + valid review-reliability result",
+				raw:    `{"findings":[],"evidence":["Inspected auth.go:10"]}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "bare prefix with non-empty evidence (empty schema) + valid review-reliability result",
+				raw:    `{"findings":[],"evidence":["Inspected auth.go:10"]}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+				schema: "",
+			},
+			{
+				name:   "bare prefix with non-slice string evidence (compact-v2 schema) + valid review-reliability result",
+				raw:    `{"findings":[],"evidence":"Inspected auth.go:10"}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "bare prefix with non-slice string evidence (empty schema) + valid review-reliability result",
+				raw:    `{"findings":[],"evidence":"Inspected auth.go:10"}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+				schema: "",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

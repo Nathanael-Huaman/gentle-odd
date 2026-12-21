@@ -499,9 +499,11 @@ func resolveEquivalentLensCandidates(candidates [][]byte) ([]byte, bool) {
 	return candidates[wrappedIdx], true
 }
 
-func isUnlabelledEmptyLensMap(val any) bool {
-	m, ok := val.(map[string]any)
-	if !ok || len(m) == 0 {
+func isUnlabelledEmptyLensFields(m map[string]any, requireFindings bool) bool {
+	if m == nil {
+		return false
+	}
+	if requireFindings && len(m) == 0 {
 		return false
 	}
 	for k := range m {
@@ -515,12 +517,12 @@ func isUnlabelledEmptyLensMap(val any) bool {
 			return false
 		}
 	}
-	rawFindings, hasFindings := m["findings"]
-	if !hasFindings {
-		return false
-	}
-	findings, ok := rawFindings.([]any)
-	if !ok || len(findings) != 0 {
+	if rawFindings, hasFindings := m["findings"]; hasFindings && rawFindings != nil {
+		findings, ok := rawFindings.([]any)
+		if !ok || len(findings) != 0 {
+			return false
+		}
+	} else if requireFindings {
 		return false
 	}
 	if rawEv, hasEv := m["evidence"]; hasEv && rawEv != nil {
@@ -532,15 +534,39 @@ func isUnlabelledEmptyLensMap(val any) bool {
 	return true
 }
 
-func isUnlabelledEmptyDraftStub(val any) bool {
-	if lr, ok := extractSingleLensResultValue(val); ok {
-		return isUnlabelledEmptyLensMap(lr)
+func isUnlabelledEmptyLensMap(val any) bool {
+	m, ok := val.(map[string]any)
+	if !ok {
+		return false
 	}
-	if m, ok := val.(map[string]any); ok && len(m) == 1 {
-		if rr, ok := m["review_result"].(map[string]any); ok && len(rr) == 1 {
-			if lrs, ok := rr["lens_results"].([]any); ok && len(lrs) == 0 {
-				return true
-			}
+	return isUnlabelledEmptyLensFields(m, true)
+}
+
+func isWrappedEmptyReviewResultDraft(m map[string]any) bool {
+	if len(m) != 1 {
+		return false
+	}
+	rr, ok := m["review_result"].(map[string]any)
+	if !ok || len(rr) != 1 {
+		return false
+	}
+	lrs, ok := rr["lens_results"].([]any)
+	if !ok || lrs == nil {
+		return false
+	}
+	for _, item := range lrs {
+		lr, ok := item.(map[string]any)
+		if !ok || !isUnlabelledEmptyLensFields(lr, false) {
+			return false
+		}
+	}
+	return true
+}
+
+func isUnlabelledEmptyDraftStub(val any) bool {
+	if m, ok := val.(map[string]any); ok {
+		if _, hasRR := m["review_result"]; hasRR {
+			return isWrappedEmptyReviewResultDraft(m)
 		}
 	}
 	return isUnlabelledEmptyLensMap(val)

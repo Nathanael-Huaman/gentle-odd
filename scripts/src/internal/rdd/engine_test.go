@@ -1699,6 +1699,25 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 				raw:          []byte(unlabelledBareStub + "\n" + unlabelledWrappedStub + "\n" + validWrapped),
 				wantFindings: 1,
 			},
+			{
+				name:         "wrapped empty object stub in lens_results before valid wrapped report",
+				raw:          []byte(`{"review_result":{"lens_results":[{}]}}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
+			{
+				name:         "wrapped empty lens string stub in lens_results before valid wrapped report",
+				raw:          []byte(`{"review_result":{"lens_results":[{"lens":""}]}}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
+			{
+				name: "wrapped empty evidence slice stub in lens_results before valid wrapped clean report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"evidence":[]}]}}` + "\n" + validWrappedClean),
+			},
+			{
+				name:         "wrapped multi-item empty lens_results draft before valid wrapped report",
+				raw:          []byte(`{"review_result":{"lens_results":[{},{"lens":"","findings":[]}]}}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1753,6 +1772,10 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 			{
 				name: "prefix labelled empty object before valid wrapped object",
 				raw:  []byte(labelledEmptyStub + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped multi-item lens_results with non-empty lens before valid wrapped object",
+				raw:  []byte(`{"review_result":{"lens_results":[{},{"lens":"review-risk"}]}}` + "\n" + validWrapped),
 			},
 		}
 		for _, tc := range cases {
