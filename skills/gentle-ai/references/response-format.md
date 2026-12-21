@@ -110,6 +110,15 @@ Next: review the diff and commit when ready, or run `gentle-odd profile show --p
 Risk: item 3 (shared `rules/AGENTS.md` contract and CLI command output paths updated)
 ```
 
+## Confirmation & Permission Prompts
+
+Whenever pausing for explicit user consent or permission (such as starting a review, approving a risky action, or choosing between options), write the prompt in **plain, everyday language** matching the user's latest message language:
+
+- **Explain what changed and why you are asking**: summarize the affected areas, rough size, and practical reason in ordinary words (e.g., "about 180 lines across sign-in and its tests; this touches security and shared behavior").
+- **Translate internal workflow jargon**: omit raw tool or protocol names (`rdd assess`, `review_due: true`, `tier: high_risk`, `review-*` lens IDs, `head_sha`, `base_ref`, `lineage_id`, `matched_risk_items`) unless the user explicitly asks for technical identifiers.
+- **Name checks as user-facing areas**: e.g., security and data safety, code clarity, reliability and edge cases, or error handling.
+- **Offer clear choices**: let the user decide naturally between proceeding, adjusting scope, or declining and continuing under normal checks.
+
 ## Terminal Readability Checklist
 
 - **Backtick highlighting**: wrap IDs (`T1`, `S1`), counts/deltas (`30 → 27`, `19,530` bytes), commands (`go vet`), paths, and status tokens in inline backticks so terminal themes highlight them automatically.

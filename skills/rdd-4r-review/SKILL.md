@@ -43,16 +43,22 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
    - `review_due: true` (`high_risk`) or user explicitly asked for review: proceed to Step 3.
 
 3. **Obtain explicit human consent**:
-   Use `ask_question` presenting:
-   - Candidate scope (`head_sha`, `base_ref`, `authored_lines`, `matched_risk_items`)
-   - Proposed 4R lenses from `{review-risk, review-readability, review-reliability, review-resilience}` and `lenses_reason`
-   - Choice to proceed with review or decline (continuing under ordinary repository policy).
+   Use `ask_question` written in **plain, everyday language matching the user's conversation language** (for example, clear natural Spanish when the user writes in Spanish, English when in English). Do **not** dump internal system jargon (`rdd assess`, `review_due: true`, `tier: high_risk`, raw `review-*` lens identifiers, `head_sha`, `base_ref`, `authored_lines`, or `matched_risk_items`) unless the user explicitly asks for technical identifiers. Present:
+   - **What changed and why a review is suggested**: a concise plain-language summary of the affected areas, rough size, and practical reason (e.g., touches security, shared behavior, or data handling).
+   - **What areas will be checked**: translate selected 4R lenses into everyday labels plus a short reason (security and data safety for `review-risk`, code clarity for `review-readability`, reliability and edge cases for `review-reliability`, error handling and recovery for `review-resilience`).
+   - **Clear user choices**: proceed with the review, adjust which areas to check, or decline and continue under ordinary repository checks.
 
 4. **Freeze candidate once**:
+   Write the full `--json` payload to a scratch file inside `$SCRATCH_DIR` (`mktemp -d`) and print only a compact 1-line summary to stdout (omitting `--base-ref` when reviewing against the default base):
    ```bash
-   gentle-odd rdd freeze --cwd <repo> --committed-only [--base-ref <ref>] --lenses <csv> --lenses-reason "<what you touched and how>" --json
+   gentle-odd rdd freeze --cwd "$REPO" --committed-only --base-ref "$BASE_REF" \
+     --lenses "$LENSES" --lenses-reason "$LENSES_REASON" --json > "$SCRATCH_DIR/freeze.json"
+   LINEAGE_ID="$(jq -er '.lineage_id | select(type == "string" and length > 0)' "$SCRATCH_DIR/freeze.json")"
+   jq -er \
+     '"FREEZE | " + .lineage_id + " | status=" + (.status // "unknown") + " | candidate=" + (.candidate_sha256 // "unknown") + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
+     "$SCRATCH_DIR/freeze.json"
    ```
-   Retain the returned `lineage_id` and `candidate_sha256`.
+   Retain `LINEAGE_ID` and `candidate_sha256` from `"$SCRATCH_DIR/freeze.json"`.
 
 5. **Dispatch selected 4R lenses in parallel (read-only)**:
    Read [references/4r-lenses.md](./references/4r-lenses.md) for each selected lens's exact rules and `compact-v2` JSON output contract.
@@ -71,9 +77,13 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
    - Base all findings strictly on frozen candidate files. Remain read-only and never attempt shell execution: `run_command` is not available to `review-*` lenses.
 
 6. **Record & validate each lens output**:
-   Save each lens's raw JSON output to a scratch file in `mktemp -d` and run:
+   Save each lens's raw JSON output to a scratch file in `$SCRATCH_DIR` (`mktemp -d`), redirect the full `--json` response from `record-lens` to `"$SCRATCH_DIR/record-${lens}.json"`, and print only a compact 1-line summary to stdout so 50 KB+ JSON payloads never flood conversation context or `<SYSTEM_MESSAGE>` logs:
    ```bash
-   gentle-odd rdd record-lens --cwd <repo> --lineage <lineage_id> --lens <lens> --input <lens-output.json> --json
+   gentle-odd rdd record-lens --cwd "$REPO" --lineage "$LINEAGE_ID" --lens "$lens" \
+     --input "$SCRATCH_DIR/${lens}.json" --json > "$SCRATCH_DIR/record-${lens}.json"
+   jq -er --arg lens "$lens" \
+     '"RECORD | " + (.lineage_id // "unknown") + " | " + $lens + " | status=" + (.status // "unknown") + " | findings=" + (((.recorded_lenses[$lens].findings // []) | length) | tostring) + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
+     "$SCRATCH_DIR/record-${lens}.json"
    ```
    - `approved`: proceed to Step 7.
    - `correction_required` (candidate-caused `BLOCKER`/`CRITICAL`): perform at most **one** bounded correction addressing only corroborated findings, commit/update candidate, freeze a new candidate, and re-verify affected lenses.
@@ -100,9 +110,12 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
    - On the `native` backend all three fail closed with a diagnostic naming the backend — native receipts have no gentle-ai maintenance authority to route to.
 
 7. **Acknowledge approved lineage**:
-   After reporting results and confirming with the user, burn terminal authority and advance the reviewed boundary:
+   After reporting results and confirming with the user in plain, everyday language (no raw internal jargon unless requested), burn terminal authority and advance the reviewed boundary. Redirect the full `--json` payload to `"$SCRATCH_DIR/ack.json"` and print only a compact 1-line summary:
    ```bash
-   gentle-odd rdd ack --cwd <repo> --lineage <lineage_id> --json
+   gentle-odd rdd ack --cwd "$REPO" --lineage "$LINEAGE_ID" --json > "$SCRATCH_DIR/ack.json"
+   jq -er \
+     '"ACK | " + (.lineage_id // "unknown") + " | status=" + (.status // "unknown") + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
+     "$SCRATCH_DIR/ack.json"
    ```
    Clean up external scratch files. Never run delivery commands (`git push`, PR creation) without separate explicit user authorization.
 
@@ -114,7 +127,7 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
 
 1. **Plan chronological slices**: Identify commit boundaries `base_ref = C0 < C1 < C2 ... <= HEAD` on the feature branch so each range `C(i-1)..Ci` forms a cohesive, self-contained work unit.
 2. **Checkout a unique temporary slice branch**: Record the original branch or detached HEAD commit (`ORIG_REF="$(git -C "$REPO" symbolic-ref --quiet --short HEAD || git -C "$REPO" rev-parse HEAD)"`) before switching branches. For each slice `i` at commit `Ci`, derive a collision-proof branch name (`SLICE_BRANCH="rdd-slice-$(git rev-parse --short <Ci>)-<i>"`; if re-slicing the same commit/index, add a unique run suffix such as `-$(date +%s)` or clean up the stale branch first) instead of a static `rdd-slice-<i>`. Create it with `git checkout -b "$SLICE_BRANCH" <Ci>` and run `gentle-odd rdd assess` / `gentle-odd rdd freeze --cwd <repo> --committed-only --base-ref <C(i-1)> ... --json` (passing `BypassSandbox: true` on the first call when supported under `gentle-ai`).
-3. **Run lenses cleanly with `--json`**: Invoke `gentle-odd agent run-parallel --spec <spec.json> --cwd <repo> --json` (both a top-level JSON array `[...]` and a `{cwd, timeoutSeconds, tasks}` object spec are accepted; pass `BypassSandbox: true` on the first call when supported), write each lens's structured `compact-v2` JSON payload to its own `mktemp -d` file, and validate non-empty JSON before calling `gentle-odd rdd record-lens --input <file>`. **Never** run unguarded pipes (`| tail`, `| head`, or `| gentle-odd rdd record-lens`) without `set -euo pipefail`: a zero exit from `tail`/`head` masks a failed `record-lens` call and risks advancing slices with unrecorded lenses.
+3. **Run lenses cleanly with redirected `--json` and 1-line summaries**: Invoke `gentle-odd agent run-parallel --spec <spec.json> --cwd <repo> --json` (both a top-level JSON array `[...]` and a `{cwd, timeoutSeconds, tasks}` object spec are accepted; pass `BypassSandbox: true` on the first call when supported), write each lens's structured `compact-v2` JSON payload to its own `mktemp -d` file, and validate non-empty JSON before calling `gentle-odd rdd record-lens --input <file>`. Redirect every `rdd freeze`, `rdd record-lens`, and `rdd ack` `--json` payload to a file inside `$SCRATCH_DIR` and print only a compact 1-line summary per slice/lens to stdout so 50 KB+ JSON dumps never flood conversation context or `<SYSTEM_MESSAGE>` logs. **Never** run unguarded pipes (`| tail`, `| head`, or `| gentle-odd rdd record-lens`) without `set -euo pipefail`: a zero exit from `tail`/`head` masks a failed `record-lens` call and risks advancing slices with unrecorded lenses.
 
    ```bash
    set -euo pipefail
@@ -160,6 +173,14 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
    git -C "$REPO" checkout -b "$SLICE_BRANCH" "$SLICE_COMMIT"
    CREATED_SLICE_BRANCH=1
 
+   # Freeze once per slice; keep full JSON in scratch and emit a 1-line summary.
+   gentle-odd rdd freeze --cwd "$REPO" --committed-only --base-ref "$BASE_REF" \
+     --lenses "$LENSES" --lenses-reason "$LENSES_REASON" --json > "$SCRATCH_DIR/freeze.json"
+   LINEAGE_ID="$(jq -er '.lineage_id | select(type == "string" and length > 0)' "$SCRATCH_DIR/freeze.json")"
+   jq -er --arg slice "$SLICE_INDEX" \
+     '"SLICE " + $slice + " | " + .lineage_id + " | freeze | status=" + (.status // "unknown") + " | lenses=" + ((.lenses // []) | join(",")) + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
+     "$SCRATCH_DIR/freeze.json"
+
    # <spec.json> accepts either a JSON array [...] or {cwd, timeoutSeconds, tasks}.
    gentle-odd agent run-parallel --spec "$SCRATCH_DIR/spec.json" --cwd "$REPO" --json > "$SCRATCH_DIR/parallel.json"
 
@@ -168,8 +189,19 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
        "$SCRATCH_DIR/parallel.json" > "$SCRATCH_DIR/${lens}.json"
      jq -e '.review_result.lens_results[0]' "$SCRATCH_DIR/${lens}.json" > /dev/null
      gentle-odd rdd record-lens --cwd "$REPO" --lineage "$LINEAGE_ID" --lens "$lens" \
-       --input "$SCRATCH_DIR/${lens}.json" --json
+       --input "$SCRATCH_DIR/${lens}.json" --json > "$SCRATCH_DIR/record-${lens}.json"
+     jq -er --arg slice "$SLICE_INDEX" --arg lens "$lens" \
+       '"SLICE " + $slice + " | " + (.lineage_id // "unknown") + " | " + $lens + " | status=" + (.status // "unknown") + " | findings=" + (((.recorded_lenses[$lens].findings // []) | length) | tostring) + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
+       "$SCRATCH_DIR/record-${lens}.json"
    done
+
+   # Run ack only after explicit user confirmation (set ACK_AFTER_CONFIRM=1).
+   if [ "${ACK_AFTER_CONFIRM:-0}" -eq 1 ]; then
+     gentle-odd rdd ack --cwd "$REPO" --lineage "$LINEAGE_ID" --json > "$SCRATCH_DIR/ack.json"
+     jq -er --arg slice "$SLICE_INDEX" \
+       '"SLICE " + $slice + " | " + (.lineage_id // "unknown") + " | ack | status=" + (.status // "unknown") + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
+       "$SCRATCH_DIR/ack.json"
+   fi
    ```
-4. **Record and acknowledge per slice**: Run `gentle-odd rdd record-lens` for each lens and `gentle-odd rdd ack --cwd <repo> --lineage <lineage_id> --json` (after user confirmation) before advancing to slice `i + 1`.
+4. **Record and acknowledge per slice**: Run `gentle-odd rdd record-lens` for each lens and `gentle-odd rdd ack --cwd "$REPO" --lineage "$LINEAGE_ID" --json > "$SCRATCH_DIR/ack.json"` (after user confirmation in plain language) before advancing to slice `i + 1`, printing only the compact 1-line summary per step.
 5. **Clean up and verify no temporary slice branches remain**: Once the final slice reaching `HEAD` is acknowledged (or after an interrupted run), return to `"$ORIG_REF"`, delete every temporary `rdd-slice-*` branch with `git branch -D <branch>`, remove external scratch files, and verify `git branch --list "rdd-slice-*"` returns empty output so stale branches never collide or remain orphaned.
