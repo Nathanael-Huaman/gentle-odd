@@ -74,6 +74,17 @@ Every lens runs strictly read-only once against the frozen candidate diff and re
 - Allowed `severity`: `BLOCKER | CRITICAL | WARNING | SUGGESTION` (never empty `""`; only candidate-caused `BLOCKER`/`CRITICAL` require correction).
 - Allowed `evidence_class`: `deterministic | inferential | insufficient`.
 - Allowed `causal_disposition`: `introduced | behavior-activated | worsened | pre-existing | base-only | unknown`.
-- Allowed `proof_refs` format: `<repo-relative-path>:<line[-end]>`; for newly created files it may instead be `candidate-created-path:<repo-relative-path>:<line[-end]>`. NEVER include prose, spaces within an entry, or paths outside the frozen candidate (no `changed-hunk:`/`differential-test:`/`before-after:` prefixes).
 - Clean result: `"findings": []` and a **non-empty** `"evidence"` array naming the exact files/lines reviewed.
 - Machine-enforceable JSON Schema path for `gentle-odd agent run-parallel` (`"json_schema"`): [compact-v2.schema.json](./compact-v2.schema.json).
+
+### `gentle-ai` admission format
+
+- `location` MUST be a single frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>` with integer line numbers only.
+- Every `proof_refs` entry MUST be an exact frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>`; for newly created files it may instead be `candidate-created-path:<path/to/file>:<line[-end]>`.
+- Forbidden in `location` and every `proof_refs` entry (triggers `proof_path_out_of_scope`):
+  - NO leading `./` (e.g. `./apps/web/foo.ts:12` is INVALID; use `apps/web/foo.ts:12`).
+  - NO absolute filesystem paths (e.g. `/Users/.../foo.ts:12` is INVALID).
+  - NO backticks, parenthetical explanations, spaces, or prose inside `location` or any `proof_refs` string.
+  - NO comma-separated multi-ranges (e.g. `foo.ts:10-20,30-40` is INVALID; split into separate `proof_refs` entries).
+  - NO paths outside the frozen repository candidate and no non-canonical prefixes (e.g. `changed-hunk:`, `differential-test:`, `before-after:`).
+- Base all findings strictly on frozen candidate files. Remain read-only and never attempt shell execution: `run_command` is not available to `review-*` lenses.

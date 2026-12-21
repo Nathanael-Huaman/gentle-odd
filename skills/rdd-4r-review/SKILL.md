@@ -60,9 +60,15 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
    - **Fallback (native tier routing only if `gentle-odd agent run-parallel` is unavailable or declined)**: launch parallel `invoke_subagent` calls using `review-risk`, `review-readability`, `review-reliability`, `review-resilience` and state the fallback explicitly.
 
    **`gentle-ai` admission format for every lens**:
-   - `location` MUST be a single `<repo-relative-path>:<line>` or `<repo-relative-path>:<start>-<end>` with integer line numbers only. NEVER use comma-separated multi-ranges (such as `auth.js:146-157,216-223`), prose, or paths outside the frozen candidate.
-   - Every `proof_refs` entry MUST be `<repo-relative-path>:<line>` or `<repo-relative-path>:<start>-<end>`; for newly created files it may instead be `candidate-created-path:<repo-relative-path>:<line[-end]>`. NEVER include prose, spaces within an entry, or paths outside the frozen repository candidate.
-   - Base all findings strictly on frozen candidate files. Lenses are read-only and must never attempt shell execution: `run_command` is not available to `review-*` lenses.
+   - `location` MUST be a single frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>` with integer line numbers only.
+   - Every `proof_refs` entry MUST be an exact frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>`; for newly created files it may instead be `candidate-created-path:<path/to/file>:<line[-end]>`.
+   - Forbidden in `location` and every `proof_refs` entry (triggers `proof_path_out_of_scope`):
+     - NO leading `./` (e.g. `./apps/web/foo.ts:12` is INVALID; use `apps/web/foo.ts:12`).
+     - NO absolute filesystem paths (e.g. `/Users/.../foo.ts:12` is INVALID).
+     - NO backticks, parenthetical explanations, spaces, or prose inside `location` or any `proof_refs` string.
+     - NO comma-separated multi-ranges (e.g. `foo.ts:10-20,30-40` is INVALID; split into separate `proof_refs` entries).
+     - NO paths outside the frozen repository candidate and no non-canonical prefixes (e.g. `changed-hunk:`, `differential-test:`, `before-after:`).
+   - Base all findings strictly on frozen candidate files. Remain read-only and never attempt shell execution: `run_command` is not available to `review-*` lenses.
 
 6. **Record & validate each lens output**:
    Save each lens's raw JSON output to a scratch file in `mktemp -d` and run:
@@ -102,17 +108,42 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
 
 ## Handling `lens_context_budget_exceeded` (Multi-Slice RDD)
 
-When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exceeded` (or an oversized candidate exceeds a lens context budget), split the review into chronological commit-range slices (~400 authored changed lines per slice, aligned with `chained-pr`) instead of trimming code, tests, or comments:
+When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exceeded` (or an oversized candidate exceeds a lens context budget), split the review into chronological commit-range slices (~400 authored changed lines per slice, aligned with `chained-pr`) instead of trimming code, tests, or comments.
+
+> **Proactive early slicing**: When a feature branch accumulates multiple commits exceeding ~400 authored changed lines, slice and freeze chronologically early instead of waiting for `lens_context_budget_exceeded`.
 
 1. **Plan chronological slices**: Identify commit boundaries `base_ref = C0 < C1 < C2 ... <= HEAD` on the feature branch so each range `C(i-1)..Ci` forms a cohesive, self-contained work unit.
-2. **Checkout a temporary slice branch**: For each slice `i`, create a temporary branch at `Ci` (`git checkout -b rdd-slice-<i> <Ci>`) and run `gentle-odd rdd assess` / `gentle-odd rdd freeze --cwd <repo> --committed-only --base-ref <C(i-1)> ... --json` (passing `BypassSandbox: true` on the first call when supported under `gentle-ai`).
+2. **Checkout a unique temporary slice branch**: Record the original branch (`ORIG_BRANCH="$(git rev-parse --abbrev-ref HEAD)"`) before switching branches. For each slice `i` at commit `Ci`, derive a collision-proof branch name (`SLICE_BRANCH="rdd-slice-$(git rev-parse --short <Ci>)-<i>"`; if re-slicing the same commit/index, add a unique run suffix such as `-$(date +%s)` or clean up the stale branch first) instead of a static `rdd-slice-<i>`. Create it with `git checkout -b "$SLICE_BRANCH" <Ci>` and run `gentle-odd rdd assess` / `gentle-odd rdd freeze --cwd <repo> --committed-only --base-ref <C(i-1)> ... --json` (passing `BypassSandbox: true` on the first call when supported under `gentle-ai`).
 3. **Run lenses cleanly with `--json`**: Invoke `gentle-odd agent run-parallel --spec <spec.json> --cwd <repo> --json` (both a top-level JSON array `[...]` and a `{cwd, timeoutSeconds, tasks}` object spec are accepted; pass `BypassSandbox: true` on the first call when supported), write each lens's structured `compact-v2` JSON payload to its own `mktemp -d` file, and validate non-empty JSON before calling `gentle-odd rdd record-lens --input <file>`. **Never** run unguarded pipes (`| tail`, `| head`, or `| gentle-odd rdd record-lens`) without `set -euo pipefail`: a zero exit from `tail`/`head` masks a failed `record-lens` call and risks advancing slices with unrecorded lenses.
 
    ```bash
    set -euo pipefail
 
+   REPO="${REPO:-$(pwd)}"
+   ORIG_BRANCH="$(git -C "$REPO" rev-parse --abbrev-ref HEAD)"
+   SLICE_BRANCH="rdd-slice-$(git -C "$REPO" rev-parse --short "$SLICE_COMMIT")-${SLICE_INDEX}"
+   CREATED_SLICE_BRANCH=0
    SCRATCH_DIR="$(mktemp -d)"
-   trap 'rc=$?; if [ "$rc" -eq 0 ]; then rm -rf "$SCRATCH_DIR"; else echo "Preserved RDD scratch for retry: $SCRATCH_DIR" >&2; fi' EXIT
+
+   cleanup() {
+     rc=$?
+     # Always return to the original branch before deleting the temporary slice branch.
+     if [ "$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" != "$ORIG_BRANCH" ]; then
+       git -C "$REPO" checkout "$ORIG_BRANCH" >/dev/null 2>&1 || true
+     fi
+     if [ "$CREATED_SLICE_BRANCH" -eq 1 ] && git -C "$REPO" show-ref --verify --quiet "refs/heads/${SLICE_BRANCH}"; then
+       git -C "$REPO" branch -D "$SLICE_BRANCH" >/dev/null 2>&1 || true
+     fi
+     if [ "$rc" -eq 0 ]; then
+       rm -rf "$SCRATCH_DIR"
+     else
+       echo "Preserved RDD scratch for retry: $SCRATCH_DIR" >&2
+     fi
+   }
+   trap cleanup EXIT
+
+   git -C "$REPO" checkout -b "$SLICE_BRANCH" "$SLICE_COMMIT"
+   CREATED_SLICE_BRANCH=1
 
    # <spec.json> accepts either a JSON array [...] or {cwd, timeoutSeconds, tasks}.
    gentle-odd agent run-parallel --spec "$SCRATCH_DIR/spec.json" --cwd "$REPO" --json > "$SCRATCH_DIR/parallel.json"
@@ -126,4 +157,4 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
    done
    ```
 4. **Record and acknowledge per slice**: Run `gentle-odd rdd record-lens` for each lens and `gentle-odd rdd ack --cwd <repo> --lineage <lineage_id> --json` (after user confirmation) before advancing to slice `i + 1`.
-5. **Clean up temporary slice branches**: Once the final slice reaching `HEAD` is acknowledged, switch back to the original feature branch, delete all temporary slice branches (`git branch -d rdd-slice-<i>`), and remove external scratch files.
+5. **Clean up and verify no temporary slice branches remain**: Once the final slice reaching `HEAD` is acknowledged (or after an interrupted run), return to `"$ORIG_BRANCH"`, delete every temporary `rdd-slice-*` branch with `git branch -D <branch>`, remove external scratch files, and verify `git branch --list "rdd-slice-*"` returns empty output so stale branches never collide or remain orphaned.
