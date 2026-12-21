@@ -481,7 +481,7 @@ func resolveEquivalentLensCandidates(candidates [][]byte) ([]byte, bool) {
 	wrappedIdx := -1
 	var wrappedLR map[string]any
 	for i := len(vals) - 1; i >= 0; i-- {
-		if lr, ok := extractSingleLensResultValue(vals[i]); ok {
+		if lr, ok := extractSingleLensResultValue(vals[i]); ok && isCompleteLensMap(lr) {
 			wrappedIdx = i
 			wrappedLR = lr
 			break

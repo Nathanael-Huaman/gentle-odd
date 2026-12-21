@@ -1718,6 +1718,19 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 				raw:          []byte(`{"review_result":{"lens_results":[{},{"lens":"","findings":[]}]}}` + "\n" + validWrapped),
 				wantFindings: 1,
 			},
+			{
+				name: "wrapped empty lens_results slice before valid wrapped clean report",
+				raw:  []byte(`{"review_result":{"lens_results":[]}}` + "\n" + validWrappedClean),
+			},
+			{
+				name:         "bare null-field stub before valid wrapped report",
+				raw:          []byte(`{"lens":null,"findings":[],"evidence":null}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
+			{
+				name: "wrapped null-field stub before valid wrapped clean report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"lens":null,"findings":[],"evidence":null}]}}` + "\n" + validWrappedClean),
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1776,6 +1789,14 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 			{
 				name: "wrapped multi-item lens_results with non-empty lens before valid wrapped object",
 				raw:  []byte(`{"review_result":{"lens_results":[{},{"lens":"review-risk"}]}}` + "\n" + validWrapped),
+			},
+			{
+				name: "incomplete trailing object with empty evidence after empty lens_results",
+				raw:  []byte(`{"review_result":{"lens_results":[]}}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":[]}]}}`),
+			},
+			{
+				name: "incomplete trailing object with missing evidence after bare stub",
+				raw:  []byte(`{"findings":[]}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[]}]}}`),
 			},
 		}
 		for _, tc := range cases {

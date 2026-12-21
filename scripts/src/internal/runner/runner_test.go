@@ -3836,8 +3836,8 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 				want:   compactV2,
 			},
 			{
-				name:   "raw multi-line notes draft prefix + valid review_result",
-				raw:    "{\"notes\":\"draft\"}\n" + compactV2,
+				name:   "bare null-field lens/findings stub prefix + valid review_result",
+				raw:    "{\"lens\":null,\"findings\":null}\n" + compactV2,
 				schema: compactSchemaPath,
 				want:   compactV2,
 			},
@@ -3858,12 +3858,6 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 				raw:    "{}\n{\"status\":\"ok\",\"summary\":\"done\"}",
 				schema: `{"type":"object","required":["status"]}`,
 				want:   `{"status":"ok","summary":"done"}`,
-			},
-			{
-				name:   "raw multi-line empty findings draft prefix + valid status schema object",
-				raw:    "{\"findings\":[]}\n{\"status\":\"ok\"}",
-				schema: `{"type":"object","required":["status"]}`,
-				want:   `{"status":"ok"}`,
 			},
 			{
 				name:   "wrapped empty lens_results entry with empty lens and findings + valid review-reliability result",
@@ -4015,6 +4009,76 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 				name:   "bare prefix with non-slice string evidence (empty schema) + valid review-reliability result",
 				raw:    `{"findings":[],"evidence":"Inspected auth.go:10"}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
 				schema: "",
+			},
+			{
+				name:   "raw multi-line notes draft prefix + valid review_result rejected (strict allowlist)",
+				raw:    "{\"notes\":\"draft\"}\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "raw multi-line empty findings draft prefix + valid status schema object rejected (reserved review key)",
+				raw:    "{\"findings\":[]}\n{\"status\":\"ok\"}",
+				schema: `{"type":"object","required":["status"]}`,
+			},
+			{
+				name:   "unwrapped lens_results prefix + clean wrapped review_result",
+				raw:    `{"lens_results":[{"lens":"review-risk","findings":[{"id":"R1-001"}]}]}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "inspection prefix with empty findings/evidence + clean wrapped review_result",
+				raw:    `{"inspection":{"paths":["auth.go"],"status":"completed"},"findings":[],"evidence":[]}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "malformed review_result string with empty schema + valid wrapped review_result",
+				raw:    `{"review_result":"bad"}` + "\n" + compactV2,
+				schema: "",
+			},
+			{
+				name:   "multi-key schema partial conflict",
+				raw:    `{"a":1}` + "\n" + `{"a":1,"b":2}`,
+				schema: `{"type":"object","required":["a","b"]}`,
+			},
+			{
+				name:   "multi-key schema nested map conflict",
+				raw:    `{"sub":1}` + "\n" + `{"a":{"sub":1},"b":2}`,
+				schema: `{"type":"object","required":["a","b"]}`,
+			},
+			{
+				name:   "incomplete trailing review_result with empty evidence after empty object",
+				raw:    `{}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":[]}]}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "incomplete trailing review_result with missing evidence after bare stub",
+				raw:    `{"findings":[]}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[]}]}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "incomplete trailing review_result with extra wrapper key",
+				raw:    `{}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["auth.go:1"]}]},"extra":true}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "incomplete trailing review_result with extra review_result key",
+				raw:    `{}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["auth.go:1"]}],"extra":true}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "incomplete trailing review_result with extra lens_results item key",
+				raw:    `{}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["auth.go:1"],"extra":true}]}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "bare extra-key stub + valid wrapped review_result",
+				raw:    `{"findings":[],"notes":"x"}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "trailing wrapped empty stub after valid review_result",
+				raw:    compactV2 + "\n" + `{"review_result":{"lens_results":[]}}`,
+				schema: compactSchemaPath,
 			},
 		}
 		for _, tc := range cases {

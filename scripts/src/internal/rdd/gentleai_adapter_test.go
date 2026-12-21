@@ -1927,6 +1927,87 @@ exit 1
 			}
 		}
 	})
+
+	t.Run("enrichCaptureResultError preserves wrapping and narrows matching", func(t *testing.T) {
+		lr := LensResult{
+			Lens: "review-risk",
+			Findings: []LensFinding{
+				{ID: "R1-001", Location: "src/a.go:1", ProofRefs: []string{"src/a.go:1"}},
+				{ID: "R1-002", Location: "src/b.go:2", ProofRefs: []string{"src/b.go:2"}},
+				{ID: "R1-003", Location: "src/c.go:3", ProofRefs: []string{"src/c.go:3"}},
+			},
+		}
+
+		// errors.Is / errors.Unwrap preserved
+		baseErr := errors.New(`admission_diagnostic={"code":"proof_path_out_of_scope","finding_id":"R1-001"}`)
+		enriched := enrichCaptureResultError(baseErr, lr)
+		if !errors.Is(enriched, baseErr) {
+			t.Errorf("expected errors.Is(enriched, baseErr) to be true, got %v", enriched)
+		}
+		if unwrapped := errors.Unwrap(enriched); unwrapped != baseErr {
+			t.Errorf("expected errors.Unwrap(enriched) == baseErr, got %v", unwrapped)
+		}
+
+		// Non-matching error pass-through (including target_out_of_scope and workspace_out_of_scope)
+		for _, rawMsg := range []string{
+			"target_out_of_scope: ref moved",
+			"workspace_out_of_scope: dirty file outside repo",
+			"some unrelated capture error",
+		} {
+			orig := errors.New(rawMsg)
+			got := enrichCaptureResultError(orig, lr)
+			if got != orig {
+				t.Errorf("non-matching error %q should pass through untouched, got %v", rawMsg, got)
+			}
+		}
+
+		// Matches "reviewer artifact admission out_of_scope"
+		admErr := errors.New("reviewer artifact admission out_of_scope: bad path")
+		admGot := enrichCaptureResultError(admErr, lr)
+		if !errors.Is(admGot, admErr) || !strings.Contains(admGot.Error(), "<repo-relative-path>:<line[-end]>") {
+			t.Errorf("expected reviewer artifact admission out_of_scope to be enriched, got %v", admGot)
+		}
+
+		// Multiple unique finding_id matches (order preserved, deduplicated)
+		multiErr := errors.New(`proof_path_out_of_scope: [{"finding_id":"R1-003"},{"finding_id":"R1-001"},{"finding_id":"R1-003"}]`)
+		multiGot := enrichCaptureResultError(multiErr, lr)
+		msg := multiGot.Error()
+		idx3 := strings.Index(msg, "id=R1-003")
+		idx1 := strings.Index(msg, "id=R1-001")
+		if idx3 == -1 || idx1 == -1 {
+			t.Fatalf("expected both R1-003 and R1-001 in error:\n%s", msg)
+		}
+		if idx3 > idx1 {
+			t.Errorf("expected R1-003 before R1-001 (error order preserved):\n%s", msg)
+		}
+		if strings.Count(msg, "id=R1-003") != 1 {
+			t.Errorf("expected duplicate finding_id R1-003 deduplicated:\n%s", msg)
+		}
+		if strings.Contains(msg, "id=R1-002") {
+			t.Errorf("expected non-offending finding R1-002 omitted:\n%s", msg)
+		}
+
+		// finding_id mismatch fallback to all findings
+		mismatchErr := errors.New(`proof_path_out_of_scope: {"finding_id":"R1-999"}`)
+		mismatchGot := enrichCaptureResultError(mismatchErr, lr)
+		for _, wantID := range []string{"id=R1-001", "id=R1-002", "id=R1-003"} {
+			if !strings.Contains(mismatchGot.Error(), wantID) {
+				t.Errorf("mismatch fallback missing %s:\n%s", wantID, mismatchGot.Error())
+			}
+		}
+
+		// Empty lr.Findings still appends formatHint
+		emptyGot := enrichCaptureResultError(baseErr, LensResult{Lens: "review-risk"})
+		if !errors.Is(emptyGot, baseErr) {
+			t.Errorf("expected errors.Is on empty findings error")
+		}
+		if !strings.Contains(emptyGot.Error(), "<repo-relative-path>:<line[-end]>") {
+			t.Errorf("expected format hint on empty findings error:\n%s", emptyGot.Error())
+		}
+		if strings.Contains(emptyGot.Error(), "submitted finding(s):") {
+			t.Errorf("unexpected submitted finding(s) label for empty findings:\n%s", emptyGot.Error())
+		}
+	})
 }
 
 func TestGentleAIFreezeLensContextBudgetExceededHint(t *testing.T) {

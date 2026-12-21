@@ -113,31 +113,46 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
 > **Proactive early slicing**: When a feature branch accumulates multiple commits exceeding ~400 authored changed lines, slice and freeze chronologically early instead of waiting for `lens_context_budget_exceeded`.
 
 1. **Plan chronological slices**: Identify commit boundaries `base_ref = C0 < C1 < C2 ... <= HEAD` on the feature branch so each range `C(i-1)..Ci` forms a cohesive, self-contained work unit.
-2. **Checkout a unique temporary slice branch**: Record the original branch (`ORIG_BRANCH="$(git rev-parse --abbrev-ref HEAD)"`) before switching branches. For each slice `i` at commit `Ci`, derive a collision-proof branch name (`SLICE_BRANCH="rdd-slice-$(git rev-parse --short <Ci>)-<i>"`; if re-slicing the same commit/index, add a unique run suffix such as `-$(date +%s)` or clean up the stale branch first) instead of a static `rdd-slice-<i>`. Create it with `git checkout -b "$SLICE_BRANCH" <Ci>` and run `gentle-odd rdd assess` / `gentle-odd rdd freeze --cwd <repo> --committed-only --base-ref <C(i-1)> ... --json` (passing `BypassSandbox: true` on the first call when supported under `gentle-ai`).
+2. **Checkout a unique temporary slice branch**: Record the original branch or detached HEAD commit (`ORIG_REF="$(git -C "$REPO" symbolic-ref --quiet --short HEAD || git -C "$REPO" rev-parse HEAD)"`) before switching branches. For each slice `i` at commit `Ci`, derive a collision-proof branch name (`SLICE_BRANCH="rdd-slice-$(git rev-parse --short <Ci>)-<i>"`; if re-slicing the same commit/index, add a unique run suffix such as `-$(date +%s)` or clean up the stale branch first) instead of a static `rdd-slice-<i>`. Create it with `git checkout -b "$SLICE_BRANCH" <Ci>` and run `gentle-odd rdd assess` / `gentle-odd rdd freeze --cwd <repo> --committed-only --base-ref <C(i-1)> ... --json` (passing `BypassSandbox: true` on the first call when supported under `gentle-ai`).
 3. **Run lenses cleanly with `--json`**: Invoke `gentle-odd agent run-parallel --spec <spec.json> --cwd <repo> --json` (both a top-level JSON array `[...]` and a `{cwd, timeoutSeconds, tasks}` object spec are accepted; pass `BypassSandbox: true` on the first call when supported), write each lens's structured `compact-v2` JSON payload to its own `mktemp -d` file, and validate non-empty JSON before calling `gentle-odd rdd record-lens --input <file>`. **Never** run unguarded pipes (`| tail`, `| head`, or `| gentle-odd rdd record-lens`) without `set -euo pipefail`: a zero exit from `tail`/`head` masks a failed `record-lens` call and risks advancing slices with unrecorded lenses.
 
    ```bash
    set -euo pipefail
 
    REPO="${REPO:-$(pwd)}"
-   ORIG_BRANCH="$(git -C "$REPO" rev-parse --abbrev-ref HEAD)"
+   ORIG_REF="$(git -C "$REPO" symbolic-ref --quiet --short HEAD || git -C "$REPO" rev-parse HEAD)"
    SLICE_BRANCH="rdd-slice-$(git -C "$REPO" rev-parse --short "$SLICE_COMMIT")-${SLICE_INDEX}"
    CREATED_SLICE_BRANCH=0
    SCRATCH_DIR="$(mktemp -d)"
 
    cleanup() {
      rc=$?
-     # Always return to the original branch before deleting the temporary slice branch.
-     if [ "$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" != "$ORIG_BRANCH" ]; then
-       git -C "$REPO" checkout "$ORIG_BRANCH" >/dev/null 2>&1 || true
+     cleanup_rc=0
+     # Always return to the original branch or detached HEAD commit before deleting the temporary slice branch.
+     current_ref="$(git -C "$REPO" symbolic-ref --quiet --short HEAD || git -C "$REPO" rev-parse HEAD || true)"
+     if [ "$current_ref" != "$ORIG_REF" ]; then
+       if ! git -C "$REPO" checkout "$ORIG_REF"; then
+         echo "ERROR: failed to restore original ref '$ORIG_REF'" >&2
+         cleanup_rc=1
+       fi
      fi
      if [ "$CREATED_SLICE_BRANCH" -eq 1 ] && git -C "$REPO" show-ref --verify --quiet "refs/heads/${SLICE_BRANCH}"; then
-       git -C "$REPO" branch -D "$SLICE_BRANCH" >/dev/null 2>&1 || true
+       current_branch="$(git -C "$REPO" symbolic-ref --quiet --short HEAD || true)"
+       if [ "$current_branch" = "$SLICE_BRANCH" ]; then
+         echo "ERROR: skipping deletion of slice branch '$SLICE_BRANCH' because HEAD is still on it" >&2
+         cleanup_rc=1
+       elif ! git -C "$REPO" branch -D "$SLICE_BRANCH"; then
+         echo "ERROR: failed to delete temporary slice branch '$SLICE_BRANCH'" >&2
+         cleanup_rc=1
+       fi
      fi
-     if [ "$rc" -eq 0 ]; then
+     if [ "$rc" -eq 0 ] && [ "$cleanup_rc" -eq 0 ]; then
        rm -rf "$SCRATCH_DIR"
      else
        echo "Preserved RDD scratch for retry: $SCRATCH_DIR" >&2
+     fi
+     if [ "$rc" -eq 0 ] && [ "$cleanup_rc" -ne 0 ]; then
+       exit "$cleanup_rc"
      fi
    }
    trap cleanup EXIT
@@ -157,4 +172,4 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
    done
    ```
 4. **Record and acknowledge per slice**: Run `gentle-odd rdd record-lens` for each lens and `gentle-odd rdd ack --cwd <repo> --lineage <lineage_id> --json` (after user confirmation) before advancing to slice `i + 1`.
-5. **Clean up and verify no temporary slice branches remain**: Once the final slice reaching `HEAD` is acknowledged (or after an interrupted run), return to `"$ORIG_BRANCH"`, delete every temporary `rdd-slice-*` branch with `git branch -D <branch>`, remove external scratch files, and verify `git branch --list "rdd-slice-*"` returns empty output so stale branches never collide or remain orphaned.
+5. **Clean up and verify no temporary slice branches remain**: Once the final slice reaching `HEAD` is acknowledged (or after an interrupted run), return to `"$ORIG_REF"`, delete every temporary `rdd-slice-*` branch with `git branch -D <branch>`, remove external scratch files, and verify `git branch --list "rdd-slice-*"` returns empty output so stale branches never collide or remain orphaned.

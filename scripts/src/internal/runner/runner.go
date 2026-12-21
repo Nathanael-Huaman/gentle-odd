@@ -1804,7 +1804,7 @@ func unifyJSONSchemaSegments(segments []jsonSchemaSegment, schemaSpec string) (s
 		return "", false
 	}
 
-	if lrMap, isWrapped := extractSingleCompactV2LensResult(lastMap); isWrapped {
+	if lrMap, isWrapped := extractSingleCompactV2LensResult(lastMap); isWrapped && isSingleLensReviewResult(lastMap) {
 		allMatch := true
 		for _, seg := range segments[:len(segments)-1] {
 			if reflect.DeepEqual(seg.val, last.val) || isEquivalentUnwrappedLensMap(seg.val, lrMap) {
@@ -1874,20 +1874,67 @@ func containsString(items []string, target string) bool {
 }
 
 func isSingleLensReviewResult(m map[string]any) bool {
-	if !isWrappedReviewResult(m) {
+	lr, ok := extractSingleCompactV2LensResult(m)
+	if !ok || len(lr) == 0 {
 		return false
 	}
-	rr, _ := m["review_result"].(map[string]any)
-	lrs, _ := rr["lens_results"].([]any)
-	if len(lrs) != 1 {
-		return false
-	}
-	lr, ok := lrs[0].(map[string]any)
-	if !ok {
-		return false
+	for k := range lr {
+		if k != "lens" && k != "findings" && k != "evidence" {
+			return false
+		}
 	}
 	lens, ok := lr["lens"].(string)
-	return ok && strings.TrimSpace(lens) != ""
+	if !ok || strings.TrimSpace(lens) == "" {
+		return false
+	}
+	findings, ok := lr["findings"].([]any)
+	if !ok || findings == nil {
+		return false
+	}
+	if len(findings) > 0 {
+		return true
+	}
+	ev, ok := lr["evidence"].([]any)
+	return ok && len(ev) > 0
+}
+
+func isEmptyLensStubMap(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	for k := range m {
+		if k != "lens" && k != "findings" && k != "evidence" {
+			return false
+		}
+	}
+	if rawLens, hasLens := m["lens"]; hasLens && rawLens != nil {
+		lensStr, isStr := rawLens.(string)
+		if !isStr || strings.TrimSpace(lensStr) != "" {
+			return false
+		}
+	}
+	if rawFindings, hasFindings := m["findings"]; hasFindings && rawFindings != nil {
+		findings, isSlice := rawFindings.([]any)
+		if !isSlice || len(findings) != 0 {
+			return false
+		}
+	}
+	if rawEv, hasEv := m["evidence"]; hasEv && rawEv != nil {
+		ev, isSlice := rawEv.([]any)
+		if !isSlice || len(ev) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isReservedReviewKey(k string) bool {
+	switch k {
+	case "review_result", "lens_results", "inspection", "lens", "findings", "evidence":
+		return true
+	default:
+		return false
+	}
 }
 
 func isWrappedEmptyReviewResultDraft(m map[string]any) bool {
@@ -1904,31 +1951,8 @@ func isWrappedEmptyReviewResultDraft(m map[string]any) bool {
 	}
 	for _, item := range lrs {
 		lr, ok := item.(map[string]any)
-		if !ok || lr == nil {
+		if !ok || !isEmptyLensStubMap(lr) {
 			return false
-		}
-		for k := range lr {
-			if k != "lens" && k != "findings" && k != "evidence" {
-				return false
-			}
-		}
-		if rawLens, hasLens := lr["lens"]; hasLens && rawLens != nil {
-			lensStr, isStr := rawLens.(string)
-			if !isStr || strings.TrimSpace(lensStr) != "" {
-				return false
-			}
-		}
-		if rawFindings, hasFindings := lr["findings"]; hasFindings && rawFindings != nil {
-			findings, isSlice := rawFindings.([]any)
-			if !isSlice || len(findings) != 0 {
-				return false
-			}
-		}
-		if rawEv, hasEv := lr["evidence"]; hasEv && rawEv != nil {
-			ev, isSlice := rawEv.([]any)
-			if !isSlice || len(ev) != 0 {
-				return false
-			}
 		}
 	}
 	return true
@@ -1939,32 +1963,21 @@ func isNonSchemaDraftPrefix(segVal any, lastMap map[string]any, required []strin
 	if !ok || segMap == nil {
 		return false
 	}
-	if isWrappedReviewResult(segMap) {
-		return isSingleLensReviewResult(lastMap) && isWrappedEmptyReviewResultDraft(segMap)
+	requiresReviewResult := len(required) == 0 || containsString(required, "review_result")
+	if requiresReviewResult {
+		return isSingleLensReviewResult(lastMap) &&
+			(isWrappedEmptyReviewResultDraft(segMap) || isEmptyLensStubMap(segMap))
 	}
-	if len(required) > 0 && objectHasAllKeys(segMap, required) {
-		return false
-	}
-	if lensVal, hasLens := segMap["lens"]; hasLens {
-		lensStr, isStr := lensVal.(string)
-		if !isStr || strings.TrimSpace(lensStr) != "" {
+	for k := range segMap {
+		if isReservedReviewKey(k) || containsString(required, k) {
+			return false
+		}
+		if _, exists := lastMap[k]; exists {
 			return false
 		}
 	}
-	if findingsVal, hasFindings := segMap["findings"]; hasFindings {
-		findings, isSlice := findingsVal.([]any)
-		if !isSlice || len(findings) != 0 {
-			return false
-		}
-	}
-	if evidenceVal, hasEv := segMap["evidence"]; hasEv && evidenceVal != nil {
-		ev, isSlice := evidenceVal.([]any)
-		if !isSlice || len(ev) != 0 {
-			return false
-		}
-	}
-	if len(required) == 1 && required[0] != "review_result" {
-		if lastInner, isObj := lastMap[required[0]].(map[string]any); isObj {
+	for _, val := range lastMap {
+		if lastInner, isObj := val.(map[string]any); isObj {
 			for k := range segMap {
 				if _, exists := lastInner[k]; exists {
 					return false

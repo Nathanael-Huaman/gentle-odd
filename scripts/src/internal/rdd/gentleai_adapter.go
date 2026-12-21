@@ -1583,7 +1583,7 @@ func isProofPathOutOfScopeErr(err error) bool {
 		return false
 	}
 	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "proof_path_out_of_scope") || strings.Contains(lower, "out_of_scope")
+	return strings.Contains(lower, "proof_path_out_of_scope") || strings.Contains(lower, "reviewer artifact admission out_of_scope")
 }
 
 func enrichCaptureResultError(err error, lr LensResult) error {
@@ -1591,15 +1591,24 @@ func enrichCaptureResultError(err error, lr LensResult) error {
 		return err
 	}
 	const formatHint = "expected format: <repo-relative-path>:<line[-end]> or candidate-created-path:<repo-relative-path>:<line[-end]>"
-	diagFindingID := ""
-	if m := admissionFindingIDRe.FindStringSubmatch(err.Error()); len(m) == 2 {
-		diagFindingID = strings.TrimSpace(m[1])
+	var diagIDs []string
+	seenDiagID := map[string]bool{}
+	for _, m := range admissionFindingIDRe.FindAllStringSubmatch(err.Error(), -1) {
+		if len(m) == 2 {
+			id := strings.TrimSpace(m[1])
+			if id != "" && !seenDiagID[id] {
+				seenDiagID[id] = true
+				diagIDs = append(diagIDs, id)
+			}
+		}
 	}
 	var matched []LensFinding
-	if diagFindingID != "" {
-		for _, f := range lr.Findings {
-			if f.ID == diagFindingID {
-				matched = append(matched, f)
+	if len(diagIDs) > 0 {
+		for _, id := range diagIDs {
+			for _, f := range lr.Findings {
+				if f.ID == id {
+					matched = append(matched, f)
+				}
 			}
 		}
 	}
