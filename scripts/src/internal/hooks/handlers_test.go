@@ -5138,3 +5138,50 @@ func TestChildGoDashCWorkingDirAndActionableHints_S1_2(t *testing.T) {
 		}
 	}
 }
+
+func TestPreToolUseAllowsLiteralBracketedRouteSurfaces(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	routeDir := filepath.Join(repo, "apps", "web", "src", "app", "api", "v1", "[...path]")
+	if err := os.MkdirAll(routeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	t.Setenv(runner.EnvRepoRoot, repo)
+	t.Setenv(runner.EnvAllowedSurfaces, `["apps/web/src/app/api/v1/[...path]/route.ts","apps/web/src/app/[...slug]/**"]`)
+
+	allowed := []string{
+		filepath.Join(routeDir, "route.ts"),
+		filepath.Join(repo, "apps", "web", "src", "app", "[...slug]", "page.tsx"),
+		filepath.Join(repo, "apps", "web", "src", "app", "[...slug]", "nested", "layout.tsx"),
+	}
+	for _, target := range allowed {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": target}},
+		})
+		if out.Decision != "allow" {
+			t.Errorf("expected allow for bracketed route %q, got %+v", target, out)
+		}
+	}
+
+	denied := []string{
+		filepath.Join(routeDir, "other.ts"),
+		filepath.Join(repo, "apps", "web", "src", "app", "api", "v1", "p", "route.ts"),
+		filepath.Join(repo, "apps", "web", "src", "app", "s", "page.tsx"),
+		filepath.Join(repo, "apps", "web", "src", "app", "other", "page.tsx"),
+	}
+	for _, target := range denied {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": target}},
+		})
+		if out.Decision != "deny" {
+			t.Errorf("expected deny for out-of-surface path %q, got %+v", target, out)
+		}
+	}
+}

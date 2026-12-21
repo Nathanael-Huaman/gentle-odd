@@ -240,15 +240,19 @@ func MatchesSurface(relPath string, surface string) bool {
 		prefix := strings.TrimSuffix(surface, "/")
 		return relPath == prefix || strings.HasPrefix(relPath, prefix+"/")
 	}
-	if strings.Contains(surface, "**") {
+	// Check exact file match and literal directory prefix before path.Match
+	// interprets bracketed route segments (e.g. [...path], [id]) as character classes.
+	if relPath == surface || (!strings.ContainsAny(surface, "*?") && strings.HasPrefix(relPath, surface+"/")) {
+		return true
+	}
+	if strings.Contains(surface, "**") || strings.Contains(surface, "[") {
 		return matchDoubleStar(surface, relPath)
 	}
-	if strings.ContainsAny(surface, "*?[") {
+	if strings.ContainsAny(surface, "*?") {
 		ok, err := path.Match(surface, relPath)
 		return err == nil && ok
 	}
-	// Exact file or directory prefix match
-	return relPath == surface || strings.HasPrefix(relPath, surface+"/")
+	return false
 }
 
 // IsPathAllowed checks whether targetPath inside repoRoot is permitted by surfaces.
@@ -296,15 +300,94 @@ func singleSurfacesOverlap(a, b string) bool {
 	if strings.HasPrefix(pa, pb+"/") || strings.HasPrefix(pb, pa+"/") {
 		// One is inside the other's prefix; check if parent entry is a dir/glob that covers child.
 		if strings.HasPrefix(pa, pb+"/") {
-			return strings.HasSuffix(b, "/") || hasGlob(b) || !strings.Contains(path.Base(b), ".")
+			return strings.HasSuffix(b, "/") || hasGlob(b) || MatchesSurface(strings.TrimSuffix(a, "/"), b) || !strings.Contains(path.Base(b), ".")
 		}
-		return strings.HasSuffix(a, "/") || hasGlob(a) || !strings.Contains(path.Base(a), ".")
+		return strings.HasSuffix(a, "/") || hasGlob(a) || MatchesSurface(strings.TrimSuffix(b, "/"), a) || !strings.Contains(path.Base(a), ".")
 	}
 	return false
 }
 
 func hasGlob(s string) bool {
-	return strings.ContainsAny(s, "*?[")
+	for _, seg := range strings.Split(strings.TrimSuffix(s, "/"), "/") {
+		if segmentHasGlob(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func segmentHasGlob(seg string) bool {
+	if strings.ContainsAny(seg, "*?") {
+		return true
+	}
+	return hasCharClassGlob(seg)
+}
+
+// hasCharClassGlob distinguishes genuine glob character classes (such as
+// "file_[0-9].go", "file_[ab].go", "[a-z]", "[0-9a-f]", or "[^0-9]") from
+// literal bracketed route segments (such as "[...path]", "[[...slug]]",
+// "[id]", "[locale]", "[id].tsx", "[user-id]", or "[lang=locale]").
+func hasCharClassGlob(seg string) bool {
+	i := 0
+	for i < len(seg) {
+		open := strings.IndexByte(seg[i:], '[')
+		if open < 0 {
+			return false
+		}
+		open += i
+		closeRel := strings.IndexByte(seg[open+1:], ']')
+		if closeRel < 0 {
+			return false
+		}
+		closeIdx := open + 1 + closeRel
+		if open == 0 && strings.HasPrefix(seg, "[[") {
+			if close2 := strings.Index(seg[open:], "]]"); close2 >= 0 {
+				i = open + close2 + 2
+				continue
+			}
+			i = closeIdx + 1
+			continue
+		}
+		if open == 0 && strings.HasPrefix(seg, "[...") {
+			i = closeIdx + 1
+			continue
+		}
+		if open > 0 {
+			return true
+		}
+		inner := seg[open+1 : closeIdx]
+		if len(inner) > 0 && (inner[0] == '^' || isCharClassRanges(inner)) {
+			return true
+		}
+		i = closeIdx + 1
+	}
+	return false
+}
+
+func isCharClassRanges(s string) bool {
+	if len(s) == 0 || len(s)%3 != 0 {
+		return false
+	}
+	for i := 0; i < len(s); i += 3 {
+		lo, dash, hi := s[i], s[i+1], s[i+2]
+		if dash != '-' || lo > hi || !sameASCIIClass(lo, hi) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameASCIIClass(a, b byte) bool {
+	switch {
+	case a >= '0' && a <= '9' && b >= '0' && b <= '9':
+		return true
+	case a >= 'a' && a <= 'z' && b >= 'a' && b <= 'z':
+		return true
+	case a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z':
+		return true
+	default:
+		return false
+	}
 }
 
 func surfaceBasePrefix(s string) string {
@@ -312,7 +395,7 @@ func surfaceBasePrefix(s string) string {
 	parts := strings.Split(s, "/")
 	var static []string
 	for _, p := range parts {
-		if hasGlob(p) {
+		if segmentHasGlob(p) {
 			break
 		}
 		static = append(static, p)
@@ -343,9 +426,19 @@ func matchParts(p, n []string) bool {
 	if len(n) == 0 {
 		return false
 	}
-	ok, err := path.Match(p[0], n[0])
-	if err != nil || !ok {
+	if !matchSegment(p[0], n[0]) {
 		return false
 	}
 	return matchParts(p[1:], n[1:])
+}
+
+func matchSegment(pSeg, nSeg string) bool {
+	if pSeg == nSeg {
+		return true
+	}
+	if !segmentHasGlob(pSeg) {
+		return false
+	}
+	ok, err := path.Match(pSeg, nSeg)
+	return err == nil && ok
 }
