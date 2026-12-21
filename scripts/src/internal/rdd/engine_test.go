@@ -1731,6 +1731,16 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 				name: "wrapped null-field stub before valid wrapped clean report",
 				raw:  []byte(`{"review_result":{"lens_results":[{"lens":null,"findings":[],"evidence":null}]}}` + "\n" + validWrappedClean),
 			},
+			{
+				name:         "bare null lens and findings stub before valid wrapped report",
+				raw:          []byte(`{"lens":null,"findings":null}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
+			{
+				name:         "bare null findings stub before valid wrapped report",
+				raw:          []byte(`{"findings":null}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1797,6 +1807,18 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 			{
 				name: "incomplete trailing object with missing evidence after bare stub",
 				raw:  []byte(`{"findings":[]}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[]}]}}`),
+			},
+			{
+				name: "bare non-empty evidence slice before valid wrapped report",
+				raw:  []byte(`{"findings":[],"evidence":["Inspected auth.go:10"]}` + "\n" + validWrapped),
+			},
+			{
+				name: "bare non-slice string evidence before valid wrapped report",
+				raw:  []byte(`{"findings":[],"evidence":"Inspected auth.go:10"}` + "\n" + validWrapped),
+			},
+			{
+				name: "bare non-slice string findings before valid wrapped report",
+				raw:  []byte(`{"findings":"bad"}` + "\n" + validWrapped),
 			},
 		}
 		for _, tc := range cases {

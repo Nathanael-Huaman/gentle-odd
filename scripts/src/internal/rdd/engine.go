@@ -517,13 +517,16 @@ func isUnlabelledEmptyLensFields(m map[string]any, requireFindings bool) bool {
 			return false
 		}
 	}
-	if rawFindings, hasFindings := m["findings"]; hasFindings && rawFindings != nil {
+	rawFindings, hasFindings := m["findings"]
+	if !hasFindings {
+		if requireFindings {
+			return false
+		}
+	} else if rawFindings != nil {
 		findings, ok := rawFindings.([]any)
 		if !ok || len(findings) != 0 {
 			return false
 		}
-	} else if requireFindings {
-		return false
 	}
 	if rawEv, hasEv := m["evidence"]; hasEv && rawEv != nil {
 		ev, ok := rawEv.([]any)
