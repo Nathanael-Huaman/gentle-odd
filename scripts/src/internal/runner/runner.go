@@ -1208,6 +1208,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	if WriterRoles[spec.Role] {
 		validatedSurfaces, err = guard.ValidateSurfaces(spec.Surfaces)
 		if err != nil {
+			err = wrapSurfaceValidationError(err, false)
 			return RunResult{ID: spec.ID, Role: spec.Role, ExitCode: 1, Error: err.Error()}, err
 		}
 	}
@@ -1837,7 +1838,149 @@ func unifyJSONSchemaSegments(segments []jsonSchemaSegment, schemaSpec string) (s
 		}
 	}
 
+	requiresReviewResult := len(required) == 0 || containsString(required, "review_result")
+	lastConforms := false
+	if len(required) > 0 {
+		lastConforms = objectHasAllKeys(lastMap, required)
+		if lastConforms && requiresReviewResult {
+			lastConforms = isSingleLensReviewResult(lastMap)
+		}
+	} else {
+		lastConforms = isSingleLensReviewResult(lastMap)
+	}
+	if lastConforms {
+		allDraftPrefixes := true
+		for _, seg := range segments[:len(segments)-1] {
+			if !isNonSchemaDraftPrefix(seg.val, lastMap, required) {
+				allDraftPrefixes = false
+				break
+			}
+		}
+		if allDraftPrefixes {
+			return last.raw, true
+		}
+	}
+
 	return "", false
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isSingleLensReviewResult(m map[string]any) bool {
+	if !isWrappedReviewResult(m) {
+		return false
+	}
+	rr, _ := m["review_result"].(map[string]any)
+	lrs, _ := rr["lens_results"].([]any)
+	if len(lrs) != 1 {
+		return false
+	}
+	lr, ok := lrs[0].(map[string]any)
+	if !ok {
+		return false
+	}
+	lens, ok := lr["lens"].(string)
+	return ok && strings.TrimSpace(lens) != ""
+}
+
+func isWrappedEmptyReviewResultDraft(m map[string]any) bool {
+	if len(m) != 1 {
+		return false
+	}
+	rr, ok := m["review_result"].(map[string]any)
+	if !ok || len(rr) != 1 {
+		return false
+	}
+	lrs, ok := rr["lens_results"].([]any)
+	if !ok || lrs == nil {
+		return false
+	}
+	for _, item := range lrs {
+		lr, ok := item.(map[string]any)
+		if !ok || lr == nil {
+			return false
+		}
+		for k := range lr {
+			if k != "lens" && k != "findings" && k != "evidence" {
+				return false
+			}
+		}
+		if rawLens, hasLens := lr["lens"]; hasLens && rawLens != nil {
+			lensStr, isStr := rawLens.(string)
+			if !isStr || strings.TrimSpace(lensStr) != "" {
+				return false
+			}
+		}
+		if rawFindings, hasFindings := lr["findings"]; hasFindings && rawFindings != nil {
+			findings, isSlice := rawFindings.([]any)
+			if !isSlice || len(findings) != 0 {
+				return false
+			}
+		}
+		if rawEv, hasEv := lr["evidence"]; hasEv && rawEv != nil {
+			ev, isSlice := rawEv.([]any)
+			if !isSlice || len(ev) != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isNonSchemaDraftPrefix(segVal any, lastMap map[string]any, required []string) bool {
+	segMap, ok := segVal.(map[string]any)
+	if !ok || segMap == nil {
+		return false
+	}
+	if isWrappedReviewResult(segMap) {
+		return isSingleLensReviewResult(lastMap) && isWrappedEmptyReviewResultDraft(segMap)
+	}
+	if len(required) > 0 && objectHasAllKeys(segMap, required) {
+		return false
+	}
+	if lensVal, hasLens := segMap["lens"]; hasLens {
+		lensStr, isStr := lensVal.(string)
+		if !isStr || strings.TrimSpace(lensStr) != "" {
+			return false
+		}
+	}
+	if findingsVal, hasFindings := segMap["findings"]; hasFindings {
+		findings, isSlice := findingsVal.([]any)
+		if !isSlice || len(findings) != 0 {
+			return false
+		}
+	}
+	if len(required) == 1 && required[0] != "review_result" {
+		if lastInner, isObj := lastMap[required[0]].(map[string]any); isObj {
+			for k := range segMap {
+				if _, exists := lastInner[k]; exists {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func wrapSurfaceValidationError(err error, parallelSpec bool) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "must not be empty") || strings.Contains(msg, "at least one valid entry") {
+		if parallelSpec {
+			return fmt.Errorf("%w (pass one or more --surface <repo-relative-path> flags or set \"surfaces\" in the parallel spec task)", err)
+		}
+		return fmt.Errorf("%w (pass one or more --surface <repo-relative-path> flags)", err)
+	}
+	return err
 }
 
 func extractSingleCompactV2LensResult(m map[string]any) (map[string]any, bool) {
@@ -2048,7 +2191,7 @@ func ValidateParallelSpecs(specs []TaskSpec) error {
 		if WriterRoles[s.Role] {
 			validated, err := guard.ValidateSurfaces(s.Surfaces)
 			if err != nil {
-				return fmt.Errorf("task %d (%s): %w", i, s.Role, err)
+				return fmt.Errorf("task %d (%s): %w", i, s.Role, wrapSurfaceValidationError(err, true))
 			}
 			writers = append(writers, writerInfo{label: parallelTaskLabel(i, s), surfaces: validated})
 		}

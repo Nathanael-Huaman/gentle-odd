@@ -3823,6 +3823,66 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 				schema: filepath.Join(schemaDir, "missing-schema.json"),
 				want:   compactV2,
 			},
+			{
+				name:   "raw multi-line empty findings draft prefix + valid review_result",
+				raw:    "{\"findings\":[]}\n" + wrappedWithFinding,
+				schema: compactSchemaPath,
+				want:   wrappedWithFinding,
+			},
+			{
+				name:   "raw multi-line empty object draft prefix + valid review_result",
+				raw:    "{}\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "raw multi-line notes draft prefix + valid review_result",
+				raw:    "{\"notes\":\"draft\"}\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "fenced empty findings draft prefix + raw trailing valid review_result",
+				raw:    "```json\n{\"findings\":[]}\n```\n" + wrappedWithFinding,
+				schema: compactSchemaPath,
+				want:   wrappedWithFinding,
+			},
+			{
+				name:   "fenced notes draft prefix + raw trailing status schema object",
+				raw:    "```json\n{\"notes\":\"draft\"}\n```\n{\"status\":\"ok\",\"summary\":\"done\"}",
+				schema: `{"type":"object","required":["status"]}`,
+				want:   `{"status":"ok","summary":"done"}`,
+			},
+			{
+				name:   "raw empty object draft prefix + raw trailing status schema object",
+				raw:    "{}\n{\"status\":\"ok\",\"summary\":\"done\"}",
+				schema: `{"type":"object","required":["status"]}`,
+				want:   `{"status":"ok","summary":"done"}`,
+			},
+			{
+				name:   "raw multi-line empty findings draft prefix + valid status schema object",
+				raw:    "{\"findings\":[]}\n{\"status\":\"ok\"}",
+				schema: `{"type":"object","required":["status"]}`,
+				want:   `{"status":"ok"}`,
+			},
+			{
+				name:   "wrapped empty lens_results entry with empty lens and findings + valid review-reliability result",
+				raw:    `{"review_result":{"lens_results":[{"lens":"","findings":[]}]}}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+				schema: compactSchemaPath,
+				want:   `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+			},
+			{
+				name:   "wrapped empty lens_results slice + valid review-reliability result",
+				raw:    `{"review_result":{"lens_results":[]}}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+				schema: compactSchemaPath,
+				want:   `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+			},
+			{
+				name:   "wrapped lens_results with empty object stub + valid review-reliability result",
+				raw:    `{"review_result":{"lens_results":[{}]}}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+				schema: compactSchemaPath,
+				want:   `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -3894,6 +3954,46 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 			{
 				name:   "valid JSON followed by trailing prose",
 				raw:    compactV2 + "\nExtra prose that invalidates strict JSON",
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "two distinct valid status schema objects",
+				raw:    "{\"status\":\"ok\"}\n{\"status\":\"fail\"}",
+				schema: `{"type":"object","required":["status"]}`,
+			},
+			{
+				name:   "prefix with non-empty lens and empty findings + wrapped object with finding",
+				raw:    "```json\n{\"lens\":\"review-risk\",\"findings\":[]}\n```\n" + wrappedWithFinding,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "prefix unlabelled object with non-empty findings + wrapped review_result",
+				raw:    "{\"findings\":[{\"id\":\"R1-999\"}]}\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "draft prefix + trailing review_result with two lens_results entries",
+				raw:    "{}\n{\"review_result\":{\"lens_results\":[{\"lens\":\"review-risk\",\"findings\":[],\"evidence\":[]},{\"lens\":\"review-reliability\",\"findings\":[],\"evidence\":[]}]}}",
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "draft prefix + trailing review_result with empty lens name",
+				raw:    "{}\n{\"review_result\":{\"lens_results\":[{\"lens\":\"\",\"findings\":[],\"evidence\":[]}]}}",
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped prefix with non-empty lens + valid review-reliability result",
+				raw:    `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":[]}]}}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped prefix with non-empty findings + valid review-reliability result",
+				raw:    `{"review_result":{"lens_results":[{"lens":"","findings":[{"id":"R1-001"}]}]}}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped prefix with non-empty evidence + valid review-reliability result",
+				raw:    `{"review_result":{"lens_results":[{"lens":"","findings":[],"evidence":["a.go:1"]}]}}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
 				schema: compactSchemaPath,
 			},
 		}
@@ -4453,6 +4553,107 @@ printf '{"status":"SUCCESS","response":"root=%s|be=%s|api=%s|svc=%s|deep=%s|dist
 	if got, rerr := os.ReadFile(filepath.Join(aliasScratch, "sub", "vendor", "subpkg", "mod.go")); rerr != nil || string(got) != "sub-pkg" {
 		t.Fatalf("untainted sub/vendor must be linked, err=%v got=%q", rerr, got)
 	}
+}
+
+func TestMissingSurfaceHint(t *testing.T) {
+	writeStubAgy(t)
+	dir := organicWorkspace(t, "")
+
+	for _, role := range []string{"gentle-ai-worker", "jd-fix-agent"} {
+		t.Run("RunTask/"+role+"/nil", func(t *testing.T) {
+			res, err := RunTask(context.Background(), TaskSpec{
+				ID:     "no-surf",
+				Role:   role,
+				Cwd:    dir,
+				Prompt: "Spec: odd/tasks/feature.md, T1\nwork",
+			})
+			if err == nil {
+				t.Fatalf("expected missing surface error for %s", role)
+			}
+			for _, want := range []string{"allowed edit surfaces must not be empty", "--surface"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q missing %q", err.Error(), want)
+				}
+				if !strings.Contains(res.Error, want) {
+					t.Errorf("res.Error %q missing %q", res.Error, want)
+				}
+			}
+		})
+
+		t.Run("RunTask/"+role+"/blank", func(t *testing.T) {
+			_, err := RunTask(context.Background(), TaskSpec{
+				ID:       "blank-surf",
+				Role:     role,
+				Cwd:      dir,
+				Surfaces: []string{"   "},
+				Prompt:   "Spec: odd/tasks/feature.md, T1\nwork",
+			})
+			if err == nil {
+				t.Fatalf("expected blank surface error for %s", role)
+			}
+			for _, want := range []string{"allowed edit surfaces must contain at least one valid entry", "--surface"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q missing %q", err.Error(), want)
+				}
+			}
+		})
+
+		t.Run("ValidateParallelSpecs/"+role, func(t *testing.T) {
+			err := ValidateParallelSpecs([]TaskSpec{
+				{ID: "p1", Role: role, Cwd: dir, Prompt: "Spec: odd/tasks/feature.md, T1\nwork"},
+			})
+			if err == nil {
+				t.Fatalf("expected ValidateParallelSpecs missing surface error for %s", role)
+			}
+			for _, want := range []string{"allowed edit surfaces must not be empty", "--surface", `"surfaces"`} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("ValidateParallelSpecs error %q missing %q", err.Error(), want)
+				}
+			}
+		})
+	}
+
+	t.Run("RunCLI/gentle-ai-worker", func(t *testing.T) {
+		_, err := captureStdoutRunner(t, func() error {
+			return RunCLI([]string{
+				"run",
+				"--role", "gentle-ai-worker",
+				"--cwd", dir,
+				"--prompt", "Spec: odd/tasks/feature.md, T1\nwork",
+				"--json",
+			})
+		})
+		if err == nil {
+			t.Fatalf("expected RunCLI missing surface error for gentle-ai-worker")
+		}
+		for _, want := range []string{"allowed edit surfaces must not be empty", "--surface"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("RunCLI error %q missing %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("non-writer role succeeds without surface", func(t *testing.T) {
+		if _, err := RunTask(context.Background(), TaskSpec{
+			ID:     "exp-no-surf",
+			Role:   "gentle-ai-explore",
+			Cwd:    dir,
+			Prompt: "map files",
+		}); err != nil {
+			t.Fatalf("gentle-ai-explore without surfaces must succeed, got %v", err)
+		}
+		if _, err := captureStdoutRunner(t, func() error {
+			return RunCLI([]string{
+				"run",
+				"--role", "gentle-ai-explore",
+				"--cwd", dir,
+				"--prompt", "map files",
+				"--json",
+			})
+		}); err != nil {
+			t.Fatalf("RunCLI gentle-ai-explore without --surface must succeed, got %v", err)
+		}
+	})
 }
 
 
