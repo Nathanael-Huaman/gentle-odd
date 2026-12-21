@@ -1741,6 +1741,29 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 				raw:          []byte(`{"findings":null}` + "\n" + validWrapped),
 				wantFindings: 1,
 			},
+			{
+				name:         "wrapped empty review_result object before valid wrapped report",
+				raw:          []byte(`{"review_result":{}}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
+			{
+				name: "wrapped null review_result before valid wrapped clean report",
+				raw:  []byte(`{"review_result":null}` + "\n" + validWrappedClean),
+			},
+			{
+				name:         "wrapped null lens_results before valid wrapped report",
+				raw:          []byte(`{"review_result":{"lens_results":null}}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
+			{
+				name: "wrapped lens null and empty findings before valid wrapped clean report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"lens":null,"findings":[]}]}}` + "\n" + validWrappedClean),
+			},
+			{
+				name:         "stacked empty wrapped stubs before valid wrapped report",
+				raw:          []byte(`{"review_result":{}}` + "\n" + `{"review_result":null}` + "\n" + `{"review_result":{"lens_results":null}}` + "\n" + `{"review_result":{"lens_results":[{"lens":null,"findings":[]}]}}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1757,6 +1780,32 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 				}
 				if lr.Lens != "review-reliability" || len(lr.Findings) != tc.wantFindings {
 					t.Fatalf("unexpected LensResult: %+v", lr)
+				}
+			})
+		}
+
+		// Direct resolveTrailingValidLensCandidate parity with runner.isEmptyLensStubMap
+		// for bare zero-information stubs that omit the findings key.
+		directStubs := []struct {
+			name string
+			stub string
+		}{
+			{"empty object", `{}`},
+			{"lens null", `{"lens":null}`},
+			{"lens empty string", `{"lens":""}`},
+			{"lens whitespace only", `{"lens":"   "}`},
+			{"evidence empty slice", `{"evidence":[]}`},
+			{"evidence null", `{"evidence":null}`},
+			{"review_result empty object", `{"review_result":{}}`},
+			{"review_result null", `{"review_result":null}`},
+			{"review_result lens_results null", `{"review_result":{"lens_results":null}}`},
+			{"review_result lens_results item lens null empty findings", `{"review_result":{"lens_results":[{"lens":null,"findings":[]}]}}`},
+		}
+		for _, tc := range directStubs {
+			t.Run("direct/"+tc.name, func(t *testing.T) {
+				got, ok := resolveTrailingValidLensCandidate([][]byte{[]byte(tc.stub), []byte(validWrapped)})
+				if !ok || string(got) != validWrapped {
+					t.Fatalf("resolveTrailingValidLensCandidate(%s) = (%q, %v), want (%q, true)", tc.stub, string(got), ok, validWrapped)
 				}
 			})
 		}
@@ -1779,6 +1828,18 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 			{
 				name: "wrapped empty stub after valid wrapped object",
 				raw:  []byte(validWrapped + "\n" + unlabelledWrappedStub),
+			},
+			{
+				name: "wrapped empty review_result object after valid wrapped object",
+				raw:  []byte(validWrapped + "\n" + `{"review_result":{}}`),
+			},
+			{
+				name: "wrapped null review_result after valid wrapped object",
+				raw:  []byte(validWrapped + "\n" + `{"review_result":null}`),
+			},
+			{
+				name: "wrapped null lens_results after valid wrapped object",
+				raw:  []byte(validWrapped + "\n" + `{"review_result":{"lens_results":null}}`),
 			},
 			{
 				name: "two distinct non-empty lens objects",
@@ -1820,6 +1881,66 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 				name: "bare non-slice string findings before valid wrapped report",
 				raw:  []byte(`{"findings":"bad"}` + "\n" + validWrapped),
 			},
+			{
+				name: "wrapped review_result string before valid wrapped report",
+				raw:  []byte(`{"review_result":"bad"}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped review_result array before valid wrapped report",
+				raw:  []byte(`{"review_result":[]}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped review_result null with extra key before valid wrapped report",
+				raw:  []byte(`{"review_result":null,"extra":true}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped review_result with unknown null key before valid wrapped report",
+				raw:  []byte(`{"review_result":{"extra":null}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results null with extra key before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":null,"extra":true}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results non-array string before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":"bad"}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results object before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":{}}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results containing null item before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":[null]}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results with non-empty lens before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"lens":"review-risk"}]}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results with null lens and non-empty findings before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"lens":null,"findings":[{"id":"R1-001"}]}]}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results with null lens and non-empty evidence before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"lens":null,"evidence":["a.go:1"]}]}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results with non-array findings before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"lens":null,"findings":"bad"}]}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results with non-array evidence before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"lens":null,"evidence":"bad"}]}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results with inspection key before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"inspection":{}}]}}` + "\n" + validWrapped),
+			},
+			{
+				name: "wrapped lens_results with unknown key before valid wrapped report",
+				raw:  []byte(`{"review_result":{"lens_results":[{"notes":"draft"}]}}` + "\n" + validWrapped),
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1830,6 +1951,30 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 				_, vErr := ValidateCompactV2("review-reliability", tc.raw)
 				if vErr == nil || !strings.Contains(vErr.Error(), "ambiguous multi-object lens payload") {
 					t.Fatalf("expected ValidateCompactV2 ambiguous multi-object lens payload error, got %v", vErr)
+				}
+			})
+		}
+
+		// Direct resolveTrailingValidLensCandidate negative parity checks for bare substantive/malformed stubs.
+		directRejected := []struct {
+			name string
+			stub string
+		}{
+			{"non-empty lens", `{"lens":"review-risk"}`},
+			{"non-string lens", `{"lens":123}`},
+			{"non-empty evidence", `{"evidence":["a.go:1"]}`},
+			{"non-array evidence", `{"evidence":"bad"}`},
+			{"inspection key", `{"inspection":{}}`},
+			{"unknown key", `{"notes":"draft"}`},
+			{"review_result string", `{"review_result":"bad"}`},
+			{"review_result null with extra key", `{"review_result":null,"extra":true}`},
+			{"review_result lens_results null with extra key", `{"review_result":{"lens_results":null,"extra":true}}`},
+			{"review_result lens_results null item", `{"review_result":{"lens_results":[null]}}`},
+		}
+		for _, tc := range directRejected {
+			t.Run("direct_reject/"+tc.name, func(t *testing.T) {
+				if got, ok := resolveTrailingValidLensCandidate([][]byte{[]byte(tc.stub), []byte(validWrapped)}); ok {
+					t.Fatalf("resolveTrailingValidLensCandidate(%s) unexpectedly accepted %s", tc.stub, string(got))
 				}
 			})
 		}

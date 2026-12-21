@@ -3877,6 +3877,72 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 				schema: compactSchemaPath,
 				want:   `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected runner.go:1"]}]}}`,
 			},
+			{
+				name:   "bare lens null stub + valid review_result",
+				raw:    `{"lens":null}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "bare lens empty string stub + valid review_result",
+				raw:    `{"lens":""}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "bare lens whitespace stub + valid review_result",
+				raw:    `{"lens":"   "}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "bare empty evidence stub + valid review_result",
+				raw:    `{"evidence":[]}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "bare null evidence stub + valid review_result",
+				raw:    `{"evidence":null}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "wrapped empty review_result object + valid review_result",
+				raw:    `{"review_result":{}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "wrapped null review_result + valid review_result",
+				raw:    `{"review_result":null}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "wrapped null lens_results + valid review_result",
+				raw:    `{"review_result":{"lens_results":null}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "wrapped lens null empty findings + valid review_result",
+				raw:    `{"review_result":{"lens_results":[{"lens":null,"findings":[]}]}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+				want:   compactV2,
+			},
+			{
+				name:   "fenced empty review_result object with empty schema + valid review_result",
+				raw:    "```json\n{\"review_result\":{}}\n```\n" + compactV2,
+				schema: "",
+				want:   compactV2,
+			},
+			{
+				name:   "stacked zero-information stubs + valid review_result",
+				raw:    "{}\n{\"lens\":null}\n{\"lens\":\"\"}\n{\"review_result\":{}}\n{\"review_result\":null}\n{\"review_result\":{\"lens_results\":null}}\n{\"review_result\":{\"lens_results\":[{\"lens\":null,\"findings\":[]}]}}\n" + wrappedWithFinding,
+				schema: compactSchemaPath,
+				want:   wrappedWithFinding,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -4078,6 +4144,106 @@ func TestNormalizeJSONSchemaResponse(t *testing.T) {
 			{
 				name:   "trailing wrapped empty stub after valid review_result",
 				raw:    compactV2 + "\n" + `{"review_result":{"lens_results":[]}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "trailing wrapped empty review_result object after valid review_result",
+				raw:    compactV2 + "\n" + `{"review_result":{}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "trailing wrapped null review_result after valid review_result",
+				raw:    compactV2 + "\n" + `{"review_result":null}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "trailing wrapped null lens_results after valid review_result",
+				raw:    compactV2 + "\n" + `{"review_result":{"lens_results":null}}`,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped review_result array + valid wrapped review_result",
+				raw:    `{"review_result":[]}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped review_result null with extra key + valid wrapped review_result",
+				raw:    `{"review_result":null,"extra":true}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped review_result unknown null key + valid wrapped review_result",
+				raw:    `{"review_result":{"extra":null}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results null with extra key + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":null,"extra":true}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results non-array string + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":"bad"}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results object + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":{}}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results null item + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":[null]}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results non-empty lens only + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":[{"lens":"review-risk"}]}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results null lens non-empty findings + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":[{"lens":null,"findings":[{"id":"R1-001"}]}]}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results null lens non-empty evidence + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":[{"lens":null,"evidence":["a.go:1"]}]}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results non-array findings + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":[{"lens":null,"findings":"bad"}]}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results non-array evidence + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":[{"lens":null,"evidence":"bad"}]}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results inspection key + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":[{"inspection":{}}]}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "wrapped lens_results unknown key + valid wrapped review_result",
+				raw:    `{"review_result":{"lens_results":[{"notes":"draft"}]}}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "bare non-empty lens only + valid wrapped review_result",
+				raw:    `{"lens":"review-risk"}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "bare non-string lens + valid wrapped review_result",
+				raw:    `{"lens":123}` + "\n" + compactV2,
+				schema: compactSchemaPath,
+			},
+			{
+				name:   "bare inspection key + valid wrapped review_result",
+				raw:    `{"inspection":{}}` + "\n" + compactV2,
 				schema: compactSchemaPath,
 			},
 		}

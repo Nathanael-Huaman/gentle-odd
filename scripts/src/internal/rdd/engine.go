@@ -542,19 +542,39 @@ func isUnlabelledEmptyLensMap(val any) bool {
 	if !ok {
 		return false
 	}
-	return isUnlabelledEmptyLensFields(m, true)
+	return isUnlabelledEmptyLensFields(m, false)
 }
 
 func isWrappedEmptyReviewResultDraft(m map[string]any) bool {
 	if len(m) != 1 {
 		return false
 	}
-	rr, ok := m["review_result"].(map[string]any)
-	if !ok || len(rr) != 1 {
+	rawRR, hasRR := m["review_result"]
+	if !hasRR {
 		return false
 	}
-	lrs, ok := rr["lens_results"].([]any)
-	if !ok || lrs == nil {
+	if rawRR == nil {
+		return true
+	}
+	rr, ok := rawRR.(map[string]any)
+	if !ok {
+		return false
+	}
+	if len(rr) == 0 {
+		return true
+	}
+	if len(rr) != 1 {
+		return false
+	}
+	rawLRs, hasLRs := rr["lens_results"]
+	if !hasLRs {
+		return false
+	}
+	if rawLRs == nil {
+		return true
+	}
+	lrs, ok := rawLRs.([]any)
+	if !ok {
 		return false
 	}
 	for _, item := range lrs {
