@@ -382,6 +382,9 @@ func extractLensPayloadObject(raw []byte) ([]byte, error) {
 		if canonical, ok := resolveEquivalentLensCandidates(candidates); ok {
 			return canonical, nil
 		}
+		if trailing, ok := resolveTrailingValidLensCandidate(candidates); ok {
+			return trailing, nil
+		}
 		return nil, fmt.Errorf("ambiguous multi-object lens payload: found %d lens JSON objects (expected exactly 1)", len(candidates))
 	}
 }
@@ -494,6 +497,112 @@ func resolveEquivalentLensCandidates(candidates [][]byte) ([]byte, bool) {
 		return nil, false
 	}
 	return candidates[wrappedIdx], true
+}
+
+func isUnlabelledEmptyLensMap(val any) bool {
+	m, ok := val.(map[string]any)
+	if !ok || len(m) == 0 {
+		return false
+	}
+	for k := range m {
+		if k != "lens" && k != "findings" && k != "evidence" {
+			return false
+		}
+	}
+	if rawLens, hasLens := m["lens"]; hasLens && rawLens != nil {
+		lens, ok := rawLens.(string)
+		if !ok || strings.TrimSpace(lens) != "" {
+			return false
+		}
+	}
+	rawFindings, hasFindings := m["findings"]
+	if !hasFindings {
+		return false
+	}
+	findings, ok := rawFindings.([]any)
+	if !ok || len(findings) != 0 {
+		return false
+	}
+	if rawEv, hasEv := m["evidence"]; hasEv && rawEv != nil {
+		ev, ok := rawEv.([]any)
+		if !ok || len(ev) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isUnlabelledEmptyDraftStub(val any) bool {
+	if lr, ok := extractSingleLensResultValue(val); ok {
+		return isUnlabelledEmptyLensMap(lr)
+	}
+	if m, ok := val.(map[string]any); ok && len(m) == 1 {
+		if rr, ok := m["review_result"].(map[string]any); ok && len(rr) == 1 {
+			if lrs, ok := rr["lens_results"].([]any); ok && len(lrs) == 0 {
+				return true
+			}
+		}
+	}
+	return isUnlabelledEmptyLensMap(val)
+}
+
+func isCompleteLensMap(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	for k := range m {
+		if k != "lens" && k != "findings" && k != "evidence" {
+			return false
+		}
+	}
+	lens, ok := m["lens"].(string)
+	if !ok || strings.TrimSpace(lens) == "" {
+		return false
+	}
+	findings, ok := m["findings"].([]any)
+	if !ok {
+		return false
+	}
+	if len(findings) > 0 {
+		return true
+	}
+	ev, ok := m["evidence"].([]any)
+	return ok && len(ev) > 0
+}
+
+func isCompleteLensCandidate(val any) bool {
+	if lr, ok := extractSingleLensResultValue(val); ok {
+		return isCompleteLensMap(lr)
+	}
+	m, ok := val.(map[string]any)
+	return ok && isCompleteLensMap(m)
+}
+
+// resolveTrailingValidLensCandidate accepts a multi-object payload only when every
+// leading object is an unlabelled empty draft stub (empty lens, 0 findings, 0 evidence)
+// and the final object is a complete lens candidate.
+func resolveTrailingValidLensCandidate(candidates [][]byte) ([]byte, bool) {
+	if len(candidates) < 2 {
+		return nil, false
+	}
+	vals := make([]any, len(candidates))
+	for i, c := range candidates {
+		v, ok := decodeLensCandidateValue(c)
+		if !ok {
+			return nil, false
+		}
+		vals[i] = v
+	}
+	last := len(vals) - 1
+	if !isCompleteLensCandidate(vals[last]) {
+		return nil, false
+	}
+	for _, v := range vals[:last] {
+		if !isUnlabelledEmptyDraftStub(v) {
+			return nil, false
+		}
+	}
+	return candidates[last], true
 }
 
 func normalizeUnwrappedCompactV2(expectedLens string, extracted []byte, top map[string]json.RawMessage) ([]byte, error) {

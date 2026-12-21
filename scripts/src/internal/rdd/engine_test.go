@@ -1666,6 +1666,110 @@ func TestValidateCompactV2DuplicateIdenticalVsConflictingMultiObject(t *testing.
 	})
 }
 
+func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
+	validFinding := `{"id":"R3-001","lens":"review-reliability","location":"internal/rdd/engine.go:380","severity":"WARNING","claim":"Draft stub preceded final report","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["internal/rdd/engine.go:380"]}`
+	validWrapped := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[` + validFinding + `],"evidence":["Inspected internal/rdd/engine.go:370-395"]}]}}`
+	validWrappedClean := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected internal/rdd/engine.go:370-395"]}]}}`
+	unlabelledBareStub := `{"findings":[]}`
+	unlabelledWrappedStub := `{"review_result":{"lens_results":[{"lens":"","findings":[]}]}}`
+	unlabelledWrappedEmptyAll := `{"review_result":{"lens_results":[{"lens":"","findings":[],"evidence":[]}]}}`
+
+	t.Run("accepts trailing valid wrapped object after unlabelled empty draft stub", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			raw          []byte
+			wantFindings int
+		}{
+			{
+				name:         "bare empty findings stub before valid wrapped finding report",
+				raw:          []byte(unlabelledBareStub + "\n" + validWrapped),
+				wantFindings: 1,
+			},
+			{
+				name:         "wrapped empty lens and findings stub before valid wrapped finding report (L2223)",
+				raw:          []byte(unlabelledWrappedStub + "\n" + validWrapped),
+				wantFindings: 1,
+			},
+			{
+				name: "wrapped empty lens findings evidence stub before valid wrapped clean report",
+				raw:  []byte(unlabelledWrappedEmptyAll + "\n" + validWrappedClean),
+			},
+			{
+				name:         "multiple prefix unlabelled empty draft stubs before valid wrapped report",
+				raw:          []byte(unlabelledBareStub + "\n" + unlabelledWrappedStub + "\n" + validWrapped),
+				wantFindings: 1,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				extracted, err := extractLensPayloadObject(tc.raw)
+				if err != nil {
+					t.Fatalf("extractLensPayloadObject failed: %v", err)
+				}
+				if !strings.Contains(string(extracted), `"review-reliability"`) {
+					t.Fatalf("expected trailing valid lens payload, got %s", string(extracted))
+				}
+				lr, err := ValidateCompactV2("review-reliability", tc.raw)
+				if err != nil {
+					t.Fatalf("ValidateCompactV2 failed: %v", err)
+				}
+				if lr.Lens != "review-reliability" || len(lr.Findings) != tc.wantFindings {
+					t.Fatalf("unexpected LensResult: %+v", lr)
+				}
+			})
+		}
+	})
+
+	t.Run("fails closed when stub trails valid object or conflict exists", func(t *testing.T) {
+		otherWrapped := `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Inspected other.go:1"]}]}}`
+		nonEmptyFindingsStub := `{"review_result":{"lens_results":[{"lens":"","findings":[` + validFinding + `]}]}}`
+		nonEmptyEvidenceStub := `{"review_result":{"lens_results":[{"lens":"","findings":[],"evidence":["draft note"]}]}}`
+		labelledEmptyStub := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":[]}]}}`
+
+		cases := []struct {
+			name string
+			raw  []byte
+		}{
+			{
+				name: "bare stub after valid wrapped object",
+				raw:  []byte(validWrapped + "\n" + unlabelledBareStub),
+			},
+			{
+				name: "wrapped empty stub after valid wrapped object",
+				raw:  []byte(validWrapped + "\n" + unlabelledWrappedStub),
+			},
+			{
+				name: "two distinct non-empty lens objects",
+				raw:  []byte(otherWrapped + "\n" + validWrapped),
+			},
+			{
+				name: "prefix unlabelled object with non-empty findings",
+				raw:  []byte(nonEmptyFindingsStub + "\n" + validWrapped),
+			},
+			{
+				name: "prefix unlabelled object with non-empty evidence",
+				raw:  []byte(nonEmptyEvidenceStub + "\n" + validWrapped),
+			},
+			{
+				name: "prefix labelled empty object before valid wrapped object",
+				raw:  []byte(labelledEmptyStub + "\n" + validWrapped),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := extractLensPayloadObject(tc.raw)
+				if err == nil || !strings.Contains(err.Error(), "ambiguous multi-object lens payload") {
+					t.Fatalf("expected ambiguous multi-object lens payload error, got %v", err)
+				}
+				_, vErr := ValidateCompactV2("review-reliability", tc.raw)
+				if vErr == nil || !strings.Contains(vErr.Error(), "ambiguous multi-object lens payload") {
+					t.Fatalf("expected ValidateCompactV2 ambiguous multi-object lens payload error, got %v", vErr)
+				}
+			})
+		}
+	})
+}
+
 func TestRepoGitDirsZeroSubprocess(t *testing.T) {
 	mainRepo := t.TempDir()
 	gitExec(t, mainRepo, "init", "-b", "main")

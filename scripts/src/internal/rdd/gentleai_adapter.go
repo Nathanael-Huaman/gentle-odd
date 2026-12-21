@@ -36,6 +36,7 @@ var (
 	validGentleAILineageRe   = regexp.MustCompile(`\A(?:review|lin)-[0-9a-f]{16}\z`)
 	validGentleAIFindingIDRe = regexp.MustCompile(`\AR[1-4]-[A-Za-z0-9][A-Za-z0-9._-]*\z`)
 	placeholderEvidenceRe    = regexp.MustCompile(`(?i)\A(?:ok|okay|none|n/?a|clean|lgtm|looks\s+good|no\s+issues?|no\s+findings?|pass(?:ed)?|tbd|todo|placeholder|verified|done|[.\-_]+)\z`)
+	admissionFindingIDRe     = regexp.MustCompile(`"finding_id"\s*:\s*"([^"]+)"`)
 )
 
 type gentleAIArtifactSubject struct {
@@ -1358,7 +1359,7 @@ func gentleAIFreeze(bin, cwd, baseRef string, committedOnly bool, lenses []strin
 
 	startOut, err := runGentleAI(bin, cwd, nil, startArgs...)
 	if err != nil {
-		return nil, err
+		return nil, enrichReviewStartError(err)
 	}
 	var startResp gentleAIStartResponse
 	if err := json.Unmarshal(startOut, &startResp); err != nil {
@@ -1567,6 +1568,55 @@ func lookupGentleAISubject(subjects []gentleAIArtifactSubject, lens string) (gen
 	return gentleAIArtifactSubject{}, false
 }
 
+func enrichReviewStartError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "lens_context_budget_exceeded") {
+		return fmt.Errorf("%w; hint: split this candidate into chronological commit-range slices of ~400 authored lines per slice on a unique temporary slice branch (e.g. rdd-slice-<shortsha>-<i>), and delete the temporary slice branch on cleanup", err)
+	}
+	return err
+}
+
+func isProofPathOutOfScopeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "proof_path_out_of_scope") || strings.Contains(lower, "out_of_scope")
+}
+
+func enrichCaptureResultError(err error, lr LensResult) error {
+	if !isProofPathOutOfScopeErr(err) {
+		return err
+	}
+	const formatHint = "expected format: <repo-relative-path>:<line[-end]> or candidate-created-path:<repo-relative-path>:<line[-end]>"
+	diagFindingID := ""
+	if m := admissionFindingIDRe.FindStringSubmatch(err.Error()); len(m) == 2 {
+		diagFindingID = strings.TrimSpace(m[1])
+	}
+	var matched []LensFinding
+	if diagFindingID != "" {
+		for _, f := range lr.Findings {
+			if f.ID == diagFindingID {
+				matched = append(matched, f)
+			}
+		}
+	}
+	if len(matched) == 0 {
+		matched = lr.Findings
+	}
+	if len(matched) == 0 {
+		return fmt.Errorf("%w; %s", err, formatHint)
+	}
+	details := make([]string, 0, len(matched))
+	for _, f := range matched {
+		id := firstNonEmpty(f.ID, "<none>")
+		details = append(details, fmt.Sprintf("id=%s location=%s proof_refs=[%s]", id, f.Location, strings.Join(f.ProofRefs, ", ")))
+	}
+	return fmt.Errorf("%w; submitted finding(s): %s; %s", err, strings.Join(details, "; "), formatHint)
+}
+
 func gentleAIRecordLens(bin, cwd, lineageID, lens string, rawJSON []byte) (*Receipt, error) {
 	cwd = resolveCWD(cwd)
 	if err := validateGentleAILineageID(lineageID); err != nil {
@@ -1624,7 +1674,7 @@ func gentleAIRecordLens(bin, cwd, lineageID, lens string, rawJSON []byte) (*Rece
 		"--input", "-",
 	)
 	if err != nil {
-		return nil, err
+		return nil, enrichCaptureResultError(err, lr)
 	}
 
 	var resp gentleAICaptureResponse

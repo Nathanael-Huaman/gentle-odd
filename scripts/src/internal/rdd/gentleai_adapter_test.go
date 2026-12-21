@@ -1838,3 +1838,144 @@ func TestParseOrTranslateLensPayloadS3ResilientAndStrict(t *testing.T) {
 		}
 	})
 }
+
+func TestGentleAIRecordLensProofPathOutOfScopeDiagnostic(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	const lineageID = "review-1122334455667788"
+	sess := &gentleAISession{
+		LineageID:         lineageID,
+		TargetIdentity:    "target-1",
+		RepositoryContext: "rctx-1",
+		Revision:          "rev-1",
+		HeadSHA:           "abc123",
+		Lenses:            []string{"review-risk"},
+		ChangedPaths:      []string{"app.go"},
+		Subjects:          []gentleAIArtifactSubject{{Lens: "risk", SelectedOrder: 1, SubjectHash: "sub-risk"}},
+		RecordedLenses:    map[string]LensResult{},
+		Status:            "frozen",
+		CreatedAt:         "2026-12-20T15:00:00Z",
+	}
+	if _, err := saveGentleAISession(repo, sess); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[{"id":"R1-001","lens":"review-risk","location":"src/outside.go:14","severity":"WARNING","claim":"Out of scope path reference","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["changed-hunk:src/outside.go:14"]},{"id":"R1-002","lens":"review-risk","location":"app.go:1","severity":"SUGGESTION","claim":"Secondary valid finding","evidence_class":"inferential","causal_disposition":"introduced","proof_refs":["app.go:1"]}],"evidence":["Inspected app.go:1"]}]}}`)
+
+	t.Run("with finding_id in admission diagnostic", func(t *testing.T) {
+		mockBin := filepath.Join(t.TempDir(), "gentle-ai")
+		script := `#!/bin/sh
+cat >/dev/null
+echo 'admission_diagnostic={"code":"proof_path_out_of_scope","finding_id":"R1-001","reason":"unknown_or_malformed_repository_path"}' >&2
+exit 1
+`
+		if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err := gentleAIRecordLens(mockBin, repo, lineageID, "review-risk", payload)
+		if err == nil {
+			t.Fatal("expected proof_path_out_of_scope error")
+		}
+		msg := err.Error()
+		for _, want := range []string{
+			`admission_diagnostic={"code":"proof_path_out_of_scope","finding_id":"R1-001","reason":"unknown_or_malformed_repository_path"}`,
+			"R1-001",
+			"src/outside.go:14",
+			"changed-hunk:src/outside.go:14",
+			"<repo-relative-path>:<line[-end]>",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error missing %q:\n%s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "R1-002") {
+			t.Errorf("error should focus on offending finding R1-001, not R1-002:\n%s", msg)
+		}
+	})
+
+	t.Run("fallback when finding_id absent in error", func(t *testing.T) {
+		mockBin := filepath.Join(t.TempDir(), "gentle-ai")
+		script := `#!/bin/sh
+cat >/dev/null
+echo 'review capture rejected: proof_path_out_of_scope' >&2
+exit 1
+`
+		if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err := gentleAIRecordLens(mockBin, repo, lineageID, "review-risk", payload)
+		if err == nil {
+			t.Fatal("expected proof_path_out_of_scope error")
+		}
+		msg := err.Error()
+		for _, want := range []string{
+			"proof_path_out_of_scope",
+			"R1-001",
+			"src/outside.go:14",
+			"changed-hunk:src/outside.go:14",
+			"R1-002",
+			"app.go:1",
+			"<repo-relative-path>:<line[-end]>",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("fallback error missing %q:\n%s", want, msg)
+			}
+		}
+	})
+}
+
+func TestGentleAIFreezeLensContextBudgetExceededHint(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("# init\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+	gitExec(t, repo, "checkout", "-b", "feat/big-diff")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "feat: app")
+
+	mockBin := filepath.Join(t.TempDir(), "gentle-ai")
+	script := `#!/bin/sh
+set -eu
+verb="${2:-}"
+case "$verb" in
+  status)
+    printf '%s\n' '{"action":"proceed","next_transition":{"action":"review.start","reason_code":"ready","execute":{"arguments":{"target":"target-big-001","target-evidence":"ev-001","projection":"committed_range","base-ref":"HEAD~1","lineage":"review-1122334455667788"}}}}'
+    ;;
+  start)
+    echo 'lens_context_budget_exceeded: candidate diff exceeds per-lens context budget' >&2
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := gentleAIFreeze(mockBin, repo, "HEAD~1", true, []string{"review-risk"}, "large candidate", 0, "")
+	if err == nil {
+		t.Fatal("expected lens_context_budget_exceeded error")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"lens_context_budget_exceeded",
+		"~400",
+		"chronological",
+		"slice branch",
+		"delete",
+	} {
+		if !strings.Contains(strings.ToLower(msg), strings.ToLower(want)) {
+			t.Errorf("error missing %q:\n%s", want, msg)
+		}
+	}
+}
