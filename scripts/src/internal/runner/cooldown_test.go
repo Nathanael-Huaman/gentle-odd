@@ -24,11 +24,11 @@ func TestCooldownConfigAndPath(t *testing.T) {
 		env  string
 		want time.Duration
 	}{
-		{"", 300 * time.Second},
+		{"", 900 * time.Second},
 		{"45", 45 * time.Second},
 		{"0", 0},
 		{"-10", 0},
-		{"not-a-number", 300 * time.Second},
+		{"not-a-number", 900 * time.Second},
 		{"86400", 86400 * time.Second},
 		{"86401", 86400 * time.Second},
 		{"999999999999", 86400 * time.Second},

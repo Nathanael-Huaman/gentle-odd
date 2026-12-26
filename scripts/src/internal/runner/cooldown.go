@@ -17,7 +17,7 @@ import (
 const (
 	EnvFailoverCooldownSec = "GENTLE_ODD_FAILOVER_COOLDOWN_SEC"
 
-	defaultFailoverCooldownSec = 300
+	defaultFailoverCooldownSec = 900
 	maxFailoverCooldownSec     = 86400
 	modelCooldownFileName      = "model-cooldowns.json"
 	modelCooldownLockFileName  = "model-cooldowns.lock"
