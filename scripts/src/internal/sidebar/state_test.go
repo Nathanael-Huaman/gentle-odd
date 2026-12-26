@@ -1617,7 +1617,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 	cases := []struct {
 		name       string
 		line       string
-		wantOK     bool
 		wantID     string
 		wantTitle  string
 		wantStatus string
@@ -1626,7 +1625,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "audit_t0_emdash_backtick_done",
 			line:       "- **T0** (`S5`, `inline`): Clean `1,016` orphaned `brain/` directories on disk (`651.3 MB`) — `done` (`1,016` deleted, `651.3 MB` freed, `77` active `.db` conversations intact, `brain/` `1.7G -> 1.0G`).",
-			wantOK:     true,
 			wantID:     "T0",
 			wantTitle:  "Clean `1,016` orphaned `brain/` directories on disk (`651.3 MB`)",
 			wantStatus: "done",
@@ -1634,7 +1632,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "audit_t1_emdash_backtick_done",
 			line:       "- **T1** (`S1`, `delegated`): Implement fail-closed child `brain/<convID>` cleanup + TDD tests in `runner.go`/`runner_test.go` — `done` (`4e88e1f`, `+328/-2`, `internal/runner` `-race` `39.027s` `PASS`)",
-			wantOK:     true,
 			wantID:     "T1",
 			wantTitle:  "Implement fail-closed child `brain/<convID>` cleanup + TDD tests in `runner.go`/`runner_test.go`",
 			wantStatus: "done",
@@ -1642,7 +1639,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "audit_t2_emdash_backtick_done",
 			line:       "- **T2** (`S2`, `delegated`): Implement `Receipt.ChangedPaths`, `candidate-created-path:` normalization, out-of-scope diagnostics, and 6 reviewer/skill contract updates + TDD tests — `done` (`3256243` `+95/-24`, `55124ce` `+426/-23`, `internal/rdd` `-race` `85.018s` `PASS`, `9/9` `bash -n` `PASS`)",
-			wantOK:     true,
 			wantID:     "T2",
 			wantTitle:  "Implement `Receipt.ChangedPaths`, `candidate-created-path:` normalization, out-of-scope diagnostics, and 6 reviewer/skill contract updates + TDD tests",
 			wantStatus: "done",
@@ -1650,7 +1646,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "audit_t3_emdash_backtick_done",
 			line:       "- **T3** (`S3`, `delegated`): Implement repo-scoped `organic` mode hints in `hooks/handlers.go` + tests + `rules/AGENTS.md` / `skills/` hygiene docs — `done` (`2e405be`, `+103/-5`, `internal/hooks` `-race` `34.071s` `PASS`)",
-			wantOK:     true,
 			wantID:     "T3",
 			wantTitle:  "Implement repo-scoped `organic` mode hints in `hooks/handlers.go` + tests + `rules/AGENTS.md` / `skills/` hygiene docs",
 			wantStatus: "done",
@@ -1658,7 +1653,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "audit_t4_emdash_backtick_done",
 			line:       "- **T4** (`S4`, `delegated`): Raise `defaultFailoverCooldownSec` `300 -> 900` + update `cooldown_test.go` — `done` (`a8e373d`, `+3/-3`, `internal/runner` `-race` `37.793s` `PASS`)",
-			wantOK:     true,
 			wantID:     "T4",
 			wantTitle:  "Raise `defaultFailoverCooldownSec` `300 -> 900` + update `cooldown_test.go`",
 			wantStatus: "done",
@@ -1666,7 +1660,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "audit_t5_emdash_backtick_done",
 			line:       "- **T5** (`S1-S4`, `delegated` + `inline`): Full Go `-race` + `go vet`, `bash -n`, differential check vs `main`, and independent `gentle-ai-verify --scratch` — `done` (`12/12` packages `-race` `PASS`, `go vet` `PASS`, `BASE_MAIN_TESTS=PASS`, `gentle-ai-verify` `PASS` with `0` blocking defects)",
-			wantOK:     true,
 			wantID:     "T5",
 			wantTitle:  "Full Go `-race` + `go vet`, `bash -n`, differential check vs `main`, and independent `gentle-ai-verify --scratch`",
 			wantStatus: "done",
@@ -1674,7 +1667,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "audit_t6_emdash_backtick_done",
 			line:       "- **T6** (`S1-S4`, `inline` + `delegated`): Run `gentle-odd rdd assess`, obtain user consent, run 4R RDD review slices, and confirm `rdd ack` (no ack without explicit human confirmation) — `done` (`S1` `review-8a49bbaa6edb73db` `ACK`, `S2` `review-a31e4656fdec1b39` `ACK`, `S3` `review-5bdbe86abfcd33b6` slice-boundary superseded by `S4`/`S6`, `S4` `review-2af91f6853b0affd` `ACK`, `S5` `0a8bb03` `review-2d2ac49d9088346b` `ACK`, `S6` `1493df8` `review-c9f15c6490bb019b` `ACK`; R2 `gentle-ai-verify --scratch` `PASS`; review scratch removed)",
-			wantOK:     true,
 			wantID:     "T6",
 			wantTitle:  "Run `gentle-odd rdd assess`, obtain user consent, run 4R RDD review slices, and confirm `rdd ack` (no ack without explicit human confirmation)",
 			wantStatus: "done",
@@ -1682,7 +1674,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "audit_t7_emdash_backtick_done",
 			line:       "- **T7** (`S1-S4`, `delegated` + `inline`): Release `v1.6.11` & atomic local binary/plugin sync (only after explicit confirmation) — `done` (`ed60c72`, tag `v1.6.11`, CI run `52021355361` `success`, `5` assets published, local binaries & `11` plugin files atomically synced, `agy plugin validate --strict` `PASS`)",
-			wantOK:     true,
 			wantID:     "T7",
 			wantTitle:  "Release `v1.6.11` & atomic local binary/plugin sync (only after explicit confirmation)",
 			wantStatus: "done",
@@ -1691,7 +1682,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "emdash_in_progress_underscore",
 			line:       "- **T1** (`S1`, `inline`): Build parser — `in_progress`",
-			wantOK:     true,
 			wantID:     "T1",
 			wantTitle:  "Build parser",
 			wantStatus: "in_progress",
@@ -1699,7 +1689,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "endash_in_progress_hyphenated",
 			line:       "- T2: Fix repo-scoped S1-S4 fail-closed guard – in-progress",
-			wantOK:     true,
 			wantID:     "T2",
 			wantTitle:  "Fix repo-scoped S1-S4 fail-closed guard",
 			wantStatus: "in_progress",
@@ -1707,7 +1696,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "hyphen_pending_with_dot",
 			line:       "- T3: Wait for CI - pending.",
-			wantOK:     true,
 			wantID:     "T3",
 			wantTitle:  "Wait for CI",
 			wantStatus: "pending",
@@ -1715,7 +1703,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "emdash_skipped_italic_comma",
 			line:       "- T4: Optional step — *skipped*, not needed",
-			wantOK:     true,
 			wantID:     "T4",
 			wantTitle:  "Optional step",
 			wantStatus: "skipped",
@@ -1723,7 +1710,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "endash_failed_colon",
 			line:       "- T5: Verify build – failed: exit 1",
-			wantOK:     true,
 			wantID:     "T5",
 			wantTitle:  "Verify build",
 			wantStatus: "failed",
@@ -1731,7 +1717,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "emdash_bold_done_semicolon",
 			line:       "- T6: Wire UI — **done**; verified locally",
-			wantOK:     true,
 			wantID:     "T6",
 			wantTitle:  "Wire UI",
 			wantStatus: "done",
@@ -1739,7 +1724,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "emdash_double_underscore_done",
 			line:       "- T7: Cleanup — __done__",
-			wantOK:     true,
 			wantID:     "T7",
 			wantTitle:  "Cleanup",
 			wantStatus: "done",
@@ -1747,7 +1731,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "emdash_single_underscore_in_progress",
 			line:       "- T8: Migrate — _in_progress_ (phase 2)",
-			wantOK:     true,
 			wantID:     "T8",
 			wantTitle:  "Migrate",
 			wantStatus: "in_progress",
@@ -1755,7 +1738,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "emdash_done_no_space_before_paren",
 			line:       "- T9: Compact note — done(4e88e1f)",
-			wantOK:     true,
 			wantID:     "T9",
 			wantTitle:  "Compact note",
 			wantStatus: "done",
@@ -1763,7 +1745,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "emdash_inside_trailing_parens",
 			line:       "- T10: Handle nested em-dash — `done` (a — b)",
-			wantOK:     true,
 			wantID:     "T10",
 			wantTitle:  "Handle nested em-dash",
 			wantStatus: "done",
@@ -1771,7 +1752,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "emdash_with_status_prefix_and_case_insensitive",
 			line:       "- T11: Uppercase marker — status: DONE (verified)",
-			wantOK:     true,
 			wantID:     "T11",
 			wantTitle:  "Uppercase marker",
 			wantStatus: "done",
@@ -1779,7 +1759,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "emdash_with_backtick_wrapped_status_prefix",
 			line:       "- T12: Backtick status prefix — `status: skipped` (deferred)",
-			wantOK:     true,
 			wantID:     "T12",
 			wantTitle:  "Backtick status prefix",
 			wantStatus: "skipped",
@@ -1787,7 +1766,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "checkbox_checked_strips_trailing_done_suffix",
 			line:       "- [x] T13: Checked task — `done` (`4e88e1f`, verified)",
-			wantOK:     true,
 			wantID:     "T13",
 			wantTitle:  "Checked task",
 			wantStatus: "done",
@@ -1795,7 +1773,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "checkbox_unchecked_picks_up_trailing_in_progress",
 			line:       "- [ ] T14: Unchecked task — `in_progress`",
-			wantOK:     true,
 			wantID:     "T14",
 			wantTitle:  "Unchecked task",
 			wantStatus: "in_progress",
@@ -1804,7 +1781,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "anti_fp_ordinary_prose_after_done",
 			line:       "- T15: Fix bug — done properly by caller",
-			wantOK:     true,
 			wantID:     "T15",
 			wantTitle:  "Fix bug — done properly by caller",
 			wantStatus: "pending",
@@ -1812,7 +1788,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "anti_fp_status_words_without_trailing_dash",
 			line:       "- T16 [S1] [pending]: Fix failed login when done or skipped",
-			wantOK:     true,
 			wantID:     "T16",
 			wantTitle:  "Fix failed login when done or skipped",
 			wantStatus: "pending",
@@ -1820,7 +1795,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "anti_fp_hyphenated_words_not_split",
 			line:       "- T17: Make repo-scoped S1-S4 fail-closed",
-			wantOK:     true,
 			wantID:     "T17",
 			wantTitle:  "Make repo-scoped S1-S4 fail-closed",
 			wantStatus: "pending",
@@ -1828,7 +1802,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "anti_fp_prose_after_dot",
 			line:       "- T18: Check step — done. Next check pending",
-			wantOK:     true,
 			wantID:     "T18",
 			wantTitle:  "Check step — done. Next check pending",
 			wantStatus: "pending",
@@ -1836,7 +1809,6 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "anti_fp_word_ending_with_paren",
 			line:       "- T19: Check step — note (done)",
-			wantOK:     true,
 			wantID:     "T19",
 			wantTitle:  "Check step — note (done)",
 			wantStatus: "pending",
@@ -1844,21 +1816,96 @@ func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
 		{
 			name:       "anti_fp_unbalanced_markdown_tick",
 			line:       "- T20: Check step — `done",
-			wantOK:     true,
 			wantID:     "T20",
 			wantTitle:  "Check step — `done",
 			wantStatus: "pending",
+		},
+		// R3-001: top-level dash scanning ignores dashes inside parens and inline code spans
+		{
+			name:       "r3_001_ignore_dash_status_inside_parens",
+			line:       "- T21: Fix bug — `done` (prev — failed: timeout)",
+			wantID:     "T21",
+			wantTitle:  "Fix bug",
+			wantStatus: "done",
+		},
+		{
+			name:       "r3_001_ignore_backtick_dash_status_inside_parens",
+			line:       "- T22: Audit — `done` (`S1` — `skipped`: superseded)",
+			wantID:     "T22",
+			wantTitle:  "Audit",
+			wantStatus: "done",
+		},
+		{
+			name:       "r3_001_ignore_dash_status_inside_backticks",
+			line:       "- T23: Handle `foo — done: bar`",
+			wantID:     "T23",
+			wantTitle:  "Handle `foo — done: bar`",
+			wantStatus: "pending",
+		},
+		// R3-002: explicit status markers (including pending) are never overwritten by trailing dash status
+		{
+			name:       "r3_002_explicit_bracket_pending_not_overwritten",
+			line:       "- T1 [S1] [pending]: Re-check — done",
+			wantID:     "T1",
+			wantTitle:  "Re-check — done",
+			wantStatus: "pending",
+		},
+		{
+			name:       "r3_002_explicit_inline_status_pending_not_overwritten",
+			line:       "- T2: Re-check (status: pending) — failed: timeout",
+			wantID:     "T2",
+			wantTitle:  "Re-check (status: pending) — failed: timeout",
+			wantStatus: "pending",
+		},
+		{
+			name:       "r3_002_explicit_table_pending_not_overwritten",
+			line:       "| T3 | S1 | pending | Re-check — skipped |",
+			wantID:     "T3",
+			wantTitle:  "Re-check — skipped",
+			wantStatus: "pending",
+		},
+		{
+			name:       "r3_002_checked_box_not_overwritten_by_trailing_failed",
+			line:       "- [x] T4: Shipped — failed",
+			wantID:     "T4",
+			wantTitle:  "Shipped — failed",
+			wantStatus: "done",
+		},
+		{
+			name:       "r3_002_explicit_paren_pending_not_overwritten",
+			line:       "- T5 (delegated, pending): Re-check — done",
+			wantID:     "T5",
+			wantTitle:  "Re-check — done",
+			wantStatus: "pending",
+		},
+		{
+			name:       "r3_002_explicit_pipe_pending_not_overwritten",
+			line:       "- T6 | S1 | pending | Re-check — done",
+			wantID:     "T6",
+			wantTitle:  "Re-check — done",
+			wantStatus: "pending",
+		},
+		{
+			name:       "r3_002_redundant_explicit_status_still_stripped",
+			line:       "- T7 [S1] [done]: Re-check — `done`",
+			wantID:     "T7",
+			wantTitle:  "Re-check",
+			wantStatus: "done",
+		},
+		{
+			name:       "emdash_separate_backtick_status_label_and_value",
+			line:       "- T24: Separate label — `status:` `done`",
+			wantID:     "T24",
+			wantTitle:  "Separate label",
+			wantStatus: "done",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := parseTaskLine(tc.line)
-			if ok != tc.wantOK {
-				t.Fatalf("parseTaskLine(%q) ok=%v, want %v (got=%+v)", tc.line, ok, tc.wantOK, got)
-			}
-			if !tc.wantOK {
-				return
+			if !ok {
+				t.Fatalf("parseTaskLine(%q) ok=false, want true", tc.line)
 			}
 			if got.ID != tc.wantID || got.Title != tc.wantTitle || got.Status != tc.wantStatus {
 				t.Fatalf("parseTaskLine(%q) = %+v, want {ID:%q Title:%q Status:%q}", tc.line, got, tc.wantID, tc.wantTitle, tc.wantStatus)
@@ -1948,6 +1995,57 @@ func TestHasRunningEngramMCPProcess(t *testing.T) {
 			ps:   "",
 			want: false,
 		},
+		// R3-003: strict token boundaries, Windows separators, and spaced executable paths
+		{
+			name: "reject_my_engram_mcp",
+			ps:   "my-engram mcp\n",
+			want: false,
+		},
+		{
+			name: "reject_engram2_mcp",
+			ps:   "engram2 mcp\n",
+			want: false,
+		},
+		{
+			name: "reject_engram_mcp_server",
+			ps:   "engram mcp-server\n",
+			want: false,
+		},
+		{
+			name: "reject_single_token_engram",
+			ps:   "engram\n",
+			want: false,
+		},
+		{
+			name: "windows_engram_exe_mcp",
+			ps:   `C:\bin\engram.exe mcp` + "\n",
+			want: true,
+		},
+		{
+			name: "windows_spaced_path_engram_exe_mcp",
+			ps:   `C:\Program Files\My Tools\engram.exe mcp --tools=agent` + "\n",
+			want: true,
+		},
+		{
+			name: "posix_spaced_path_engram_mcp",
+			ps:   "/Applications/My Tools/engram mcp\n",
+			want: true,
+		},
+		{
+			name: "reject_shell_wrapper_with_spaced_engram_path",
+			ps:   "zsh -c /Applications/My Tools/engram mcp\n",
+			want: false,
+		},
+		{
+			name: "reject_spaced_path_engram_mcp_server",
+			ps:   "/Applications/My Tools/engram mcp-server\n",
+			want: false,
+		},
+		{
+			name: "reject_spaced_path_my_engram_mcp",
+			ps:   "/Applications/My Tools/my-engram mcp\n",
+			want: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1959,34 +2057,44 @@ func TestHasRunningEngramMCPProcess(t *testing.T) {
 	}
 }
 
+func newEngramHTTPStub(fn roundTripFunc) *http.Client {
+	return &http.Client{
+		Timeout:   400 * time.Millisecond,
+		Transport: fn,
+	}
+}
+
+func setEngramMCPProcessProbe(fn func(context.Context) bool) {
+	engramProbeMu.Lock()
+	engramMCPProcessProbe = fn
+	engramProbeMu.Unlock()
+}
+
 func TestProbeEngramModesAndFallback(t *testing.T) {
 	origClient := engramHTTPClient
-	origProbe := engramMCPProcessProbe
+	origProbe := currentEngramMCPProcessProbe()
 	t.Cleanup(func() {
 		engramHTTPClient = origClient
-		engramMCPProcessProbe = origProbe
+		setEngramMCPProcessProbe(origProbe)
 	})
 
 	t.Run("http_200_returns_http_mode", func(t *testing.T) {
 		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
 		mcpCalled := false
-		engramMCPProcessProbe = func(context.Context) bool {
+		setEngramMCPProcessProbe(func(context.Context) bool {
 			mcpCalled = true
 			return true
-		}
-		engramHTTPClient = &http.Client{
-			Timeout: 400 * time.Millisecond,
-			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(strings.NewReader(`{"version":"2.3.4"}`)),
-					Header:     make(http.Header),
-				}, nil
-			}),
-		}
+		})
+		engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"version":"2.3.4"}`)),
+				Header:     make(http.Header),
+			}, nil
+		})
 		ok, ver, mode := probeEngram(context.Background())
-		if !ok || ver != "2.3.4" || mode != "http" {
-			t.Fatalf("probeEngram() = (%v, %q, %q), want (true, \"2.3.4\", \"http\")", ok, ver, mode)
+		if !ok || ver != "2.3.4" || mode != EngramModeHTTP {
+			t.Fatalf("probeEngram() = (%v, %q, %q), want (true, \"2.3.4\", %q)", ok, ver, mode, EngramModeHTTP)
 		}
 		if mcpCalled {
 			t.Fatal("MCP fallback must not be called when HTTP returns 200")
@@ -1996,16 +2104,13 @@ func TestProbeEngramModesAndFallback(t *testing.T) {
 	t.Run("http_fails_with_custom_url_skips_mcp_fallback", func(t *testing.T) {
 		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
 		mcpCalled := false
-		engramMCPProcessProbe = func(context.Context) bool {
+		setEngramMCPProcessProbe(func(context.Context) bool {
 			mcpCalled = true
 			return true
-		}
-		engramHTTPClient = &http.Client{
-			Timeout: 400 * time.Millisecond,
-			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return nil, errors.New("connection refused")
-			}),
-		}
+		})
+		engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})
 		ok, ver, mode := probeEngram(context.Background())
 		if ok || ver != "" || mode != "" {
 			t.Fatalf("probeEngram() = (%v, %q, %q), want (false, \"\", \"\")", ok, ver, mode)
@@ -2017,35 +2122,107 @@ func TestProbeEngramModesAndFallback(t *testing.T) {
 
 	t.Run("http_fails_no_custom_url_mcp_running", func(t *testing.T) {
 		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
-		engramMCPProcessProbe = func(context.Context) bool { return true }
-		engramHTTPClient = &http.Client{
-			Timeout: 400 * time.Millisecond,
-			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return nil, errors.New("connection refused")
-			}),
-		}
+		setEngramMCPProcessProbe(func(context.Context) bool { return true })
+		engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})
 		ok, ver, mode := probeEngram(context.Background())
-		if !ok || ver != "" || mode != "mcp" {
-			t.Fatalf("probeEngram() = (%v, %q, %q), want (true, \"\", \"mcp\")", ok, ver, mode)
+		if !ok || ver != "" || mode != EngramModeMCP {
+			t.Fatalf("probeEngram() = (%v, %q, %q), want (true, \"\", %q)", ok, ver, mode, EngramModeMCP)
+		}
+	})
+
+	t.Run("http_500_no_custom_url_falls_back_to_mcp", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
+		setEngramMCPProcessProbe(func(context.Context) bool { return true })
+		engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Body:       io.NopCloser(http.NoBody),
+				Header:     make(http.Header),
+			}, nil
+		})
+		ok, ver, mode := probeEngram(context.Background())
+		if !ok || ver != "" || mode != EngramModeMCP {
+			t.Fatalf("probeEngram() = (%v, %q, %q), want (true, \"\", %q)", ok, ver, mode, EngramModeMCP)
 		}
 	})
 
 	t.Run("http_fails_no_custom_url_mcp_not_running", func(t *testing.T) {
 		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
-		engramMCPProcessProbe = func(context.Context) bool { return false }
-		engramHTTPClient = &http.Client{
-			Timeout: 400 * time.Millisecond,
-			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusServiceUnavailable,
-					Body:       io.NopCloser(http.NoBody),
-					Header:     make(http.Header),
-				}, nil
-			}),
-		}
+		setEngramMCPProcessProbe(func(context.Context) bool { return false })
+		engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       io.NopCloser(http.NoBody),
+				Header:     make(http.Header),
+			}, nil
+		})
 		ok, ver, mode := probeEngram(context.Background())
 		if ok || ver != "" || mode != "" {
 			t.Fatalf("probeEngram() = (%v, %q, %q), want (false, \"\", \"\")", ok, ver, mode)
+		}
+	})
+
+	t.Run("canceled_ctx_skips_mcp_fallback", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
+		mcpCalled := false
+		setEngramMCPProcessProbe(func(context.Context) bool {
+			mcpCalled = true
+			return true
+		})
+		engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		ok, ver, mode := probeEngram(ctx)
+		if ok || ver != "" || mode != "" {
+			t.Fatalf("probeEngram(canceled) = (%v, %q, %q), want (false, \"\", \"\")", ok, ver, mode)
+		}
+		if mcpCalled {
+			t.Fatal("MCP fallback must not be called when ctx is canceled")
+		}
+	})
+
+	t.Run("nil_mcp_probe_returns_false_without_panic", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
+		setEngramMCPProcessProbe(nil)
+		engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})
+		ok, ver, mode := probeEngram(context.Background())
+		if ok || ver != "" || mode != "" {
+			t.Fatalf("probeEngram(nil probe) = (%v, %q, %q), want (false, \"\", \"\")", ok, ver, mode)
+		}
+	})
+
+	t.Run("collect_slow_snapshot_propagates_engram_mode", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
+		repo := t.TempDir()
+
+		engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"version":"3.0.0"}`)),
+				Header:     make(http.Header),
+			}, nil
+		})
+		setEngramMCPProcessProbe(func(context.Context) bool { return false })
+		slowHTTP := CollectSlowSnapshot(context.Background(), repo, time.Now().UTC())
+		if !slowHTTP.EngramOK || slowHTTP.EngramMode != EngramModeHTTP || slowHTTP.EngramVersion != "3.0.0" {
+			t.Fatalf("CollectSlowSnapshot(http) = (%v, %q, %q)", slowHTTP.EngramOK, slowHTTP.EngramMode, slowHTTP.EngramVersion)
+		}
+
+		engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})
+		setEngramMCPProcessProbe(func(context.Context) bool { return true })
+		slowMCP := CollectSlowSnapshot(context.Background(), repo, time.Now().UTC())
+		if !slowMCP.EngramOK || slowMCP.EngramMode != EngramModeMCP || slowMCP.EngramVersion != "" {
+			t.Fatalf("CollectSlowSnapshot(mcp) = (%v, %q, %q)", slowMCP.EngramOK, slowMCP.EngramMode, slowMCP.EngramVersion)
 		}
 	})
 }

@@ -695,14 +695,14 @@ func renderChangesSection(snap *Snapshot, folded bool, innerW int, color bool) [
 	if backendVer != "" {
 		backendText += " " + backendVer
 	}
-	engText := cliout.Style("Engram off", cliout.Amber, color)
-	if snap.EngramOK {
-		if snap.EngramMode == "mcp" {
-			engText = cliout.Style("Engram mcp", cliout.Green, color)
-		} else {
-			engText = cliout.Style("Engram ok", cliout.Green, color)
-		}
+	engLabel, engColor := "Engram off", cliout.Amber
+	switch {
+	case snap.EngramOK && snap.EngramMode == EngramModeMCP:
+		engLabel, engColor = "Engram mcp", cliout.Green
+	case snap.EngramOK:
+		engLabel, engColor = "Engram ok", cliout.Green
 	}
+	engText := cliout.Style(engLabel, engColor, color)
 	infraLine := lbl("infra") + backendText + cliout.Style(" · ", cliout.Dim, color) + engText
 
 	_ = innerW

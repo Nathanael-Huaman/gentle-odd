@@ -1365,8 +1365,8 @@ func TestRenderEngramModes(t *testing.T) {
 		wantPlain string
 		wantANSI  string
 	}{
-		{name: "mcp_mode", ok: true, mode: "mcp", wantPlain: "Engram mcp", wantANSI: cliout.Green},
-		{name: "http_mode", ok: true, mode: "http", wantPlain: "Engram ok", wantANSI: cliout.Green},
+		{name: "mcp_mode", ok: true, mode: EngramModeMCP, wantPlain: "Engram mcp", wantANSI: cliout.Green},
+		{name: "http_mode", ok: true, mode: EngramModeHTTP, wantPlain: "Engram ok", wantANSI: cliout.Green},
 		{name: "empty_mode_compat", ok: true, mode: "", wantPlain: "Engram ok", wantANSI: cliout.Green},
 		{name: "off", ok: false, mode: "", wantPlain: "Engram off", wantANSI: cliout.Amber},
 	}
@@ -1385,6 +1385,39 @@ func TestRenderEngramModes(t *testing.T) {
 			wantStyled := cliout.Style(tc.wantPlain, tc.wantANSI, true)
 			if !strings.Contains(colored, wantStyled) {
 				t.Fatalf("colored output missing %q:\n%q", wantStyled, colored)
+			}
+		})
+	}
+}
+
+func TestSnapshotJSONEngramMode(t *testing.T) {
+	cases := []struct {
+		name        string
+		mode        string
+		wantPresent bool
+		wantValue   string
+	}{
+		{name: "mcp", mode: "mcp", wantPresent: true, wantValue: "mcp"},
+		{name: "http", mode: "http", wantPresent: true, wantValue: "http"},
+		{name: "empty_omitted", mode: "", wantPresent: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(Snapshot{EngramMode: tc.mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(data, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := decoded["engram_mode"]
+			if ok != tc.wantPresent {
+				t.Fatalf("engram_mode present=%v, want %v (json=%s)", ok, tc.wantPresent, string(data))
+			}
+			if tc.wantPresent && got != tc.wantValue {
+				t.Fatalf("engram_mode=%v, want %q", got, tc.wantValue)
 			}
 		})
 	}
