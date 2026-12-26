@@ -1549,6 +1549,166 @@ func TranslateCompactV2ToGentleAI(lr LensResult, lens string, inspectedPaths []s
 	return json.Marshal(payload)
 }
 
+func normalizeRawFindingsJSON(rawFindings json.RawMessage) (json.RawMessage, bool, error) {
+	trimmed := bytes.TrimSpace(rawFindings)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return rawFindings, false, nil
+	}
+	var rawList []map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawList); err != nil {
+		return rawFindings, false, nil
+	}
+	changed := false
+	for i := range rawList {
+		item := rawList[i]
+		if item == nil {
+			continue
+		}
+		if locRaw, hasLoc := item["location"]; hasLoc {
+			if lt := bytes.TrimSpace(locRaw); len(lt) > 0 && lt[0] == '"' {
+				var loc string
+				if err := json.Unmarshal(lt, &loc); err == nil {
+					if normLoc := normalizeGentleAIPathRef(loc); normLoc != loc {
+						locBytes, mErr := json.Marshal(normLoc)
+						if mErr != nil {
+							return nil, false, mErr
+						}
+						item["location"] = locBytes
+						changed = true
+					}
+				}
+			}
+		}
+		if prRaw, hasPR := item["proof_refs"]; hasPR {
+			if pt := bytes.TrimSpace(prRaw); len(pt) > 0 && pt[0] == '[' {
+				var rawPRs []json.RawMessage
+				if err := json.Unmarshal(pt, &rawPRs); err == nil {
+					prChanged := false
+					for j := range rawPRs {
+						et := bytes.TrimSpace(rawPRs[j])
+						if len(et) == 0 || et[0] != '"' {
+							continue
+						}
+						var pr string
+						if err := json.Unmarshal(et, &pr); err == nil {
+							if normPR := normalizeGentleAIPathRef(pr); normPR != pr {
+								prBytes, mErr := json.Marshal(normPR)
+								if mErr != nil {
+									return nil, false, mErr
+								}
+								rawPRs[j] = prBytes
+								prChanged = true
+							}
+						}
+					}
+					if prChanged {
+						prsBytes, mErr := json.Marshal(rawPRs)
+						if mErr != nil {
+							return nil, false, mErr
+						}
+						item["proof_refs"] = prsBytes
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	if !changed {
+		return rawFindings, false, nil
+	}
+	out, err := json.Marshal(rawList)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
+}
+
+func normalizeCompactV2PayloadForGentleAI(extracted []byte, top map[string]json.RawMessage) ([]byte, error) {
+	if rawRR, hasCompact := top["review_result"]; hasCompact {
+		rrTrim := bytes.TrimSpace(rawRR)
+		if len(rrTrim) == 0 || rrTrim[0] != '{' {
+			return extracted, nil
+		}
+		var rr map[string]json.RawMessage
+		if err := json.Unmarshal(rrTrim, &rr); err != nil {
+			return extracted, nil
+		}
+		rawLRs, hasLRs := rr["lens_results"]
+		if !hasLRs {
+			return extracted, nil
+		}
+		lrsTrim := bytes.TrimSpace(rawLRs)
+		if len(lrsTrim) == 0 || lrsTrim[0] != '[' {
+			return extracted, nil
+		}
+		var lrs []map[string]json.RawMessage
+		if err := json.Unmarshal(lrsTrim, &lrs); err != nil {
+			return extracted, nil
+		}
+		changed := false
+		for i := range lrs {
+			if lrs[i] == nil {
+				continue
+			}
+			fRaw, hasF := lrs[i]["findings"]
+			if !hasF {
+				continue
+			}
+			normF, fChanged, err := normalizeRawFindingsJSON(fRaw)
+			if err != nil {
+				return nil, err
+			}
+			if fChanged {
+				lrs[i]["findings"] = normF
+				changed = true
+			}
+		}
+		if !changed {
+			return extracted, nil
+		}
+		lrsBytes, err := json.Marshal(lrs)
+		if err != nil {
+			return nil, err
+		}
+		rr["lens_results"] = lrsBytes
+		rrBytes, err := json.Marshal(rr)
+		if err != nil {
+			return nil, err
+		}
+		topCopy := make(map[string]json.RawMessage, len(top))
+		for k, v := range top {
+			topCopy[k] = v
+		}
+		topCopy["review_result"] = rrBytes
+		return json.Marshal(topCopy)
+	}
+	if rawF, hasF := top["findings"]; hasF {
+		normF, fChanged, err := normalizeRawFindingsJSON(rawF)
+		if err != nil {
+			return nil, err
+		}
+		if !fChanged {
+			return extracted, nil
+		}
+		topCopy := make(map[string]json.RawMessage, len(top))
+		for k, v := range top {
+			topCopy[k] = v
+		}
+		topCopy["findings"] = normF
+		return json.Marshal(topCopy)
+	}
+	return extracted, nil
+}
+
+func validateGentleAIFindingLocations(findings []LensFinding) error {
+	for i, f := range findings {
+		if !isValidProofRef(f.Location) {
+			return fmt.Errorf("finding %d invalid location %q", i, f.Location)
+		}
+	}
+	return nil
+}
+
 func parseOrTranslateLensPayload(lens string, rawJSON []byte, changedPaths []string) (LensResult, []byte, error) {
 	extracted, err := extractLensPayloadObject(rawJSON)
 	if err != nil {
@@ -1563,15 +1723,22 @@ func parseOrTranslateLensPayload(lens string, rawJSON []byte, changedPaths []str
 	_, hasFindings := top["findings"]
 
 	if hasCompact || (!hasInspection && hasFindings) {
-		lr, err := ValidateCompactV2(lens, extracted)
+		normExtracted, err := normalizeCompactV2PayloadForGentleAI(extracted, top)
 		if err != nil {
+			return LensResult{}, nil, err
+		}
+		lr, err := ValidateCompactV2(lens, normExtracted)
+		if err != nil {
+			return LensResult{}, nil, err
+		}
+		normalizeFindingsForGentleAI(lr.Findings)
+		if err := validateGentleAIFindingLocations(lr.Findings); err != nil {
 			return LensResult{}, nil, err
 		}
 		translated, err := TranslateCompactV2ToGentleAI(lr, lens, changedPaths)
 		if err != nil {
 			return LensResult{}, nil, err
 		}
-		normalizeFindingsForGentleAI(lr.Findings)
 		return lr, translated, nil
 	}
 
@@ -1611,37 +1778,21 @@ func parseOrTranslateLensPayload(lens string, rawJSON []byte, changedPaths []str
 			ProofRefs:         f.ProofRefs,
 		})
 	}
+	normalizedFindings := normalizeFindingsForGentleAI(findings)
 	if err := validateFindings(findings); err != nil {
 		return LensResult{}, nil, err
 	}
+	if err := validateGentleAIFindingLocations(findings); err != nil {
+		return LensResult{}, nil, err
+	}
 	outPayload := extracted
-	if normalizeFindingsForGentleAI(findings) {
-		var rawFindingsList []map[string]json.RawMessage
-		if err := json.Unmarshal(top["findings"], &rawFindingsList); err != nil {
-			return LensResult{}, nil, fmt.Errorf("malformed native findings JSON: %w", err)
+	if normalizedFindings {
+		normFindingsRaw, _, nErr := normalizeRawFindingsJSON(top["findings"])
+		if nErr != nil {
+			return LensResult{}, nil, nErr
 		}
-		for i := range rawFindingsList {
-			if i >= len(findings) {
-				break
-			}
-			locBytes, mErr := json.Marshal(findings[i].Location)
-			if mErr != nil {
-				return LensResult{}, nil, mErr
-			}
-			rawFindingsList[i]["location"] = locBytes
-			if _, hasPR := rawFindingsList[i]["proof_refs"]; hasPR {
-				prBytes, mErr := json.Marshal(findings[i].ProofRefs)
-				if mErr != nil {
-					return LensResult{}, nil, mErr
-				}
-				rawFindingsList[i]["proof_refs"] = prBytes
-			}
-		}
-		findingsBytes, mErr := json.Marshal(rawFindingsList)
-		if mErr != nil {
-			return LensResult{}, nil, mErr
-		}
-		top["findings"] = findingsBytes
+		top["findings"] = normFindingsRaw
+		var mErr error
 		outPayload, mErr = json.Marshal(top)
 		if mErr != nil {
 			return LensResult{}, nil, mErr
@@ -1698,27 +1849,39 @@ func formatOutOfScopeDiagnostics(findings []LensFinding, changedPaths []string) 
 	if len(changedPaths) == 0 || len(findings) == 0 {
 		return ""
 	}
-	inScope := make(map[string]bool, len(changedPaths))
-	cleanChanged := make([]string, 0, len(changedPaths))
+	normalizedChanged := make([]string, 0, len(changedPaths))
 	for _, p := range changedPaths {
-		cp := strings.TrimPrefix(strings.TrimSpace(p), "./")
-		if cp != "" && !inScope[cp] {
-			inScope[cp] = true
-			cleanChanged = append(cleanChanged, cp)
-		}
+		normalizedChanged = append(normalizedChanged, strings.TrimPrefix(strings.TrimSpace(p), "./"))
 	}
+	cleanChanged := copySortedUniquePaths(normalizedChanged)
 	if len(cleanChanged) == 0 {
 		return ""
 	}
-	var outOfScope []string
+	inScope := make(map[string]bool, len(cleanChanged))
+	for _, cp := range cleanChanged {
+		inScope[cp] = true
+	}
+	var outOfScopeLocs []string
+	var outOfScopeProofRefs []string
+	seenOutOfScopeRef := map[string]bool{}
 	for _, f := range findings {
+		id := firstNonEmpty(f.ID, "<none>")
 		fp := extractFindingLocationPath(f.Location)
 		if fp != "" && !inScope[fp] {
-			id := firstNonEmpty(f.ID, "<none>")
-			outOfScope = append(outOfScope, fmt.Sprintf("%s=%s", id, fp))
+			outOfScopeLocs = append(outOfScopeLocs, fmt.Sprintf("%s=%s", id, fp))
+		}
+		for _, pr := range f.ProofRefs {
+			pp := extractFindingLocationPath(pr)
+			if pp != "" && !inScope[pp] {
+				entry := fmt.Sprintf("%s=%s", id, pp)
+				if !seenOutOfScopeRef[entry] {
+					seenOutOfScopeRef[entry] = true
+					outOfScopeProofRefs = append(outOfScopeProofRefs, entry)
+				}
+			}
 		}
 	}
-	if len(outOfScope) == 0 {
+	if len(outOfScopeLocs) == 0 && len(outOfScopeProofRefs) == 0 {
 		return ""
 	}
 	const maxFrozenPathsInError = 20
@@ -1729,11 +1892,15 @@ func formatOutOfScopeDiagnostics(findings []LensFinding, changedPaths []string) 
 		display = display[:maxFrozenPathsInError]
 		extraSuffix = fmt.Sprintf(", ... (+%d more)", extra)
 	}
-	return fmt.Sprintf("out_of_scope_locations=[%s]; frozen_changed_paths=[%s%s]",
-		strings.Join(outOfScope, ", "),
-		strings.Join(display, ", "),
-		extraSuffix,
-	)
+	var diagParts []string
+	if len(outOfScopeLocs) > 0 {
+		diagParts = append(diagParts, fmt.Sprintf("out_of_scope_locations=[%s]", strings.Join(outOfScopeLocs, ", ")))
+	}
+	if len(outOfScopeProofRefs) > 0 {
+		diagParts = append(diagParts, fmt.Sprintf("out_of_scope_proof_refs=[%s]", strings.Join(outOfScopeProofRefs, ", ")))
+	}
+	diagParts = append(diagParts, fmt.Sprintf("frozen_changed_paths=[%s%s]", strings.Join(display, ", "), extraSuffix))
+	return strings.Join(diagParts, "; ")
 }
 
 func enrichCaptureResultError(err error, lr LensResult, changedPaths []string) error {
