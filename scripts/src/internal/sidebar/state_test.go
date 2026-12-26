@@ -1,11 +1,16 @@
 package sidebar
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"gentle-odd/internal/rdd"
 )
@@ -1604,6 +1609,443 @@ func TestCollectRDDStatusAckPreservedOnDetachedAndWorkingTree(t *testing.T) {
 		if wtGot.Status != "acknowledged" || wtGot.Lineage != wtRec.LineageID || wtGot.ReviewDue || wtGot.Tier != "high_risk" {
 			t.Fatalf("working-tree ack: collectRDDStatus = (%q, %q, %v, %q), want (%q, %q, false, %q)",
 				wtGot.Status, wtGot.Lineage, wtGot.ReviewDue, wtGot.Tier, "acknowledged", wtRec.LineageID, "high_risk")
+		}
+	})
+}
+
+func TestParseTaskLineTrailingDashStatuses(t *testing.T) {
+	cases := []struct {
+		name       string
+		line       string
+		wantOK     bool
+		wantID     string
+		wantTitle  string
+		wantStatus string
+	}{
+		// Exact lines from odd/tasks/audit-v1610-improvements.md
+		{
+			name:       "audit_t0_emdash_backtick_done",
+			line:       "- **T0** (`S5`, `inline`): Clean `1,016` orphaned `brain/` directories on disk (`651.3 MB`) — `done` (`1,016` deleted, `651.3 MB` freed, `77` active `.db` conversations intact, `brain/` `1.7G -> 1.0G`).",
+			wantOK:     true,
+			wantID:     "T0",
+			wantTitle:  "Clean `1,016` orphaned `brain/` directories on disk (`651.3 MB`)",
+			wantStatus: "done",
+		},
+		{
+			name:       "audit_t1_emdash_backtick_done",
+			line:       "- **T1** (`S1`, `delegated`): Implement fail-closed child `brain/<convID>` cleanup + TDD tests in `runner.go`/`runner_test.go` — `done` (`4e88e1f`, `+328/-2`, `internal/runner` `-race` `39.027s` `PASS`)",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Implement fail-closed child `brain/<convID>` cleanup + TDD tests in `runner.go`/`runner_test.go`",
+			wantStatus: "done",
+		},
+		{
+			name:       "audit_t2_emdash_backtick_done",
+			line:       "- **T2** (`S2`, `delegated`): Implement `Receipt.ChangedPaths`, `candidate-created-path:` normalization, out-of-scope diagnostics, and 6 reviewer/skill contract updates + TDD tests — `done` (`3256243` `+95/-24`, `55124ce` `+426/-23`, `internal/rdd` `-race` `85.018s` `PASS`, `9/9` `bash -n` `PASS`)",
+			wantOK:     true,
+			wantID:     "T2",
+			wantTitle:  "Implement `Receipt.ChangedPaths`, `candidate-created-path:` normalization, out-of-scope diagnostics, and 6 reviewer/skill contract updates + TDD tests",
+			wantStatus: "done",
+		},
+		{
+			name:       "audit_t3_emdash_backtick_done",
+			line:       "- **T3** (`S3`, `delegated`): Implement repo-scoped `organic` mode hints in `hooks/handlers.go` + tests + `rules/AGENTS.md` / `skills/` hygiene docs — `done` (`2e405be`, `+103/-5`, `internal/hooks` `-race` `34.071s` `PASS`)",
+			wantOK:     true,
+			wantID:     "T3",
+			wantTitle:  "Implement repo-scoped `organic` mode hints in `hooks/handlers.go` + tests + `rules/AGENTS.md` / `skills/` hygiene docs",
+			wantStatus: "done",
+		},
+		{
+			name:       "audit_t4_emdash_backtick_done",
+			line:       "- **T4** (`S4`, `delegated`): Raise `defaultFailoverCooldownSec` `300 -> 900` + update `cooldown_test.go` — `done` (`a8e373d`, `+3/-3`, `internal/runner` `-race` `37.793s` `PASS`)",
+			wantOK:     true,
+			wantID:     "T4",
+			wantTitle:  "Raise `defaultFailoverCooldownSec` `300 -> 900` + update `cooldown_test.go`",
+			wantStatus: "done",
+		},
+		{
+			name:       "audit_t5_emdash_backtick_done",
+			line:       "- **T5** (`S1-S4`, `delegated` + `inline`): Full Go `-race` + `go vet`, `bash -n`, differential check vs `main`, and independent `gentle-ai-verify --scratch` — `done` (`12/12` packages `-race` `PASS`, `go vet` `PASS`, `BASE_MAIN_TESTS=PASS`, `gentle-ai-verify` `PASS` with `0` blocking defects)",
+			wantOK:     true,
+			wantID:     "T5",
+			wantTitle:  "Full Go `-race` + `go vet`, `bash -n`, differential check vs `main`, and independent `gentle-ai-verify --scratch`",
+			wantStatus: "done",
+		},
+		{
+			name:       "audit_t6_emdash_backtick_done",
+			line:       "- **T6** (`S1-S4`, `inline` + `delegated`): Run `gentle-odd rdd assess`, obtain user consent, run 4R RDD review slices, and confirm `rdd ack` (no ack without explicit human confirmation) — `done` (`S1` `review-8a49bbaa6edb73db` `ACK`, `S2` `review-a31e4656fdec1b39` `ACK`, `S3` `review-5bdbe86abfcd33b6` slice-boundary superseded by `S4`/`S6`, `S4` `review-2af91f6853b0affd` `ACK`, `S5` `0a8bb03` `review-2d2ac49d9088346b` `ACK`, `S6` `1493df8` `review-c9f15c6490bb019b` `ACK`; R2 `gentle-ai-verify --scratch` `PASS`; review scratch removed)",
+			wantOK:     true,
+			wantID:     "T6",
+			wantTitle:  "Run `gentle-odd rdd assess`, obtain user consent, run 4R RDD review slices, and confirm `rdd ack` (no ack without explicit human confirmation)",
+			wantStatus: "done",
+		},
+		{
+			name:       "audit_t7_emdash_backtick_done",
+			line:       "- **T7** (`S1-S4`, `delegated` + `inline`): Release `v1.6.11` & atomic local binary/plugin sync (only after explicit confirmation) — `done` (`ed60c72`, tag `v1.6.11`, CI run `52021355361` `success`, `5` assets published, local binaries & `11` plugin files atomically synced, `agy plugin validate --strict` `PASS`)",
+			wantOK:     true,
+			wantID:     "T7",
+			wantTitle:  "Release `v1.6.11` & atomic local binary/plugin sync (only after explicit confirmation)",
+			wantStatus: "done",
+		},
+		// All statuses, separators, markdown wrappers, and trailing delimiters
+		{
+			name:       "emdash_in_progress_underscore",
+			line:       "- **T1** (`S1`, `inline`): Build parser — `in_progress`",
+			wantOK:     true,
+			wantID:     "T1",
+			wantTitle:  "Build parser",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "endash_in_progress_hyphenated",
+			line:       "- T2: Fix repo-scoped S1-S4 fail-closed guard – in-progress",
+			wantOK:     true,
+			wantID:     "T2",
+			wantTitle:  "Fix repo-scoped S1-S4 fail-closed guard",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "hyphen_pending_with_dot",
+			line:       "- T3: Wait for CI - pending.",
+			wantOK:     true,
+			wantID:     "T3",
+			wantTitle:  "Wait for CI",
+			wantStatus: "pending",
+		},
+		{
+			name:       "emdash_skipped_italic_comma",
+			line:       "- T4: Optional step — *skipped*, not needed",
+			wantOK:     true,
+			wantID:     "T4",
+			wantTitle:  "Optional step",
+			wantStatus: "skipped",
+		},
+		{
+			name:       "endash_failed_colon",
+			line:       "- T5: Verify build – failed: exit 1",
+			wantOK:     true,
+			wantID:     "T5",
+			wantTitle:  "Verify build",
+			wantStatus: "failed",
+		},
+		{
+			name:       "emdash_bold_done_semicolon",
+			line:       "- T6: Wire UI — **done**; verified locally",
+			wantOK:     true,
+			wantID:     "T6",
+			wantTitle:  "Wire UI",
+			wantStatus: "done",
+		},
+		{
+			name:       "emdash_double_underscore_done",
+			line:       "- T7: Cleanup — __done__",
+			wantOK:     true,
+			wantID:     "T7",
+			wantTitle:  "Cleanup",
+			wantStatus: "done",
+		},
+		{
+			name:       "emdash_single_underscore_in_progress",
+			line:       "- T8: Migrate — _in_progress_ (phase 2)",
+			wantOK:     true,
+			wantID:     "T8",
+			wantTitle:  "Migrate",
+			wantStatus: "in_progress",
+		},
+		{
+			name:       "emdash_done_no_space_before_paren",
+			line:       "- T9: Compact note — done(4e88e1f)",
+			wantOK:     true,
+			wantID:     "T9",
+			wantTitle:  "Compact note",
+			wantStatus: "done",
+		},
+		{
+			name:       "emdash_inside_trailing_parens",
+			line:       "- T10: Handle nested em-dash — `done` (a — b)",
+			wantOK:     true,
+			wantID:     "T10",
+			wantTitle:  "Handle nested em-dash",
+			wantStatus: "done",
+		},
+		{
+			name:       "emdash_with_status_prefix_and_case_insensitive",
+			line:       "- T11: Uppercase marker — status: DONE (verified)",
+			wantOK:     true,
+			wantID:     "T11",
+			wantTitle:  "Uppercase marker",
+			wantStatus: "done",
+		},
+		{
+			name:       "emdash_with_backtick_wrapped_status_prefix",
+			line:       "- T12: Backtick status prefix — `status: skipped` (deferred)",
+			wantOK:     true,
+			wantID:     "T12",
+			wantTitle:  "Backtick status prefix",
+			wantStatus: "skipped",
+		},
+		{
+			name:       "checkbox_checked_strips_trailing_done_suffix",
+			line:       "- [x] T13: Checked task — `done` (`4e88e1f`, verified)",
+			wantOK:     true,
+			wantID:     "T13",
+			wantTitle:  "Checked task",
+			wantStatus: "done",
+		},
+		{
+			name:       "checkbox_unchecked_picks_up_trailing_in_progress",
+			line:       "- [ ] T14: Unchecked task — `in_progress`",
+			wantOK:     true,
+			wantID:     "T14",
+			wantTitle:  "Unchecked task",
+			wantStatus: "in_progress",
+		},
+		// Anti-false-positive regressions
+		{
+			name:       "anti_fp_ordinary_prose_after_done",
+			line:       "- T15: Fix bug — done properly by caller",
+			wantOK:     true,
+			wantID:     "T15",
+			wantTitle:  "Fix bug — done properly by caller",
+			wantStatus: "pending",
+		},
+		{
+			name:       "anti_fp_status_words_without_trailing_dash",
+			line:       "- T16 [S1] [pending]: Fix failed login when done or skipped",
+			wantOK:     true,
+			wantID:     "T16",
+			wantTitle:  "Fix failed login when done or skipped",
+			wantStatus: "pending",
+		},
+		{
+			name:       "anti_fp_hyphenated_words_not_split",
+			line:       "- T17: Make repo-scoped S1-S4 fail-closed",
+			wantOK:     true,
+			wantID:     "T17",
+			wantTitle:  "Make repo-scoped S1-S4 fail-closed",
+			wantStatus: "pending",
+		},
+		{
+			name:       "anti_fp_prose_after_dot",
+			line:       "- T18: Check step — done. Next check pending",
+			wantOK:     true,
+			wantID:     "T18",
+			wantTitle:  "Check step — done. Next check pending",
+			wantStatus: "pending",
+		},
+		{
+			name:       "anti_fp_word_ending_with_paren",
+			line:       "- T19: Check step — note (done)",
+			wantOK:     true,
+			wantID:     "T19",
+			wantTitle:  "Check step — note (done)",
+			wantStatus: "pending",
+		},
+		{
+			name:       "anti_fp_unbalanced_markdown_tick",
+			line:       "- T20: Check step — `done",
+			wantOK:     true,
+			wantID:     "T20",
+			wantTitle:  "Check step — `done",
+			wantStatus: "pending",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseTaskLine(tc.line)
+			if ok != tc.wantOK {
+				t.Fatalf("parseTaskLine(%q) ok=%v, want %v (got=%+v)", tc.line, ok, tc.wantOK, got)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if got.ID != tc.wantID || got.Title != tc.wantTitle || got.Status != tc.wantStatus {
+				t.Fatalf("parseTaskLine(%q) = %+v, want {ID:%q Title:%q Status:%q}", tc.line, got, tc.wantID, tc.wantTitle, tc.wantStatus)
+			}
+		})
+	}
+
+	t.Run("empty_clean_title_from_leading_dash", func(t *testing.T) {
+		st, clean, ok := parseTrailingDashStatus(" — `done`")
+		if !ok || st != "done" || clean != "" {
+			t.Fatalf("parseTrailingDashStatus() = (%q, %q, %v), want (\"done\", \"\", true)", st, clean, ok)
+		}
+	})
+}
+
+func TestParseFeatureTasksAuditV1610Fixture(t *testing.T) {
+	root := t.TempDir()
+	tasksDir := filepath.Join(root, "odd", "tasks")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := `# Audit v1.6.10 Improvements
+
+## Tasks
+- **T0** (` + "`S5`" + `, ` + "`inline`" + `): Clean orphaned dirs — ` + "`done`" + ` (ok).
+- **T1** (` + "`S1`" + `, ` + "`delegated`" + `): Cleanup — ` + "`done`" + ` (` + "`4e88e1f`" + `)
+- **T2** (` + "`S2`" + `, ` + "`delegated`" + `): ChangedPaths — ` + "`done`" + ` (` + "`3256243`" + `)
+- **T3** (` + "`S3`" + `, ` + "`delegated`" + `): Mode hints — ` + "`done`" + ` (` + "`2e405be`" + `)
+- **T4** (` + "`S4`" + `, ` + "`delegated`" + `): Cooldown — ` + "`done`" + ` (` + "`a8e373d`" + `)
+- **T5** (` + "`S1-S4`" + `, ` + "`delegated`" + ` + ` + "`inline`" + `): Full suite — ` + "`done`" + ` (pass)
+- **T6** (` + "`S1-S4`" + `, ` + "`inline`" + ` + ` + "`delegated`" + `): RDD review — ` + "`done`" + ` (ack)
+- **T7** (` + "`S1-S4`" + `, ` + "`delegated`" + ` + ` + "`inline`" + `): Release v1.6.11 — ` + "`done`" + ` (` + "`ed60c72`" + `)
+
+## Log
+- L1: done
+`
+	if err := os.WriteFile(filepath.Join(tasksDir, "audit-v1610-improvements.md"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ft := ParseFeatureTasks(root)
+	if ft == nil {
+		t.Fatal("ParseFeatureTasks returned nil")
+	}
+	if ft.Done != 8 || ft.Total != 8 {
+		t.Fatalf("got done=%d total=%d items=%+v, want 8/8", ft.Done, ft.Total, ft.Items)
+	}
+}
+
+func TestHasRunningEngramMCPProcess(t *testing.T) {
+	cases := []struct {
+		name string
+		ps   string
+		want bool
+	}{
+		{
+			name: "bare_engram_mcp",
+			ps:   "engram mcp --tools=agent\n",
+			want: true,
+		},
+		{
+			name: "homebrew_absolute_path_engram_mcp",
+			ps:   "/usr/sbin/syslogd\n/opt/homebrew/bin/engram mcp --tools=agent\n",
+			want: true,
+		},
+		{
+			name: "engram_exe_mcp",
+			ps:   "/tmp/engram.exe mcp\n",
+			want: true,
+		},
+		{
+			name: "reject_zsh_grep_wrapper",
+			ps:   "zsh -c ps -axo args= | grep engram mcp\n",
+			want: false,
+		},
+		{
+			name: "reject_grep_bracket_pattern",
+			ps:   "grep -i [e]ngram mcp\n",
+			want: false,
+		},
+		{
+			name: "reject_engram_serve",
+			ps:   "/opt/homebrew/bin/engram serve\n",
+			want: false,
+		},
+		{
+			name: "reject_empty_output",
+			ps:   "",
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasRunningEngramMCPProcess(tc.ps); got != tc.want {
+				t.Fatalf("hasRunningEngramMCPProcess(%q) = %v, want %v", tc.ps, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProbeEngramModesAndFallback(t *testing.T) {
+	origClient := engramHTTPClient
+	origProbe := engramMCPProcessProbe
+	t.Cleanup(func() {
+		engramHTTPClient = origClient
+		engramMCPProcessProbe = origProbe
+	})
+
+	t.Run("http_200_returns_http_mode", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
+		mcpCalled := false
+		engramMCPProcessProbe = func(context.Context) bool {
+			mcpCalled = true
+			return true
+		}
+		engramHTTPClient = &http.Client{
+			Timeout: 400 * time.Millisecond,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"version":"2.3.4"}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+		ok, ver, mode := probeEngram(context.Background())
+		if !ok || ver != "2.3.4" || mode != "http" {
+			t.Fatalf("probeEngram() = (%v, %q, %q), want (true, \"2.3.4\", \"http\")", ok, ver, mode)
+		}
+		if mcpCalled {
+			t.Fatal("MCP fallback must not be called when HTTP returns 200")
+		}
+	})
+
+	t.Run("http_fails_with_custom_url_skips_mcp_fallback", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+		mcpCalled := false
+		engramMCPProcessProbe = func(context.Context) bool {
+			mcpCalled = true
+			return true
+		}
+		engramHTTPClient = &http.Client{
+			Timeout: 400 * time.Millisecond,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("connection refused")
+			}),
+		}
+		ok, ver, mode := probeEngram(context.Background())
+		if ok || ver != "" || mode != "" {
+			t.Fatalf("probeEngram() = (%v, %q, %q), want (false, \"\", \"\")", ok, ver, mode)
+		}
+		if mcpCalled {
+			t.Fatal("MCP fallback must not be called when GENTLE_ODD_ENGRAM_HEALTH_URL is explicitly set")
+		}
+	})
+
+	t.Run("http_fails_no_custom_url_mcp_running", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
+		engramMCPProcessProbe = func(context.Context) bool { return true }
+		engramHTTPClient = &http.Client{
+			Timeout: 400 * time.Millisecond,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("connection refused")
+			}),
+		}
+		ok, ver, mode := probeEngram(context.Background())
+		if !ok || ver != "" || mode != "mcp" {
+			t.Fatalf("probeEngram() = (%v, %q, %q), want (true, \"\", \"mcp\")", ok, ver, mode)
+		}
+	})
+
+	t.Run("http_fails_no_custom_url_mcp_not_running", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
+		engramMCPProcessProbe = func(context.Context) bool { return false }
+		engramHTTPClient = &http.Client{
+			Timeout: 400 * time.Millisecond,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Body:       io.NopCloser(http.NoBody),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+		ok, ver, mode := probeEngram(context.Background())
+		if ok || ver != "" || mode != "" {
+			t.Fatalf("probeEngram() = (%v, %q, %q), want (false, \"\", \"\")", ok, ver, mode)
 		}
 	})
 }

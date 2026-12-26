@@ -1355,3 +1355,38 @@ func TestModelUsageHeliumBuiltInPricing(t *testing.T) {
 	}
 }
 
+func TestRenderEngramModes(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		ok        bool
+		mode      string
+		wantPlain string
+		wantANSI  string
+	}{
+		{name: "mcp_mode", ok: true, mode: "mcp", wantPlain: "Engram mcp", wantANSI: cliout.Green},
+		{name: "http_mode", ok: true, mode: "http", wantPlain: "Engram ok", wantANSI: cliout.Green},
+		{name: "empty_mode_compat", ok: true, mode: "", wantPlain: "Engram ok", wantANSI: cliout.Green},
+		{name: "off", ok: false, mode: "", wantPlain: "Engram off", wantANSI: cliout.Amber},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := sampleSnapshot(now)
+			snap.EngramOK = tc.ok
+			snap.EngramMode = tc.mode
+
+			plain := Render(snap, ViewState{Width: 50}, false)
+			if !strings.Contains(plain, tc.wantPlain) {
+				t.Fatalf("plain output missing %q:\n%s", tc.wantPlain, plain)
+			}
+			colored := Render(snap, ViewState{Width: 50}, true)
+			wantStyled := cliout.Style(tc.wantPlain, tc.wantANSI, true)
+			if !strings.Contains(colored, wantStyled) {
+				t.Fatalf("colored output missing %q:\n%q", wantStyled, colored)
+			}
+		})
+	}
+}
+

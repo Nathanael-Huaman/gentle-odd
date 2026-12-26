@@ -39,6 +39,7 @@ var (
 	bareGitSHARe          = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 	inlineStatusMarkerRe  = regexp.MustCompile("(?i)\\bstatus:\\s*[`*_]*(in_progress|in-progress|done|skipped|failed|pending)\\b")
 	engramHTTPClient      = &http.Client{Timeout: engramTimeout}
+	engramMCPProcessProbe = defaultEngramMCPProcessProbe
 )
 
 // TaskItem represents one parsed task line from odd/tasks/*.md.
@@ -109,6 +110,7 @@ type Snapshot struct {
 	RDDTier           string                   `json:"rdd_tier,omitempty"`
 	EngramOK          bool                     `json:"engram_ok"`
 	EngramVersion     string                   `json:"engram_version,omitempty"`
+	EngramMode        string                   `json:"engram_mode,omitempty"`
 }
 
 // SlowSnapshot holds the slower repository/process probes that can be cached briefly across 1s ticks.
@@ -127,6 +129,7 @@ type SlowSnapshot struct {
 	RDDTier           string
 	EngramOK          bool
 	EngramVersion     string
+	EngramMode        string
 }
 
 // CollectSnapshot gathers live telemetry, quota, feature tasks, git summary, RDD, and Engram health.
@@ -158,6 +161,7 @@ func CollectSnapshot(ctx context.Context, cwd string, opts CollectOptions) *Snap
 		RDDTier:           slow.RDDTier,
 		EngramOK:          slow.EngramOK,
 		EngramVersion:     slow.EngramVersion,
+		EngramMode:        slow.EngramMode,
 	}
 
 	MergeFastState(ctx, snap, root, opts, now)
@@ -189,7 +193,7 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 	}
 
 	rddSum := collectRDDStatus(repoRoot, gitSum)
-	engOK, engVer := probeEngram(ctx)
+	engOK, engVer, engMode := probeEngram(ctx)
 
 	return SlowSnapshot{
 		CollectedAt:       now,
@@ -206,6 +210,7 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 		RDDTier:           rddSum.Tier,
 		EngramOK:          engOK,
 		EngramVersion:     engVer,
+		EngramMode:        engMode,
 	}
 }
 
@@ -579,11 +584,28 @@ func resolveRDDStatus(rep *rdd.StatusReport, statusErr error, ass *rdd.Assessmen
 	return out
 }
 
-func probeEngram(ctx context.Context) (bool, string) {
-	url := strings.TrimSpace(os.Getenv("GENTLE_ODD_ENGRAM_HEALTH_URL"))
+func probeEngram(ctx context.Context) (ok bool, version string, mode string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	customURL := strings.TrimSpace(os.Getenv("GENTLE_ODD_ENGRAM_HEALTH_URL"))
+	url := customURL
 	if url == "" {
 		url = defaultEngramURL
 	}
+	if httpOK, httpVer := probeEngramHTTP(ctx, url); httpOK {
+		return true, httpVer, "http"
+	}
+	if customURL != "" {
+		return false, "", ""
+	}
+	if engramMCPProcessProbe != nil && engramMCPProcessProbe(ctx) {
+		return true, "", "mcp"
+	}
+	return false, "", ""
+}
+
+func probeEngramHTTP(ctx context.Context, url string) (bool, string) {
 	reqCtx, cancel := context.WithTimeout(ctx, engramTimeout)
 	defer cancel()
 
@@ -607,6 +629,34 @@ func probeEngram(ctx context.Context) (bool, string) {
 		return true, strings.TrimSpace(body.Version)
 	}
 	return true, ""
+}
+
+func defaultEngramMCPProcessProbe(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pCtx, cancel := context.WithTimeout(ctx, engramTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(pCtx, "ps", "-axo", "args=")
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return hasRunningEngramMCPProcess(string(out))
+}
+
+func hasRunningEngramMCPProcess(psOutput string) bool {
+	for _, line := range strings.Split(psOutput, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		base := filepath.Base(fields[0])
+		if (base == "engram" || base == "engram.exe") && fields[1] == "mcp" {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseFeatureTasks scans <repoRoot>/odd/tasks/*.md, selects the most recently modified .md file,
@@ -839,6 +889,7 @@ func parseTaskLine(line string) (TaskItem, bool) {
 	inlineTitle, bracketStatus := parseTaskBracketHeader(afterID)
 
 	status := "pending"
+	fromInlineStatus := false
 	if doneBox {
 		status = "done"
 	} else if bracketStatus != "" {
@@ -854,6 +905,7 @@ func parseTaskLine(line string) (TaskItem, bool) {
 			if m := inlineStatusMarkerRe.FindStringSubmatch(rest); len(m) == 2 {
 				if st, ok := parseStatusMarker(m[1]); ok {
 					status = st
+					fromInlineStatus = true
 				}
 			}
 		}
@@ -872,6 +924,18 @@ func parseTaskLine(line string) (TaskItem, bool) {
 	}
 	if title == "" {
 		title = fallbackMetadataTitle(segments[1:])
+	}
+	if st, cleanTitle, ok := parseTrailingDashStatus(title); ok {
+		if !doneBox && status == "pending" {
+			status = st
+			if cleanTitle != "" {
+				title = cleanTitle
+			}
+		} else if (doneBox && st == "done") || (fromInlineStatus && st == status) {
+			if cleanTitle != "" {
+				title = cleanTitle
+			}
+		}
 	}
 	title = stripLeadingCommitSHA(title)
 	if title == "" {
@@ -1157,6 +1221,163 @@ var taskStatusCandidates = []struct {
 	{"skipped", "skipped"},
 	{"failed", "failed"},
 	{"pending", "pending"},
+}
+
+var trailingDashSeparators = []string{" — ", " – ", " - "}
+
+func findLastDashSeparator(s string) (start, end int, ok bool) {
+	bestStart := -1
+	bestEnd := -1
+	for _, sep := range trailingDashSeparators {
+		if idx := strings.LastIndex(s, sep); idx > bestStart {
+			bestStart = idx
+			bestEnd = idx + len(sep)
+		}
+	}
+	if bestStart < 0 {
+		return 0, 0, false
+	}
+	return bestStart, bestEnd, true
+}
+
+// parseTrailingDashStatus scans title from right to left for " — ", " – ", or " - "
+// followed strictly by an optional status: prefix, a normalized status token (bare
+// or balanced inline markdown), and an allowed trailing delimiter (EOF, ".", "(",
+// ":", ",", or ";"). Ordinary prose after a status word is never matched.
+func parseTrailingDashStatus(title string) (status, cleanTitle string, ok bool) {
+	searchEnd := len(title)
+	for searchEnd > 0 {
+		start, end, found := findLastDashSeparator(title[:searchEnd])
+		if !found {
+			return "", "", false
+		}
+		rhs := strings.TrimSpace(title[end:])
+		if st, matched := parseTrailingStatusSuffix(rhs); matched {
+			return st, strings.TrimSpace(title[:start]), true
+		}
+		searchEnd = start
+	}
+	return "", "", false
+}
+
+func parseTrailingStatusSuffix(rhs string) (string, bool) {
+	cur := strings.TrimSpace(rhs)
+	if cur == "" {
+		return "", false
+	}
+
+	if strings.HasPrefix(strings.ToLower(cur), "status:") {
+		cur = strings.TrimSpace(cur[len("status:"):])
+	} else if inner, rest, ok := consumeLeadingMarkdownSpan(cur); ok {
+		if strings.ToLower(stripInlineMarkdown(inner)) == "status:" {
+			cur = strings.TrimSpace(rest)
+		}
+	}
+	if cur == "" {
+		return "", false
+	}
+
+	var token string
+	var after string
+	if inner, rest, ok := consumeLeadingMarkdownSpan(cur); ok {
+		unwrapped := stripInlineMarkdown(inner)
+		if strings.HasPrefix(strings.ToLower(unwrapped), "status:") {
+			unwrapped = strings.TrimSpace(stripInlineMarkdown(strings.TrimSpace(unwrapped[len("status:"):])))
+		}
+		token = unwrapped
+		after = rest
+	} else if isLeadingMarkdownDelimiter(cur) {
+		return "", false
+	} else {
+		low := strings.ToLower(cur)
+		matched := false
+		for _, cand := range taskStatusCandidates {
+			if strings.HasPrefix(low, cand.prefix) {
+				token = cand.prefix
+				after = cur[len(cand.prefix):]
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return "", false
+		}
+	}
+
+	lowTok := strings.ToLower(token)
+	status := ""
+	for _, cand := range taskStatusCandidates {
+		if lowTok == cand.prefix {
+			status = cand.status
+			break
+		}
+	}
+	if status == "" || !hasValidTrailingStatusDelimiter(after) {
+		return "", false
+	}
+	return status, true
+}
+
+func isLeadingMarkdownDelimiter(s string) bool {
+	return strings.HasPrefix(s, "`") || strings.HasPrefix(s, "*") || strings.HasPrefix(s, "_")
+}
+
+func consumeLeadingMarkdownSpan(s string) (inner, rest string, ok bool) {
+	switch {
+	case strings.HasPrefix(s, "`"):
+		end := strings.IndexByte(s[1:], '`')
+		if end <= 0 {
+			return "", "", false
+		}
+		return s[1 : 1+end], s[2+end:], true
+	case strings.HasPrefix(s, "**"):
+		end := strings.Index(s[2:], "**")
+		if end <= 0 {
+			return "", "", false
+		}
+		return s[2 : 2+end], s[4+end:], true
+	case strings.HasPrefix(s, "__"):
+		end := strings.Index(s[2:], "__")
+		if end <= 0 {
+			return "", "", false
+		}
+		return s[2 : 2+end], s[4+end:], true
+	case strings.HasPrefix(s, "*"):
+		end := strings.IndexByte(s[1:], '*')
+		if end <= 0 {
+			return "", "", false
+		}
+		return s[1 : 1+end], s[2+end:], true
+	case strings.HasPrefix(s, "_"):
+		for j := 1; j < len(s); j++ {
+			if s[j] != '_' {
+				continue
+			}
+			prevAlnum := isASCIIAlnum(s[j-1])
+			nextAlnum := j+1 < len(s) && isASCIIAlnum(s[j+1])
+			if prevAlnum && nextAlnum {
+				continue
+			}
+			if j == 1 {
+				return "", "", false
+			}
+			return s[1:j], s[j+1:], true
+		}
+		return "", "", false
+	default:
+		return "", "", false
+	}
+}
+
+func hasValidTrailingStatusDelimiter(after string) bool {
+	if after == "" || after == "." {
+		return true
+	}
+	trimmedLeft := strings.TrimLeft(after, " \t")
+	if strings.HasPrefix(trimmedLeft, "(") {
+		return true
+	}
+	return strings.HasPrefix(after, ":") || strings.HasPrefix(after, ",") || strings.HasPrefix(after, ";")
 }
 
 // parseParenMetadataTag accepts a leading parenthesized tag only when every

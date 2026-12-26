@@ -296,6 +296,7 @@ func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color b
 			RDDTier:           slow.RDDTier,
 			EngramOK:          slow.EngramOK,
 			EngramVersion:     slow.EngramVersion,
+			EngramMode:        slow.EngramMode,
 		}
 		MergeFastState(ctx, snap, repoRoot, CollectOptions{
 			CacheOnlyQuota: true,
