@@ -5114,6 +5114,8 @@ func TestChildConversationCleanupAndOptOuts(t *testing.T) {
 	t.Setenv(EnvKeepChildSessions, "")
 
 	stubDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", filepath.Join(stubDir, "brain"))
+	t.Setenv(EnvConversationsDir, filepath.Join(stubDir, "conversations"))
 	cleanedFile := filepath.Join(stubDir, "cleaned.txt")
 	modeFile := filepath.Join(stubDir, "mode.txt")
 	stub := filepath.Join(stubDir, "agy-conv-clean.sh")
@@ -5298,6 +5300,279 @@ esac
 	}
 	if got := readCleaned(); len(got) != 0 {
 		t.Fatalf("root conversation ID must never be deleted, got %v", got)
+	}
+}
+
+func TestChildConversationBrainCleanupFailClosed(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+	t.Setenv(EnvKeepChildSessions, "")
+
+	stubDir := t.TempDir()
+	rootDir := filepath.Join(stubDir, "antigravity-cli")
+	brainDir := filepath.Join(rootDir, "brain")
+	convDir := filepath.Join(rootDir, "conversations")
+	if err := os.MkdirAll(brainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", brainDir)
+	t.Setenv(EnvConversationsDir, "")
+
+	modeFile := filepath.Join(stubDir, "mode.txt")
+	convDirFile := filepath.Join(stubDir, "convdir.txt")
+	if err := os.WriteFile(convDirFile, []byte(convDir), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stub := filepath.Join(stubDir, "agy-brain-clean.sh")
+	script := `#!/bin/sh
+MODE=$(cat "` + modeFile + `" 2>/dev/null || echo delete-db)
+CONVDIR=$(cat "` + convDirFile + `" 2>/dev/null)
+if [ "$1" = "conversations" ] && [ "$2" = "clean" ] && [ "$3" = "-y" ]; then
+  ID="$4"
+  case "$MODE" in
+    delete-db)
+      rm -f "$CONVDIR/$ID.db" "$CONVDIR/$ID.pb"
+      exit 0
+      ;;
+    keep-db|keep-pb|non-notexist|symlink|regfile)
+      exit 0
+      ;;
+    clean-fail)
+      rm -f "$CONVDIR/$ID.db" "$CONVDIR/$ID.pb"
+      exit 9
+      ;;
+    *)
+      exit 0
+      ;;
+  esac
+fi
+case "$MODE" in
+  dotdot)
+    printf '{"conversation_id":"conv..bad-12345","status":"SUCCESS","response":"ok"}\n'
+    ;;
+  *)
+    printf '{"conversation_id":"conv-brain-12345","status":"SUCCESS","response":"ok"}\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	const convID = "conv-brain-12345"
+	setMode := func(mode string) {
+		t.Helper()
+		if err := os.WriteFile(modeFile, []byte(mode), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resetArtifacts := func(cdir string) (brainPath, dbPath, pbPath string) {
+		t.Helper()
+		t.Setenv(EnvConversationsDir, cdir)
+		if cdir == "" {
+			cdir = convDir
+		}
+		if err := os.WriteFile(convDirFile, []byte(cdir), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		brainPath = filepath.Join(brainDir, convID)
+		_ = os.RemoveAll(brainPath)
+		if err := os.MkdirAll(brainPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(brainPath, "note.txt"), []byte("scratch"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dbPath = filepath.Join(cdir, convID+".db")
+		pbPath = filepath.Join(cdir, convID+".pb")
+		if err := os.WriteFile(dbPath, []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(pbPath)
+		return brainPath, dbPath, pbPath
+	}
+	assertExists := func(path, label string) {
+		t.Helper()
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("expected %s (%s) to exist, got err: %v", label, path, err)
+		}
+	}
+	assertMissing := func(path, label string) {
+		t.Helper()
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s (%s) to be removed, got err: %v", label, path, err)
+		}
+	}
+
+	// (a) agy exits 0 and deletes <convID>.db (sibling conversations/ dir derived from brainDir) -> brain/<convID> deleted.
+	setMode("delete-db")
+	brainPath, dbPath, _ := resetArtifacts("")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask delete-db failed: %v", err)
+	}
+	assertMissing(dbPath, "db")
+	assertMissing(brainPath, "brain dir")
+
+	// (a2) Explicit GENTLE_ODD_CONVERSATIONS_DIR override works independently of brainDir parent.
+	customConvDir := filepath.Join(stubDir, "custom-conversations")
+	if err := os.MkdirAll(customConvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setMode("delete-db")
+	brainPath, dbPath, _ = resetArtifacts(customConvDir)
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask custom conv dir failed: %v", err)
+	}
+	assertMissing(dbPath, "custom db")
+	assertMissing(brainPath, "brain dir with custom conv dir")
+
+	// (b) agy exits 0 but <convID>.db still exists -> brain/<convID> preserved (fail-closed).
+	setMode("keep-db")
+	brainPath, dbPath, _ = resetArtifacts("")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask keep-db failed: %v", err)
+	}
+	assertExists(dbPath, "db")
+	assertExists(brainPath, "brain dir when db remains")
+
+	// (b2) agy exits 0 and .db is gone, but <convID>.pb still exists -> brain/<convID> preserved (fail-closed).
+	setMode("keep-pb")
+	brainPath, dbPath, pbPath := resetArtifacts("")
+	_ = os.Remove(dbPath)
+	if err := os.WriteFile(pbPath, []byte("pb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask keep-pb failed: %v", err)
+	}
+	assertExists(pbPath, "pb")
+	assertExists(brainPath, "brain dir when pb remains")
+
+	// (b3) Non-NotExist error from os.Lstat on conversations dir (regular file -> ENOTDIR) -> fail-closed.
+	notADir := filepath.Join(stubDir, "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setMode("non-notexist")
+	brainPath = filepath.Join(brainDir, convID)
+	_ = os.RemoveAll(brainPath)
+	if err := os.MkdirAll(brainPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvConversationsDir, notADir)
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask non-notexist failed: %v", err)
+	}
+	assertExists(brainPath, "brain dir when conversations Lstat errors")
+
+	// (c) agy exits non-zero -> brain/<convID> preserved even if .db is removed.
+	setMode("clean-fail")
+	brainPath, dbPath, _ = resetArtifacts("")
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask clean-fail must remain non-fatal, got %v", err)
+	}
+	assertMissing(dbPath, "db removed by failing stub")
+	assertExists(brainPath, "brain dir when agy exits non-zero")
+
+	// (d) brain/<convID> is a symlink -> symlink and its target are NOT deleted.
+	setMode("symlink")
+	t.Setenv(EnvConversationsDir, "")
+	if err := os.WriteFile(convDirFile, []byte(convDir), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(convDir, convID+".db"))
+	_ = os.Remove(filepath.Join(convDir, convID+".pb"))
+	targetDir := filepath.Join(stubDir, "symlink-target")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetSentinel := filepath.Join(targetDir, "keep.txt")
+	if err := os.WriteFile(targetSentinel, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brainPath = filepath.Join(brainDir, convID)
+	_ = os.RemoveAll(brainPath)
+	if err := os.Symlink(targetDir, brainPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask symlink failed: %v", err)
+	}
+	assertExists(brainPath, "brain symlink")
+	assertExists(targetSentinel, "symlink target sentinel")
+
+	// (d2) brain/<convID> is a regular file (not a directory) -> preserved.
+	setMode("regfile")
+	_ = os.RemoveAll(brainPath)
+	if err := os.WriteFile(brainPath, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask regfile failed: %v", err)
+	}
+	assertExists(brainPath, "regular file at brain/<convID>")
+
+	// (d3) convID containing ".." is rejected fail-closed.
+	setMode("dotdot")
+	dotdotBrain := filepath.Join(brainDir, "conv..bad-12345")
+	if err := os.MkdirAll(dotdotBrain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+		t.Fatalf("RunTask dotdot failed: %v", err)
+	}
+	assertExists(dotdotBrain, "brain dir for dotdot convID")
+
+	// (e) Opt-outs and parent/root guards preserve both .db and brain/<convID>.
+	setMode("delete-db")
+	for _, tc := range []struct {
+		name  string
+		spec  TaskSpec
+		setup func(t *testing.T)
+	}{
+		{
+			name:  "keep_session",
+			spec:  TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan", KeepSession: true},
+			setup: func(t *testing.T) {},
+		},
+		{
+			name: "env_keep_child_sessions",
+			spec: TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"},
+			setup: func(t *testing.T) {
+				t.Setenv(EnvKeepChildSessions, "1")
+			},
+		},
+		{
+			name: "parent_conversation_id",
+			spec: TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"},
+			setup: func(t *testing.T) {
+				t.Setenv(telemetry.EnvAntigravityConversationID, convID)
+			},
+		},
+		{
+			name: "root_conversation_id",
+			spec: TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"},
+			setup: func(t *testing.T) {
+				t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", convID)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvKeepChildSessions, "")
+			t.Setenv(telemetry.EnvAntigravityConversationID, "")
+			t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "")
+			tc.setup(t)
+			bp, dp, _ := resetArtifacts("")
+			if _, err := RunTask(context.Background(), tc.spec); err != nil {
+				t.Fatalf("RunTask %s failed: %v", tc.name, err)
+			}
+			assertExists(dp, "db under "+tc.name)
+			assertExists(bp, "brain dir under "+tc.name)
+		})
 	}
 }
 

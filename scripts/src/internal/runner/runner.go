@@ -42,6 +42,7 @@ const (
 	EnvDepth             = "GENTLE_ODD_DEPTH"
 	EnvAgyBin            = "GENTLE_ODD_AGY_BIN"
 	EnvKeepChildSessions = "GENTLE_ODD_KEEP_CHILD_SESSIONS"
+	EnvConversationsDir  = "GENTLE_ODD_CONVERSATIONS_DIR"
 
 	DefaultTimeoutSec          = 600
 	DefaultTimeout             = DefaultTimeoutSec * time.Second
@@ -1493,12 +1494,22 @@ func extractChildConversationID(parsed agyOutputEnvelope) string {
 	return strings.TrimSpace(parsed.SessionID)
 }
 
+func isSafeConversationID(convID string) bool {
+	if !validConversationIDRe.MatchString(convID) {
+		return false
+	}
+	if strings.ContainsAny(convID, `/\`) || strings.Contains(convID, "..") {
+		return false
+	}
+	return filepath.Base(convID) == convID
+}
+
 func cleanupChildConversation(spec TaskSpec, parsed agyOutputEnvelope) {
 	if spec.KeepSession || strings.TrimSpace(os.Getenv(EnvKeepChildSessions)) == "1" {
 		return
 	}
 	convID := extractChildConversationID(parsed)
-	if !validConversationIDRe.MatchString(convID) {
+	if !isSafeConversationID(convID) {
 		return
 	}
 	if parentID := strings.TrimSpace(os.Getenv(telemetry.EnvAntigravityConversationID)); parentID != "" && convID == parentID {
@@ -1512,7 +1523,47 @@ func cleanupChildConversation(spec TaskSpec, parsed agyOutputEnvelope) {
 	cmd := exec.CommandContext(cleanCtx, AgyBinary(), "conversations", "clean", "-y", convID)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
-	_ = cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return
+	}
+	cleanupChildBrainDir(convID)
+}
+
+func cleanupChildBrainDir(convID string) {
+	if !isSafeConversationID(convID) {
+		return
+	}
+	brainDir := strings.TrimSpace(telemetry.BrainDir())
+	if brainDir == "" {
+		return
+	}
+	conversationsDir := strings.TrimSpace(os.Getenv(EnvConversationsDir))
+	if conversationsDir == "" {
+		conversationsDir = filepath.Join(filepath.Dir(brainDir), "conversations")
+	} else {
+		conversationsDir = filepath.Clean(conversationsDir)
+	}
+	// Fail closed unless both .db and .pb are confirmed absent (ENOENT).
+	for _, ext := range []string{".db", ".pb"} {
+		convFile := filepath.Join(conversationsDir, convID+ext)
+		if _, err := os.Lstat(convFile); !os.IsNotExist(err) {
+			return
+		}
+	}
+	realBrainDir, err := filepath.EvalSymlinks(brainDir)
+	if err != nil {
+		return
+	}
+	target := filepath.Join(realBrainDir, convID)
+	rel, err := filepath.Rel(realBrainDir, target)
+	if err != nil || rel != convID || filepath.Dir(target) != filepath.Clean(realBrainDir) {
+		return
+	}
+	info, err := os.Lstat(target)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	_ = os.RemoveAll(target)
 }
 
 func isAgyEnvelope(env agyOutputEnvelope) bool {
