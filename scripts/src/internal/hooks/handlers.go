@@ -370,6 +370,9 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 	}
 	if mode.Mode == profiles.ModeFullDelegation {
 		lines = append(lines, "FULL DELEGATION MODE ACTIVE: parent MUST NOT edit repository files directly (only odd/tasks/*.md). Delegate every authorized edit to a bounded gentle-ai-worker with explicit Allowed edit surfaces.")
+		if mode.Source != "repo" {
+			lines = append(lines, "For small single-file or creative projects without automated tests, you may offer the user a repo-scoped override: gentle-odd profile mode set organic --scope repo --cwd <repo> (never switch without explicit user consent).")
+		}
 	}
 
 	if !isAnyChild(in) {
@@ -1117,9 +1120,13 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 			rel, err := guard.ResolveRepoRelative(cwd, targetPath)
 			// Only gate files inside the active repository (allow artifacts/TMPDIR outside repo)
 			if err == nil && rel != "" && !isODDTaskFile(cwd, targetPath) {
+				reason := fmt.Sprintf("Gentle ODD full-delegation mode: parent cannot directly edit %q. Delegate to a bounded gentle-ai-worker with explicit Allowed edit surfaces (via gentle-odd agent run --role gentle-ai-worker --surface ... or invoke_subagent).", rel)
+				if mode.Source != "repo" {
+					reason += " Or, with explicit user consent on small single-file/creative repos, switch this repo to organic mode via gentle-odd profile mode set organic --scope repo --cwd <repo>."
+				}
 				return PreToolUseOutput{
 					Decision: "deny",
-					Reason:   fmt.Sprintf("Gentle ODD full-delegation mode: parent cannot directly edit %q. Delegate to a bounded gentle-ai-worker with explicit Allowed edit surfaces (via gentle-odd agent run --role gentle-ai-worker --surface ... or invoke_subagent).", rel),
+					Reason:   reason,
 				}
 			}
 		}

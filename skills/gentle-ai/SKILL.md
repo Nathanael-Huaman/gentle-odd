@@ -13,7 +13,7 @@ Use this skill for non-trivial, risky, multi-step, or `full-delegation` ODD work
 CLI path: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
 
 - Inspect active mode & per-role models: `gentle-odd profile show`
-- Switch orchestrator mode: `gentle-odd profile mode set organic|full-delegation [--scope profile|repo]`
+- Switch orchestrator mode: `gentle-odd profile mode set organic|full-delegation --scope repo --cwd <repo>` (or `--scope profile`). Modes are user-owned — never switch silently. Under global/profile `full-delegation` on small single-file or creative repos without automated tests, you may offer the user the repo-scoped `organic` override and wait for explicit consent.
 - Assign exact `agy models` ID and effort to any role:
   `gentle-odd profile set-role <role> --model <model-id> --effort <low|medium|high|xhigh|max> [--fallback <m1,m2>]`
 - Pin a profile to the current repository: `gentle-odd profile pin <name> --cwd <repo>`
@@ -24,7 +24,7 @@ CLI path: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
 small task (organic)        -> inline direct, RED -> GREEN -> REFACTOR, focused test & suite inline
 understanding > 3 lookups   -> delegate one read-only gentle-ai-explore (<=2k tokens, path:line)
 large authorized work       -> track odd/tasks/<feature>.md + Engram mirror + work-unit commits
-full-delegation mode        -> parent NEVER edits repo files; every edit goes to bounded gentle-ai-worker
+full-delegation mode        -> parent NEVER edits repo files; every edit goes to bounded gentle-ai-worker (offer repo-scoped organic override with user consent on small single-file/creative repos without automated tests)
 high-risk item (1-6)        -> independent gentle-ai-verify + RDD assess/4R review when RDD is on
 ```
 

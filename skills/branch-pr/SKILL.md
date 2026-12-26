@@ -30,3 +30,13 @@ Lowercase, no spaces, only `a-z0-9._-` after the slash (e.g., `feat/user-login`,
    - **Checklist**: never check an unverified `[x]` box.
 4. Apply only labels that actually exist in the target repository and are authorized by target policy; never create missing labels or add protected labels without direct explicit instruction.
 5. Inspect required CI checks after opening and report pending/failing checks honestly rather than claiming merge-readiness.
+
+## Release Verification
+
+When verifying a published GitHub release via `gh release view`, query only supported JSON fields (`tagName,name,url,publishedAt,isDraft,isPrerelease`):
+
+```text
+gh release view <tag> --json tagName,name,url,publishedAt,isDraft,isPrerelease
+```
+
+NEVER pass `--json isLatest` — `gh` rejects it with `Unknown JSON field: "isLatest"`.

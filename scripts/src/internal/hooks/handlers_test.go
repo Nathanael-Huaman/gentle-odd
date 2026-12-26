@@ -5185,3 +5185,81 @@ func TestPreToolUseAllowsLiteralBracketedRouteSurfaces(t *testing.T) {
 		}
 	}
 }
+
+func TestFullDelegationOrganicOverrideHints(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	if err := profiles.RunCLI([]string{"mode", "set", profiles.ModeFullDelegation, "--scope", "profile", "--cwd", repo}); err != nil {
+		t.Fatal(err)
+	}
+
+	const wantSessionBase = "FULL DELEGATION MODE ACTIVE: parent MUST NOT edit repository files directly (only odd/tasks/*.md). Delegate every authorized edit to a bounded gentle-ai-worker with explicit Allowed edit surfaces."
+	const wantHint = "gentle-odd profile mode set organic --scope repo"
+	const wantDenyPrefix = `Gentle ODD full-delegation mode: parent cannot directly edit "src/app.go".`
+
+	// (a) Profile-scoped full-delegation SessionStart includes the repo-scoped organic override hint.
+	ssProfile := HandleSessionStart(CommonInput{Cwd: repo})
+	if len(ssProfile.InjectSteps) != 1 || ssProfile.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SessionStart message, got %+v", ssProfile)
+	}
+	profileMsg := ssProfile.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(profileMsg, wantSessionBase) {
+		t.Errorf("profile SessionStart missing base message %q; got: %s", wantSessionBase, profileMsg)
+	}
+	if !strings.Contains(profileMsg, wantHint) {
+		t.Errorf("profile SessionStart missing organic override hint %q; got: %s", wantHint, profileMsg)
+	}
+
+	// (c) Profile-scoped full-delegation PreToolUse denial keeps existing prefix and includes the organic override hint.
+	denyProfile := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, "src", "app.go")}},
+	})
+	if denyProfile.Decision != "deny" {
+		t.Fatalf("expected deny under profile full-delegation, got %+v", denyProfile)
+	}
+	if !strings.HasPrefix(denyProfile.Reason, wantDenyPrefix) {
+		t.Errorf("profile denial missing prefix %q; got: %s", wantDenyPrefix, denyProfile.Reason)
+	}
+	if !strings.Contains(denyProfile.Reason, wantHint) {
+		t.Errorf("profile denial missing organic override hint %q; got: %s", wantHint, denyProfile.Reason)
+	}
+
+	// Switch repo explicitly to repo-scoped full-delegation.
+	if err := profiles.RunCLI([]string{"mode", "set", profiles.ModeFullDelegation, "--scope", "repo", "--cwd", repo}); err != nil {
+		t.Fatal(err)
+	}
+
+	// (b) Repo-scoped full-delegation SessionStart keeps base text and does NOT suggest switching to organic.
+	ssRepo := HandleSessionStart(CommonInput{Cwd: repo})
+	if len(ssRepo.InjectSteps) != 1 || ssRepo.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SessionStart message, got %+v", ssRepo)
+	}
+	repoMsg := ssRepo.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(repoMsg, wantSessionBase) {
+		t.Errorf("repo SessionStart missing base message %q; got: %s", wantSessionBase, repoMsg)
+	}
+	if strings.Contains(repoMsg, wantHint) {
+		t.Errorf("repo SessionStart must NOT suggest switching to organic when Source==repo; got: %s", repoMsg)
+	}
+
+	// (d) Repo-scoped full-delegation PreToolUse denial preserves prefix and omits switch-to-organic hint.
+	denyRepo := HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo},
+		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, "src", "app.go")}},
+	})
+	if denyRepo.Decision != "deny" {
+		t.Fatalf("expected deny under repo full-delegation, got %+v", denyRepo)
+	}
+	if !strings.HasPrefix(denyRepo.Reason, wantDenyPrefix) {
+		t.Errorf("repo denial missing prefix %q; got: %s", wantDenyPrefix, denyRepo.Reason)
+	}
+	if strings.Contains(denyRepo.Reason, wantHint) {
+		t.Errorf("repo denial must NOT suggest switching to organic when Source==repo; got: %s", denyRepo.Reason)
+	}
+}
