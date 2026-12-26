@@ -5200,9 +5200,10 @@ func TestFullDelegationOrganicOverrideHints(t *testing.T) {
 
 	const wantSessionBase = "FULL DELEGATION MODE ACTIVE: parent MUST NOT edit repository files directly (only odd/tasks/*.md). Delegate every authorized edit to a bounded gentle-ai-worker with explicit Allowed edit surfaces."
 	const wantHint = "gentle-odd profile mode set organic --scope repo"
-	const wantDenyPrefix = `Gentle ODD full-delegation mode: parent cannot directly edit "src/app.go".`
+	const wantDenyPrefix = `Gentle ODD full-delegation mode: parent cannot directly edit "src/app.go". Delegate to a bounded gentle-ai-worker with explicit Allowed edit surfaces (via gentle-odd agent run --role gentle-ai-worker --surface ... or invoke_subagent).`
+	const wantSwitchReminder = "For small single-file or creative repos without automated tests, ask the user before switching to repo-scoped organic mode."
 
-	// (a) Profile-scoped full-delegation SessionStart includes the repo-scoped organic override hint.
+	// (a) HandleSessionStart in a git repo under profile-scoped full-delegation includes the repo-scoped organic override hint.
 	ssProfile := HandleSessionStart(CommonInput{Cwd: repo})
 	if len(ssProfile.InjectSteps) != 1 || ssProfile.InjectSteps[0].SystemMessage == nil {
 		t.Fatalf("expected 1 SessionStart message, got %+v", ssProfile)
@@ -5215,7 +5216,21 @@ func TestFullDelegationOrganicOverrideHints(t *testing.T) {
 		t.Errorf("profile SessionStart missing organic override hint %q; got: %s", wantHint, profileMsg)
 	}
 
-	// (c) Profile-scoped full-delegation PreToolUse denial keeps existing prefix and includes the organic override hint.
+	// (b) HandleSessionStart in a non-git directory under profile-scoped full-delegation omits the --scope repo hint.
+	nonGitDir := t.TempDir()
+	ssNonGit := HandleSessionStart(CommonInput{Cwd: nonGitDir})
+	if len(ssNonGit.InjectSteps) != 1 || ssNonGit.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 non-git SessionStart message, got %+v", ssNonGit)
+	}
+	nonGitMsg := ssNonGit.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(nonGitMsg, wantSessionBase) {
+		t.Errorf("non-git SessionStart missing base message %q; got: %s", wantSessionBase, nonGitMsg)
+	}
+	if strings.Contains(nonGitMsg, "profile mode set organic --scope repo") {
+		t.Errorf("non-git SessionStart must omit --scope repo command hint; got: %s", nonGitMsg)
+	}
+
+	// (d) Profile-scoped full-delegation PreToolUse denial preserves base prefix, omits raw disable command, and includes non-executable user-consent reminder.
 	denyProfile := HandlePreToolUse(PreToolUseInput{
 		CommonInput: CommonInput{Cwd: repo},
 		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, "src", "app.go")}},
@@ -5224,10 +5239,16 @@ func TestFullDelegationOrganicOverrideHints(t *testing.T) {
 		t.Fatalf("expected deny under profile full-delegation, got %+v", denyProfile)
 	}
 	if !strings.HasPrefix(denyProfile.Reason, wantDenyPrefix) {
-		t.Errorf("profile denial missing prefix %q; got: %s", wantDenyPrefix, denyProfile.Reason)
+		t.Errorf("profile denial missing exact base prefix %q; got: %s", wantDenyPrefix, denyProfile.Reason)
 	}
-	if !strings.Contains(denyProfile.Reason, wantHint) {
-		t.Errorf("profile denial missing organic override hint %q; got: %s", wantHint, denyProfile.Reason)
+	if strings.Contains(denyProfile.Reason, "profile mode set") {
+		t.Errorf("profile denial must NOT contain raw command 'profile mode set'; got: %s", denyProfile.Reason)
+	}
+	if !strings.Contains(denyProfile.Reason, "without automated tests") || !strings.Contains(denyProfile.Reason, "ask the user") {
+		t.Errorf("profile denial missing consent reminder ('without automated tests' + 'ask the user'); got: %s", denyProfile.Reason)
+	}
+	if !strings.Contains(denyProfile.Reason, wantSwitchReminder) {
+		t.Errorf("profile denial missing exact consent reminder %q; got: %s", wantSwitchReminder, denyProfile.Reason)
 	}
 
 	// Switch repo explicitly to repo-scoped full-delegation.
@@ -5235,7 +5256,7 @@ func TestFullDelegationOrganicOverrideHints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (b) Repo-scoped full-delegation SessionStart keeps base text and does NOT suggest switching to organic.
+	// (c) HandleSessionStart in a git repo under repo-scoped full-delegation omits the switch hint.
 	ssRepo := HandleSessionStart(CommonInput{Cwd: repo})
 	if len(ssRepo.InjectSteps) != 1 || ssRepo.InjectSteps[0].SystemMessage == nil {
 		t.Fatalf("expected 1 SessionStart message, got %+v", ssRepo)
@@ -5248,7 +5269,7 @@ func TestFullDelegationOrganicOverrideHints(t *testing.T) {
 		t.Errorf("repo SessionStart must NOT suggest switching to organic when Source==repo; got: %s", repoMsg)
 	}
 
-	// (d) Repo-scoped full-delegation PreToolUse denial preserves prefix and omits switch-to-organic hint.
+	// (e) Repo-scoped full-delegation PreToolUse denial preserves base prefix and omits the switch reminder.
 	denyRepo := HandlePreToolUse(PreToolUseInput{
 		CommonInput: CommonInput{Cwd: repo},
 		ToolCall:    ToolCallPayload{Name: "edit_file", Args: map[string]any{"Path": filepath.Join(repo, "src", "app.go")}},
@@ -5257,9 +5278,9 @@ func TestFullDelegationOrganicOverrideHints(t *testing.T) {
 		t.Fatalf("expected deny under repo full-delegation, got %+v", denyRepo)
 	}
 	if !strings.HasPrefix(denyRepo.Reason, wantDenyPrefix) {
-		t.Errorf("repo denial missing prefix %q; got: %s", wantDenyPrefix, denyRepo.Reason)
+		t.Errorf("repo denial missing exact base prefix %q; got: %s", wantDenyPrefix, denyRepo.Reason)
 	}
-	if strings.Contains(denyRepo.Reason, wantHint) {
-		t.Errorf("repo denial must NOT suggest switching to organic when Source==repo; got: %s", denyRepo.Reason)
+	if strings.Contains(denyRepo.Reason, "profile mode set") || strings.Contains(denyRepo.Reason, "ask the user") || strings.Contains(denyRepo.Reason, "without automated tests") {
+		t.Errorf("repo denial must NOT include switch reminder when Source==repo; got: %s", denyRepo.Reason)
 	}
 }

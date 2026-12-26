@@ -54,7 +54,7 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
    gentle-odd rdd freeze --cwd "$REPO" --committed-only --base-ref "$BASE_REF" \
      --lenses "$LENSES" --lenses-reason "$LENSES_REASON" --json > "$SCRATCH_DIR/freeze.json"
    LINEAGE_ID="$(jq -er '.lineage_id | select(type == "string" and length > 0)' "$SCRATCH_DIR/freeze.json")"
-   CHANGED_PATHS="$(jq -r '(.changed_paths // []) | join(", ")' "$SCRATCH_DIR/freeze.json")"
+   CHANGED_PATHS="$(jq -r '(.changed_paths // []) | join(",")' "$SCRATCH_DIR/freeze.json")"
    jq -er \
      '"FREEZE | " + .lineage_id + " | status=" + (.status // "unknown") + " | candidate=" + (.candidate_sha256 // "unknown") + " | files=" + ((.changed_paths // []) | length | tostring) + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
      "$SCRATCH_DIR/freeze.json"
@@ -178,7 +178,7 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
    gentle-odd rdd freeze --cwd "$REPO" --committed-only --base-ref "$BASE_REF" \
      --lenses "$LENSES" --lenses-reason "$LENSES_REASON" --json > "$SCRATCH_DIR/freeze.json"
    LINEAGE_ID="$(jq -er '.lineage_id | select(type == "string" and length > 0)' "$SCRATCH_DIR/freeze.json")"
-   CHANGED_PATHS="$(jq -r '(.changed_paths // []) | join(", ")' "$SCRATCH_DIR/freeze.json")"
+   CHANGED_PATHS="$(jq -r '(.changed_paths // []) | join(",")' "$SCRATCH_DIR/freeze.json")"
    jq -er --arg slice "$SLICE_INDEX" \
      '"SLICE " + $slice + " | " + .lineage_id + " | freeze | status=" + (.status // "unknown") + " | files=" + ((.changed_paths // []) | length | tostring) + " | lenses=" + ((.lenses // []) | join(",")) + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
      "$SCRATCH_DIR/freeze.json"
@@ -187,8 +187,8 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
    # Include "Frozen changed paths: $CHANGED_PATHS" in each reviewer task prompt.
    gentle-odd agent run-parallel --spec "$SCRATCH_DIR/spec.json" --cwd "$REPO" --json > "$SCRATCH_DIR/parallel.json"
 
-   IFS=',' read -r -a LENS_LIST <<< "$LENSES"
-   for lens in "${LENS_LIST[@]}"; do
+   while IFS= read -r lens; do
+     [ -n "$lens" ] || continue
      jq -e -r --arg lens "$lens" '.results[] | select(.role == $lens) | .output' \
        "$SCRATCH_DIR/parallel.json" > "$SCRATCH_DIR/${lens}.json"
      jq -e '.review_result.lens_results[0]' "$SCRATCH_DIR/${lens}.json" > /dev/null
@@ -197,7 +197,9 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
      jq -er --arg slice "$SLICE_INDEX" --arg lens "$lens" \
        '"SLICE " + $slice + " | " + (.lineage_id // "unknown") + " | " + $lens + " | status=" + (.status // "unknown") + " | findings=" + (((.recorded_lenses[$lens].findings // []) | length) | tostring) + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
        "$SCRATCH_DIR/record-${lens}.json"
-   done
+   done <<EOF
+   $(printf '%s\n' "$LENSES" | tr ',' '\n')
+   EOF
 
    # Run ack only after explicit user confirmation (set ACK_AFTER_CONFIRM=1).
    if [ "${ACK_AFTER_CONFIRM:-0}" = "1" ]; then

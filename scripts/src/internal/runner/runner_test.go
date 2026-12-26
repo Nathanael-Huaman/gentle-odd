@@ -5574,6 +5574,155 @@ esac
 			assertExists(bp, "brain dir under "+tc.name)
 		})
 	}
+
+	assertExistsT := func(t *testing.T, path, label string) {
+		t.Helper()
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("expected %s (%s) to exist, got err: %v", label, path, err)
+		}
+	}
+	assertMissingT := func(t *testing.T, path, label string) {
+		t.Helper()
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s (%s) to be removed, got err: %v", label, path, err)
+		}
+	}
+
+	// (f) Missing conversationsDir fails closed and preserves brain/<convID>.
+	t.Run("missing_conversations_dir", func(t *testing.T) {
+		missingConvDir := filepath.Join(stubDir, "does-not-exist-conversations")
+		setMode("non-notexist")
+		brainPath := filepath.Join(brainDir, convID)
+		_ = os.RemoveAll(brainPath)
+		if err := os.MkdirAll(brainPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvConversationsDir, missingConvDir)
+		if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+			t.Fatalf("RunTask missing_conversations_dir failed: %v", err)
+		}
+		assertExistsT(t, brainPath, "brain dir when conversationsDir does not exist")
+	})
+
+	// (g) Dangling symlink conversationsDir fails closed and preserves brain/<convID>.
+	t.Run("dangling_symlink_conversations_dir", func(t *testing.T) {
+		danglingConvDir := filepath.Join(stubDir, "dangling-conversations")
+		_ = os.Remove(danglingConvDir)
+		if err := os.Symlink(filepath.Join(stubDir, "missing-target-dir"), danglingConvDir); err != nil {
+			t.Fatal(err)
+		}
+		setMode("non-notexist")
+		brainPath := filepath.Join(brainDir, convID)
+		_ = os.RemoveAll(brainPath)
+		if err := os.MkdirAll(brainPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvConversationsDir, danglingConvDir)
+		if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+			t.Fatalf("RunTask dangling_symlink_conversations_dir failed: %v", err)
+		}
+		assertExistsT(t, brainPath, "brain dir when conversationsDir is a dangling symlink")
+	})
+
+	// (h) Relative GENTLE_ODD_CONVERSATIONS_DIR fails closed even when it resolves to a real dir.
+	t.Run("relative_conversations_dir", func(t *testing.T) {
+		origWd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		relName := "rel-conversations"
+		if err := os.MkdirAll(filepath.Join(stubDir, relName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(stubDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWd) })
+		setMode("non-notexist")
+		brainPath := filepath.Join(brainDir, convID)
+		_ = os.RemoveAll(brainPath)
+		if err := os.MkdirAll(brainPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvConversationsDir, relName)
+		if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+			t.Fatalf("RunTask relative_conversations_dir failed: %v", err)
+		}
+		assertExistsT(t, brainPath, "brain dir when conversationsDir is relative")
+	})
+
+	// (i) Unrelated sibling brain directory and sibling .db stay intact when brain/<convID> is deleted.
+	t.Run("preserves_siblings_on_delete", func(t *testing.T) {
+		const siblingID = "conv-sibling-99999"
+		siblingBrain := filepath.Join(brainDir, siblingID)
+		siblingSentinel := filepath.Join(siblingBrain, "keep.txt")
+		if err := os.MkdirAll(siblingBrain, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(siblingSentinel, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		siblingDB := filepath.Join(convDir, siblingID+".db")
+		if err := os.WriteFile(siblingDB, []byte("sibling-db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setMode("delete-db")
+		brainPath, dbPath, _ := resetArtifacts("")
+		if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+			t.Fatalf("RunTask preserves_siblings_on_delete failed: %v", err)
+		}
+		assertMissingT(t, dbPath, "target db")
+		assertMissingT(t, brainPath, "target brain dir")
+		assertExistsT(t, siblingBrain, "sibling brain dir")
+		assertExistsT(t, siblingSentinel, "sibling brain sentinel")
+		assertExistsT(t, siblingDB, "sibling conversation db")
+	})
+
+	// (j) Symlinked parent brainDir pointing to a real directory removes only <realBrainDir>/<convID>.
+	t.Run("symlinked_parent_brain_dir", func(t *testing.T) {
+		const siblingID = "conv-sibling-88888"
+		realBrainDir := filepath.Join(stubDir, "real-brain")
+		linkBrainDir := filepath.Join(stubDir, "link-brain")
+		_ = os.RemoveAll(realBrainDir)
+		_ = os.Remove(linkBrainDir)
+		targetBrain := filepath.Join(realBrainDir, convID)
+		siblingBrain := filepath.Join(realBrainDir, siblingID)
+		siblingSentinel := filepath.Join(siblingBrain, "keep.txt")
+		if err := os.MkdirAll(targetBrain, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(targetBrain, "note.txt"), []byte("scratch"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(siblingBrain, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(siblingSentinel, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realBrainDir, linkBrainDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GENTLE_ODD_BRAIN_DIR", linkBrainDir)
+		t.Setenv(EnvConversationsDir, convDir)
+		if err := os.WriteFile(convDirFile, []byte(convDir), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(convDir, convID+".db")
+		if err := os.WriteFile(dbPath, []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(filepath.Join(convDir, convID+".pb"))
+		setMode("delete-db")
+		if _, err := RunTask(context.Background(), TaskSpec{Role: "gentle-ai-explore", Cwd: dir, Prompt: "scan"}); err != nil {
+			t.Fatalf("RunTask symlinked_parent_brain_dir failed: %v", err)
+		}
+		assertMissingT(t, dbPath, "target db")
+		assertMissingT(t, targetBrain, "real target brain dir")
+		assertExistsT(t, linkBrainDir, "symlinked parent brainDir")
+		assertExistsT(t, siblingBrain, "sibling brain dir under realBrainDir")
+		assertExistsT(t, siblingSentinel, "sibling sentinel under realBrainDir")
+	})
 }
 
 func TestRunTaskNonZeroExitDeniedActionsNoRetryNoCooldown(t *testing.T) {

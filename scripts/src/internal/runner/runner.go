@@ -1543,6 +1543,13 @@ func cleanupChildBrainDir(convID string) {
 	} else {
 		conversationsDir = filepath.Clean(conversationsDir)
 	}
+	if !filepath.IsAbs(conversationsDir) {
+		return
+	}
+	convInfo, err := os.Stat(conversationsDir)
+	if err != nil || !convInfo.IsDir() {
+		return
+	}
 	// Fail closed unless both .db and .pb are confirmed absent (ENOENT).
 	for _, ext := range []string{".db", ".pb"} {
 		convFile := filepath.Join(conversationsDir, convID+ext)

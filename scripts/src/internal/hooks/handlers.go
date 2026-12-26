@@ -371,7 +371,9 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 	if mode.Mode == profiles.ModeFullDelegation {
 		lines = append(lines, "FULL DELEGATION MODE ACTIVE: parent MUST NOT edit repository files directly (only odd/tasks/*.md). Delegate every authorized edit to a bounded gentle-ai-worker with explicit Allowed edit surfaces.")
 		if mode.Source != "repo" {
-			lines = append(lines, "For small single-file or creative projects without automated tests, you may offer the user a repo-scoped override: gentle-odd profile mode set organic --scope repo --cwd <repo> (never switch without explicit user consent).")
+			if _, ok := gitutil.ResolveRepoPaths(cwd); ok {
+				lines = append(lines, "For small single-file or creative projects without automated tests, you may offer the user a repo-scoped override: gentle-odd profile mode set organic --scope repo --cwd <repo> (never switch without explicit user consent).")
+			}
 		}
 	}
 
@@ -1122,7 +1124,7 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 			if err == nil && rel != "" && !isODDTaskFile(cwd, targetPath) {
 				reason := fmt.Sprintf("Gentle ODD full-delegation mode: parent cannot directly edit %q. Delegate to a bounded gentle-ai-worker with explicit Allowed edit surfaces (via gentle-odd agent run --role gentle-ai-worker --surface ... or invoke_subagent).", rel)
 				if mode.Source != "repo" {
-					reason += " Or, with explicit user consent on small single-file/creative repos, switch this repo to organic mode via gentle-odd profile mode set organic --scope repo --cwd <repo>."
+					reason += " For small single-file or creative repos without automated tests, ask the user before switching to repo-scoped organic mode."
 				}
 				return PreToolUseOutput{
 					Decision: "deny",
