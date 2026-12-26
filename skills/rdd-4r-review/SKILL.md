@@ -54,26 +54,27 @@ CLI binary: `~/.gemini/config/plugins/gentle-odd/scripts/gentle-odd`
    gentle-odd rdd freeze --cwd "$REPO" --committed-only --base-ref "$BASE_REF" \
      --lenses "$LENSES" --lenses-reason "$LENSES_REASON" --json > "$SCRATCH_DIR/freeze.json"
    LINEAGE_ID="$(jq -er '.lineage_id | select(type == "string" and length > 0)' "$SCRATCH_DIR/freeze.json")"
+   CHANGED_PATHS="$(jq -r '(.changed_paths // []) | join(", ")' "$SCRATCH_DIR/freeze.json")"
    jq -er \
-     '"FREEZE | " + .lineage_id + " | status=" + (.status // "unknown") + " | candidate=" + (.candidate_sha256 // "unknown") + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
+     '"FREEZE | " + .lineage_id + " | status=" + (.status // "unknown") + " | candidate=" + (.candidate_sha256 // "unknown") + " | files=" + ((.changed_paths // []) | length | tostring) + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
      "$SCRATCH_DIR/freeze.json"
    ```
-   Retain `LINEAGE_ID` and `candidate_sha256` from `"$SCRATCH_DIR/freeze.json"`.
+   Retain `LINEAGE_ID`, `candidate_sha256`, and `CHANGED_PATHS` from `"$SCRATCH_DIR/freeze.json"`.
 
 5. **Dispatch selected 4R lenses in parallel (read-only)**:
    Read [references/4r-lenses.md](./references/4r-lenses.md) for each selected lens's exact rules and `compact-v2` JSON output contract.
-   - **Primary (honors your TUI `profiles.json` per-lens models/effort/fallbacks)**: write a parallel spec JSON setting `"jsonSchema": "~/.gemini/config/plugins/gentle-odd/skills/rdd-4r-review/references/compact-v2.schema.json"` (`"json_schema"` and `"prompt_file"` snake_case aliases are also accepted and `~/` is auto-expanded) on each lens task so the model returns valid `compact-v2` fields (`location`, `claim`, `proof_refs`) on the first pass, then run `gentle-odd agent run-parallel --spec <spec.json> --json` passing `BypassSandbox: true` on the first `run_command` call when supported by the runtime schema (omit if unsupported) to avoid predictable `EPERM`/network blocks on `~/.gemini/antigravity-cli/installation_id` and `agy -p`.
-   - **Fallback (native tier routing only if `gentle-odd agent run-parallel` is unavailable or declined)**: launch parallel `invoke_subagent` calls using `review-risk`, `review-readability`, `review-reliability`, `review-resilience` and state the fallback explicitly.
+   - **Primary (honors your TUI `profiles.json` per-lens models/effort/fallbacks)**: write a parallel spec JSON setting `"jsonSchema": "~/.gemini/config/plugins/gentle-odd/skills/rdd-4r-review/references/compact-v2.schema.json"` (`"json_schema"` and `"prompt_file"` snake_case aliases are also accepted and `~/` is auto-expanded) on each lens task so the model returns valid `compact-v2` fields (`location`, `claim`, `proof_refs`) on the first pass, include the frozen `CHANGED_PATHS` list (from `freeze.json`'s `.changed_paths`) in every reviewer prompt so findings stay strictly in scope, then run `gentle-odd agent run-parallel --spec <spec.json> --json` passing `BypassSandbox: true` on the first `run_command` call when supported by the runtime schema (omit if unsupported) to avoid predictable `EPERM`/network blocks on `~/.gemini/antigravity-cli/installation_id` and `agy -p`.
+   - **Fallback (native tier routing only if `gentle-odd agent run-parallel` is unavailable or declined)**: launch parallel `invoke_subagent` calls using `review-risk`, `review-readability`, `review-reliability`, `review-resilience` (passing the same frozen `CHANGED_PATHS` list) and state the fallback explicitly.
 
    **`gentle-ai` admission format for every lens**:
-   - `location` MUST be a single frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>` with integer line numbers only.
-   - Every `proof_refs` entry MUST be an exact frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>`; for newly created files it may instead be `candidate-created-path:<path/to/file>:<line[-end]>`.
+   - Both `location` AND every `proof_refs` entry MUST be a single bare frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>` with integer line numbers only — even for newly created files.
+   - Every finding's `location` MUST target a file present in the frozen candidate's `changed_paths` list (never report findings on untouched repository files).
    - Forbidden in `location` and every `proof_refs` entry (triggers `proof_path_out_of_scope`):
      - NO leading `./` (e.g. `./apps/web/foo.ts:12` is INVALID; use `apps/web/foo.ts:12`).
      - NO absolute filesystem paths (e.g. `/Users/.../foo.ts:12` is INVALID).
      - NO backticks, parenthetical explanations, spaces, or prose inside `location` or any `proof_refs` string.
      - NO comma-separated multi-ranges (e.g. `foo.ts:10-20,30-40` is INVALID; split into separate `proof_refs` entries).
-     - NO paths outside the frozen repository candidate and no non-canonical prefixes (e.g. `changed-hunk:`, `differential-test:`, `before-after:`).
+     - NO paths outside the frozen repository candidate and no synthetic or non-canonical prefixes (e.g. `candidate-created-path:`, `changed-hunk:`, `differential-test:`, `before-after:`).
    - Base all findings strictly on frozen candidate files. Remain read-only and never attempt shell execution: `run_command` is not available to `review-*` lenses.
 
 6. **Record & validate each lens output**:
@@ -177,11 +178,13 @@ When `rdd assess`, `rdd freeze`, or `gentle-ai` reports `lens_context_budget_exc
    gentle-odd rdd freeze --cwd "$REPO" --committed-only --base-ref "$BASE_REF" \
      --lenses "$LENSES" --lenses-reason "$LENSES_REASON" --json > "$SCRATCH_DIR/freeze.json"
    LINEAGE_ID="$(jq -er '.lineage_id | select(type == "string" and length > 0)' "$SCRATCH_DIR/freeze.json")"
+   CHANGED_PATHS="$(jq -r '(.changed_paths // []) | join(", ")' "$SCRATCH_DIR/freeze.json")"
    jq -er --arg slice "$SLICE_INDEX" \
-     '"SLICE " + $slice + " | " + .lineage_id + " | freeze | status=" + (.status // "unknown") + " | lenses=" + ((.lenses // []) | join(",")) + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
+     '"SLICE " + $slice + " | " + .lineage_id + " | freeze | status=" + (.status // "unknown") + " | files=" + ((.changed_paths // []) | length | tostring) + " | lenses=" + ((.lenses // []) | join(",")) + (if ((.stop_reason // "") != "") then " | stop=" + .stop_reason else "" end)' \
      "$SCRATCH_DIR/freeze.json"
 
    # <spec.json> accepts either a JSON array [...] or {cwd, timeoutSeconds, tasks}.
+   # Include "Frozen changed paths: $CHANGED_PATHS" in each reviewer task prompt.
    gentle-odd agent run-parallel --spec "$SCRATCH_DIR/spec.json" --cwd "$REPO" --json > "$SCRATCH_DIR/parallel.json"
 
    IFS=',' read -r -a LENS_LIST <<< "$LENSES"

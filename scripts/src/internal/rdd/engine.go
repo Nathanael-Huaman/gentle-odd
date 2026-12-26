@@ -80,6 +80,7 @@ type Receipt struct {
 	BaseRef          string                `json:"base_ref,omitempty"`
 	CommittedOnly    bool                  `json:"committed_only"`
 	CandidateSHA256  string                `json:"candidate_sha256"`
+	ChangedPaths     []string              `json:"changed_paths,omitempty"`
 	Lenses           []string              `json:"lenses"`
 	LensesReason     string                `json:"lenses_reason"`
 	RecordedLenses   map[string]LensResult `json:"recorded_lenses"`
@@ -129,7 +130,7 @@ func FreezeWithEscalation(cwd, baseRef string, committedOnly bool, lenses []stri
 			cleanLenses = append(cleanLenses, l)
 		}
 	}
-	headSHA, resolvedBase, _, _, diffHash, err := computeCandidateSnapshot(cwd, baseRef, committedOnly)
+	headSHA, resolvedBase, touchedFiles, _, diffHash, err := computeCandidateSnapshot(cwd, baseRef, committedOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -146,6 +147,7 @@ func FreezeWithEscalation(cwd, baseRef string, committedOnly bool, lenses []stri
 		BaseRef:         resolvedBase,
 		CommittedOnly:   committedOnly,
 		CandidateSHA256: diffHash,
+		ChangedPaths:    copySortedUniquePaths(touchedFiles),
 		Lenses:          cleanLenses,
 		LensesReason:    strings.TrimSpace(reason),
 		RecordedLenses:  map[string]LensResult{},
@@ -720,10 +722,33 @@ func normalizeUnwrappedCompactV2(expectedLens string, extracted []byte, top map[
 	return normalized, nil
 }
 
+func copySortedUniquePaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		t := strings.TrimSpace(p)
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
 func validateFindings(findings []LensFinding) error {
 	for i, f := range findings {
 		if strings.TrimSpace(f.Location) == "" || strings.TrimSpace(f.Claim) == "" {
 			return fmt.Errorf("finding %d missing location or claim", i)
+		}
+		if strings.HasPrefix(f.Location, "candidate-created-path:") && !isValidProofRef(f.Location) {
+			return fmt.Errorf("finding %d invalid location %q", i, f.Location)
 		}
 		if !validSeverities[f.Severity] {
 			return fmt.Errorf("finding %d invalid severity %q", i, f.Severity)

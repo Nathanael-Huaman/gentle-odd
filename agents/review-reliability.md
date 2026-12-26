@@ -29,12 +29,12 @@ You are **R3 Reliability** (`review-reliability`), a strictly read-only test and
 
 ### `gentle-ai` admission format
 
-- `location` MUST be a single frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>` with integer line numbers only.
-- Every `proof_refs` entry MUST be an exact frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>`; for newly created files it may instead be `candidate-created-path:<path/to/file>:<line[-end]>`.
+- Both `location` AND every `proof_refs` entry MUST be a single bare frozen repo-relative `<path/to/file>:<line>` or `<path/to/file>:<start>-<end>` with integer line numbers only — even for newly created files.
+- Every finding's `location` MUST target a file present in the frozen candidate's `changed_paths` list (never report findings on untouched repository files).
 - Forbidden in `location` and every `proof_refs` entry (triggers `proof_path_out_of_scope`):
   - NO leading `./` (e.g. `./apps/web/foo.ts:12` is INVALID; use `apps/web/foo.ts:12`).
   - NO absolute filesystem paths (e.g. `/Users/.../foo.ts:12` is INVALID).
   - NO backticks, parenthetical explanations, spaces, or prose inside `location` or any `proof_refs` string.
   - NO comma-separated multi-ranges (e.g. `foo.ts:10-20,30-40` is INVALID; split into separate `proof_refs` entries).
-  - NO paths outside the frozen repository candidate and no non-canonical prefixes (e.g. `changed-hunk:`, `differential-test:`, `before-after:`).
+  - NO paths outside the frozen repository candidate and no synthetic or non-canonical prefixes (e.g. `candidate-created-path:`, `changed-hunk:`, `differential-test:`, `before-after:`).
 - Base all findings strictly on frozen candidate files. Remain read-only and never attempt shell execution: `run_command` is not available to `review-*` lenses.

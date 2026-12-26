@@ -105,6 +105,17 @@ func TestRDDLifecycleAssessFreezeRecordAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantChanged := []string{"docs.md", "src/auth/guard.go", "src/auth/guard_test.go"}
+	if len(rec.ChangedPaths) != len(wantChanged) || rec.ChangedPaths[0] != wantChanged[0] || rec.ChangedPaths[1] != wantChanged[1] || rec.ChangedPaths[2] != wantChanged[2] {
+		t.Fatalf("native Freeze Receipt.ChangedPaths = %v, want %v", rec.ChangedPaths, wantChanged)
+	}
+	rawRec, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawRec), `"changed_paths":["docs.md","src/auth/guard.go","src/auth/guard_test.go"]`) {
+		t.Fatalf("native Freeze JSON missing changed_paths: %s", string(rawRec))
+	}
 	rPath := filepath.Join(repo, ".git", "gentle-odd", "receipts", rec.LineageID+".json")
 	info, err := os.Stat(rPath)
 	if err != nil {
@@ -1241,6 +1252,38 @@ func TestValidateCompactV2ProofRefs(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("invalid/location_candidate_created_path_traversal_and_abs", func(t *testing.T) {
+		for _, badLoc := range []string{
+			"candidate-created-path:../escape.go:1",
+			"candidate-created-path:/abs/path.go:1",
+			"candidate-created-path:src/new.go:0",
+			"candidate-created-path:src/new.go:20-10",
+		} {
+			env := CompactV2Envelope{}
+			env.ReviewResult.LensResults = []LensResult{{
+				Lens:     "review-risk",
+				Evidence: []string{"Inspected src/auth.js:12."},
+				Findings: []LensFinding{{
+					ID:                "R1-001",
+					Lens:              "review-risk",
+					Location:          badLoc,
+					Severity:          "WARNING",
+					Claim:             "Bad location prefix.",
+					EvidenceClass:     "deterministic",
+					CausalDisposition: "introduced",
+					ProofRefs:         []string{"src/auth.js:12"},
+				}},
+			}}
+			raw, err := json.Marshal(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ValidateCompactV2("review-risk", raw); err == nil {
+				t.Errorf("expected ValidateCompactV2 to reject unsafe location %q", badLoc)
+			}
+		}
+	})
 }
 
 func captureStdoutRDD(t *testing.T, fn func() error) (string, error) {
