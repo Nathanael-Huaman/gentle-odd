@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"gentle-odd/internal/gitutil"
 	"gentle-odd/internal/guard"
@@ -81,6 +82,7 @@ func (s *gentleAISession) toReceipt() *Receipt {
 		BaseRef:         s.BaseRef,
 		CommittedOnly:   s.CommittedOnly,
 		CandidateSHA256: s.TargetIdentity,
+		ChangedPaths:    copySortedUniquePaths(s.ChangedPaths),
 		Lenses:          lenses,
 		LensesReason:    s.LensesReason,
 		RecordedLenses:  recorded,
@@ -1411,6 +1413,67 @@ func filterNonPlaceholderEvidence(ev []string) []string {
 	return valid
 }
 
+// normalizeGentleAIPathRef strips only a safe synthetic candidate-created-path:
+// prefix (and an optional single leading ./) when the remainder is a clean
+// repo-relative <path>:<line[-end]>. Unsafe or malformed inputs are returned
+// unchanged so gentle-ai rejects them fail-closed.
+func normalizeGentleAIPathRef(ref string) string {
+	if ref == "" || strings.Contains(ref, ",") {
+		return ref
+	}
+	for _, r := range ref {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return ref
+		}
+	}
+	rem := ref
+	hasPrefix := false
+	if strings.HasPrefix(rem, "candidate-created-path:") {
+		rem = strings.TrimPrefix(rem, "candidate-created-path:")
+		hasPrefix = true
+	}
+	if strings.HasPrefix(rem, "./") {
+		rem = strings.TrimPrefix(rem, "./")
+		hasPrefix = true
+	}
+	if !hasPrefix {
+		return ref
+	}
+	idx := strings.LastIndex(rem, ":")
+	if idx <= 0 {
+		return ref
+	}
+	pathPart := rem[:idx]
+	linePart := rem[idx+1:]
+	if !isValidRepoRelProofPath(pathPart) || !isValidProofLineOrRange(linePart) {
+		return ref
+	}
+	return pathPart + ":" + linePart
+}
+
+func normalizeFindingsForGentleAI(findings []LensFinding) bool {
+	changed := false
+	for i := range findings {
+		normLoc := normalizeGentleAIPathRef(findings[i].Location)
+		if normLoc != findings[i].Location {
+			findings[i].Location = normLoc
+			changed = true
+		}
+		if len(findings[i].ProofRefs) > 0 {
+			normRefs := make([]string, len(findings[i].ProofRefs))
+			for j, pr := range findings[i].ProofRefs {
+				np := normalizeGentleAIPathRef(pr)
+				normRefs[j] = np
+				if np != pr {
+					changed = true
+				}
+			}
+			findings[i].ProofRefs = normRefs
+		}
+	}
+	return changed
+}
+
 // TranslateCompactV2ToGentleAI translates one validated compact-v2 LensResult into
 // gentle-ai's https://gentle-ai.dev/schema/review/reviewer/v1 JSON payload.
 func TranslateCompactV2ToGentleAI(lr LensResult, lens string, inspectedPaths []string) ([]byte, error) {
@@ -1439,9 +1502,10 @@ func TranslateCompactV2ToGentleAI(lr LensResult, lens string, inspectedPaths []s
 	collectFromFindings := len(paths) == 0
 	findings := make([]gentleAIReviewerFinding, 0, len(lr.Findings))
 	for _, f := range lr.Findings {
+		normLoc := normalizeGentleAIPathRef(f.Location)
 		if collectFromFindings {
-			loc := strings.TrimSpace(f.Location)
-			if idx := strings.Index(loc, ":"); idx > 0 {
+			loc := strings.TrimSpace(normLoc)
+			if idx := strings.LastIndex(loc, ":"); idx > 0 && isValidProofLineOrRange(loc[idx+1:]) {
 				addPath(loc[:idx])
 			} else if loc != "" {
 				addPath(loc)
@@ -1455,14 +1519,14 @@ func TranslateCompactV2ToGentleAI(lr LensResult, lens string, inspectedPaths []s
 		if outLens == "" {
 			outLens = toGentleODDLens(lens)
 		}
-		proofRefs := append([]string(nil), f.ProofRefs...)
-		if proofRefs == nil {
-			proofRefs = []string{}
+		proofRefs := make([]string, len(f.ProofRefs))
+		for j, pr := range f.ProofRefs {
+			proofRefs[j] = normalizeGentleAIPathRef(pr)
 		}
 		findings = append(findings, gentleAIReviewerFinding{
 			ID:                outID,
 			Lens:              outLens,
-			Location:          f.Location,
+			Location:          normLoc,
 			Severity:          f.Severity,
 			Claim:             f.Claim,
 			EvidenceClass:     f.EvidenceClass,
@@ -1507,6 +1571,7 @@ func parseOrTranslateLensPayload(lens string, rawJSON []byte, changedPaths []str
 		if err != nil {
 			return LensResult{}, nil, err
 		}
+		normalizeFindingsForGentleAI(lr.Findings)
 		return lr, translated, nil
 	}
 
@@ -1549,12 +1614,45 @@ func parseOrTranslateLensPayload(lens string, rawJSON []byte, changedPaths []str
 	if err := validateFindings(findings); err != nil {
 		return LensResult{}, nil, err
 	}
+	outPayload := extracted
+	if normalizeFindingsForGentleAI(findings) {
+		var rawFindingsList []map[string]json.RawMessage
+		if err := json.Unmarshal(top["findings"], &rawFindingsList); err != nil {
+			return LensResult{}, nil, fmt.Errorf("malformed native findings JSON: %w", err)
+		}
+		for i := range rawFindingsList {
+			if i >= len(findings) {
+				break
+			}
+			locBytes, mErr := json.Marshal(findings[i].Location)
+			if mErr != nil {
+				return LensResult{}, nil, mErr
+			}
+			rawFindingsList[i]["location"] = locBytes
+			if _, hasPR := rawFindingsList[i]["proof_refs"]; hasPR {
+				prBytes, mErr := json.Marshal(findings[i].ProofRefs)
+				if mErr != nil {
+					return LensResult{}, nil, mErr
+				}
+				rawFindingsList[i]["proof_refs"] = prBytes
+			}
+		}
+		findingsBytes, mErr := json.Marshal(rawFindingsList)
+		if mErr != nil {
+			return LensResult{}, nil, mErr
+		}
+		top["findings"] = findingsBytes
+		outPayload, mErr = json.Marshal(top)
+		if mErr != nil {
+			return LensResult{}, nil, mErr
+		}
+	}
 	lr := LensResult{
 		Lens:     lens,
 		Findings: findings,
 		Evidence: validEv,
 	}
-	return lr, extracted, nil
+	return lr, outPayload, nil
 }
 
 func lookupGentleAISubject(subjects []gentleAIArtifactSubject, lens string) (gentleAIArtifactSubject, bool) {
@@ -1586,11 +1684,63 @@ func isProofPathOutOfScopeErr(err error) bool {
 	return strings.Contains(lower, "proof_path_out_of_scope") || strings.Contains(lower, "reviewer artifact admission out_of_scope")
 }
 
-func enrichCaptureResultError(err error, lr LensResult) error {
+func extractFindingLocationPath(loc string) string {
+	s := strings.TrimSpace(loc)
+	s = strings.TrimPrefix(s, "candidate-created-path:")
+	s = strings.TrimPrefix(s, "./")
+	if idx := strings.LastIndex(s, ":"); idx > 0 && isValidProofLineOrRange(s[idx+1:]) {
+		s = s[:idx]
+	}
+	return s
+}
+
+func formatOutOfScopeDiagnostics(findings []LensFinding, changedPaths []string) string {
+	if len(changedPaths) == 0 || len(findings) == 0 {
+		return ""
+	}
+	inScope := make(map[string]bool, len(changedPaths))
+	cleanChanged := make([]string, 0, len(changedPaths))
+	for _, p := range changedPaths {
+		cp := strings.TrimPrefix(strings.TrimSpace(p), "./")
+		if cp != "" && !inScope[cp] {
+			inScope[cp] = true
+			cleanChanged = append(cleanChanged, cp)
+		}
+	}
+	if len(cleanChanged) == 0 {
+		return ""
+	}
+	var outOfScope []string
+	for _, f := range findings {
+		fp := extractFindingLocationPath(f.Location)
+		if fp != "" && !inScope[fp] {
+			id := firstNonEmpty(f.ID, "<none>")
+			outOfScope = append(outOfScope, fmt.Sprintf("%s=%s", id, fp))
+		}
+	}
+	if len(outOfScope) == 0 {
+		return ""
+	}
+	const maxFrozenPathsInError = 20
+	display := cleanChanged
+	extraSuffix := ""
+	if len(display) > maxFrozenPathsInError {
+		extra := len(display) - maxFrozenPathsInError
+		display = display[:maxFrozenPathsInError]
+		extraSuffix = fmt.Sprintf(", ... (+%d more)", extra)
+	}
+	return fmt.Sprintf("out_of_scope_locations=[%s]; frozen_changed_paths=[%s%s]",
+		strings.Join(outOfScope, ", "),
+		strings.Join(display, ", "),
+		extraSuffix,
+	)
+}
+
+func enrichCaptureResultError(err error, lr LensResult, changedPaths []string) error {
 	if !isProofPathOutOfScopeErr(err) {
 		return err
 	}
-	const formatHint = "expected format: <repo-relative-path>:<line[-end]> or candidate-created-path:<repo-relative-path>:<line[-end]>"
+	const formatHint = "expected format: <repo-relative-path>:<line[-end]> (bare repo-relative path; never use synthetic prefixes like candidate-created-path:, changed-hunk:, or ./)"
 	var diagIDs []string
 	seenDiagID := map[string]bool{}
 	for _, m := range admissionFindingIDRe.FindAllStringSubmatch(err.Error(), -1) {
@@ -1615,15 +1765,21 @@ func enrichCaptureResultError(err error, lr LensResult) error {
 	if len(matched) == 0 {
 		matched = lr.Findings
 	}
-	if len(matched) == 0 {
-		return fmt.Errorf("%w; %s", err, formatHint)
+	scopeDiag := formatOutOfScopeDiagnostics(lr.Findings, changedPaths)
+	var parts []string
+	if len(matched) > 0 {
+		details := make([]string, 0, len(matched))
+		for _, f := range matched {
+			id := firstNonEmpty(f.ID, "<none>")
+			details = append(details, fmt.Sprintf("id=%s location=%s proof_refs=[%s]", id, f.Location, strings.Join(f.ProofRefs, ", ")))
+		}
+		parts = append(parts, "submitted finding(s): "+strings.Join(details, "; "))
 	}
-	details := make([]string, 0, len(matched))
-	for _, f := range matched {
-		id := firstNonEmpty(f.ID, "<none>")
-		details = append(details, fmt.Sprintf("id=%s location=%s proof_refs=[%s]", id, f.Location, strings.Join(f.ProofRefs, ", ")))
+	if scopeDiag != "" {
+		parts = append(parts, scopeDiag)
 	}
-	return fmt.Errorf("%w; submitted finding(s): %s; %s", err, strings.Join(details, "; "), formatHint)
+	parts = append(parts, formatHint)
+	return fmt.Errorf("%w; %s", err, strings.Join(parts, "; "))
 }
 
 func gentleAIRecordLens(bin, cwd, lineageID, lens string, rawJSON []byte) (*Receipt, error) {
@@ -1683,7 +1839,7 @@ func gentleAIRecordLens(bin, cwd, lineageID, lens string, rawJSON []byte) (*Rece
 		"--input", "-",
 	)
 	if err != nil {
-		return nil, enrichCaptureResultError(err, lr)
+		return nil, enrichCaptureResultError(err, lr, sess.ChangedPaths)
 	}
 
 	var resp gentleAICaptureResponse

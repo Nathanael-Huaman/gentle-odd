@@ -1940,7 +1940,7 @@ exit 1
 
 		// errors.Is / errors.Unwrap preserved
 		baseErr := errors.New(`admission_diagnostic={"code":"proof_path_out_of_scope","finding_id":"R1-001"}`)
-		enriched := enrichCaptureResultError(baseErr, lr)
+		enriched := enrichCaptureResultError(baseErr, lr, nil)
 		if !errors.Is(enriched, baseErr) {
 			t.Errorf("expected errors.Is(enriched, baseErr) to be true, got %v", enriched)
 		}
@@ -1955,7 +1955,7 @@ exit 1
 			"some unrelated capture error",
 		} {
 			orig := errors.New(rawMsg)
-			got := enrichCaptureResultError(orig, lr)
+			got := enrichCaptureResultError(orig, lr, nil)
 			if got != orig {
 				t.Errorf("non-matching error %q should pass through untouched, got %v", rawMsg, got)
 			}
@@ -1963,14 +1963,14 @@ exit 1
 
 		// Matches "reviewer artifact admission out_of_scope"
 		admErr := errors.New("reviewer artifact admission out_of_scope: bad path")
-		admGot := enrichCaptureResultError(admErr, lr)
+		admGot := enrichCaptureResultError(admErr, lr, nil)
 		if !errors.Is(admGot, admErr) || !strings.Contains(admGot.Error(), "<repo-relative-path>:<line[-end]>") {
 			t.Errorf("expected reviewer artifact admission out_of_scope to be enriched, got %v", admGot)
 		}
 
 		// Multiple unique finding_id matches (order preserved, deduplicated)
 		multiErr := errors.New(`proof_path_out_of_scope: [{"finding_id":"R1-003"},{"finding_id":"R1-001"},{"finding_id":"R1-003"}]`)
-		multiGot := enrichCaptureResultError(multiErr, lr)
+		multiGot := enrichCaptureResultError(multiErr, lr, nil)
 		msg := multiGot.Error()
 		idx3 := strings.Index(msg, "id=R1-003")
 		idx1 := strings.Index(msg, "id=R1-001")
@@ -1989,7 +1989,7 @@ exit 1
 
 		// finding_id mismatch fallback to all findings
 		mismatchErr := errors.New(`proof_path_out_of_scope: {"finding_id":"R1-999"}`)
-		mismatchGot := enrichCaptureResultError(mismatchErr, lr)
+		mismatchGot := enrichCaptureResultError(mismatchErr, lr, nil)
 		for _, wantID := range []string{"id=R1-001", "id=R1-002", "id=R1-003"} {
 			if !strings.Contains(mismatchGot.Error(), wantID) {
 				t.Errorf("mismatch fallback missing %s:\n%s", wantID, mismatchGot.Error())
@@ -1997,7 +1997,7 @@ exit 1
 		}
 
 		// Empty lr.Findings still appends formatHint
-		emptyGot := enrichCaptureResultError(baseErr, LensResult{Lens: "review-risk"})
+		emptyGot := enrichCaptureResultError(baseErr, LensResult{Lens: "review-risk"}, nil)
 		if !errors.Is(emptyGot, baseErr) {
 			t.Errorf("expected errors.Is on empty findings error")
 		}
@@ -2006,6 +2006,253 @@ exit 1
 		}
 		if strings.Contains(emptyGot.Error(), "submitted finding(s):") {
 			t.Errorf("unexpected submitted finding(s) label for empty findings:\n%s", emptyGot.Error())
+		}
+	})
+
+	t.Run("enrichCaptureResultError formatHint forbids synthetic prefixes and reports out-of-scope locations", func(t *testing.T) {
+		baseErr := errors.New(`admission_diagnostic={"code":"proof_path_out_of_scope","finding_id":"R1-001"}`)
+		lr := LensResult{
+			Lens: "review-risk",
+			Findings: []LensFinding{
+				{ID: "R1-001", Location: "src/untouched.go:10-20", ProofRefs: []string{"src/untouched.go:10-20"}},
+				{ID: "R1-002", Location: "candidate-created-path:./src/also_out.go:5", ProofRefs: []string{"src/also_out.go:5"}},
+				{ID: "R1-003", Location: "src/in_scope.go:3", ProofRefs: []string{"src/in_scope.go:3"}},
+			},
+		}
+		got := enrichCaptureResultError(baseErr, lr, []string{"src/in_scope.go", "src/other.go"}).Error()
+		wantHint := "expected format: <repo-relative-path>:<line[-end]> (bare repo-relative path; never use synthetic prefixes like candidate-created-path:, changed-hunk:, or ./)"
+		if !strings.Contains(got, wantHint) {
+			t.Errorf("missing updated formatHint\nwant: %s\ngot:  %s", wantHint, got)
+		}
+		if strings.Contains(got, "or candidate-created-path:") {
+			t.Errorf("formatHint must no longer recommend candidate-created-path:\n%s", got)
+		}
+		for _, want := range []string{
+			"out_of_scope_locations=[R1-001=src/untouched.go, R1-002=src/also_out.go]",
+			"frozen_changed_paths=[src/in_scope.go, src/other.go]",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q in error:\n%s", want, got)
+			}
+		}
+
+		// Bounded frozen_changed_paths (at most 20 paths + ... (+N more))
+		manyPaths := make([]string, 25)
+		for i := range manyPaths {
+			manyPaths[i] = "pkg/f" + string(rune('a'+(i%26))) + itoa(i) + ".go"
+		}
+		boundedMsg := enrichCaptureResultError(baseErr, LensResult{
+			Lens: "review-risk",
+			Findings: []LensFinding{
+				{ID: "R1-001", Location: "outside.go:1", ProofRefs: []string{"outside.go:1"}},
+			},
+		}, manyPaths).Error()
+		if !strings.Contains(boundedMsg, "... (+5 more)") {
+			t.Errorf("expected bounded frozen_changed_paths with '... (+5 more)', got:\n%s", boundedMsg)
+		}
+		if strings.Contains(boundedMsg, manyPaths[20]) {
+			t.Errorf("expected path index 20 (%s) to be truncated from frozen_changed_paths:\n%s", manyPaths[20], boundedMsg)
+		}
+
+		// All findings in scope -> no out_of_scope_locations label
+		inScopeOnly := enrichCaptureResultError(baseErr, LensResult{
+			Lens: "review-risk",
+			Findings: []LensFinding{
+				{ID: "R1-003", Location: "./src/in_scope.go:3", ProofRefs: []string{"src/in_scope.go:3"}},
+			},
+		}, []string{"src/in_scope.go"}).Error()
+		if strings.Contains(inScopeOnly, "out_of_scope_locations=") {
+			t.Errorf("did not expect out_of_scope_locations when all findings are in scope:\n%s", inScopeOnly)
+		}
+	})
+}
+
+func TestGentleAISessionToReceiptExposesChangedPaths(t *testing.T) {
+	sess := &gentleAISession{
+		LineageID:      "review-0123456789abcdef",
+		Status:         "frozen",
+		ChangedPaths:   []string{"b.go", "a.go", "b.go", ""},
+		Lenses:         []string{"review-risk"},
+		RecordedLenses: map[string]LensResult{},
+	}
+	rec := sess.toReceipt()
+	want := []string{"a.go", "b.go"}
+	if len(rec.ChangedPaths) != len(want) || rec.ChangedPaths[0] != want[0] || rec.ChangedPaths[1] != want[1] {
+		t.Fatalf("Receipt.ChangedPaths = %v, want %v", rec.ChangedPaths, want)
+	}
+	// Mutating receipt slice must not mutate session slice.
+	rec.ChangedPaths[0] = "mutated.go"
+	if sess.ChangedPaths[1] == "mutated.go" {
+		t.Fatalf("Receipt.ChangedPaths aliases session slice: %v", sess.ChangedPaths)
+	}
+	// JSON serialization includes changed_paths.
+	raw, err := json.Marshal(sess.toReceipt())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"changed_paths":["a.go","b.go"]`) {
+		t.Fatalf("expected changed_paths in receipt JSON, got %s", string(raw))
+	}
+}
+
+func TestNormalizeGentleAIPathRefAndPayloadNormalization(t *testing.T) {
+	t.Run("normalizeGentleAIPathRef safe and unsafe cases", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"candidate-created-path:path/to/new.go:10-20", "path/to/new.go:10-20"},
+			{"candidate-created-path:./path/to/new.go:10-20", "path/to/new.go:10-20"},
+			{"candidate-created-path:new.go:1", "new.go:1"},
+			{"./path/to/file.go:12", "path/to/file.go:12"},
+			{"path/to/file.go:12", "path/to/file.go:12"},
+			// Unsafe or malformed inputs MUST remain untouched (fail-closed)
+			{"candidate-created-path:../escape.go:1", "candidate-created-path:../escape.go:1"},
+			{"candidate-created-path:./../escape.go:1", "candidate-created-path:./../escape.go:1"},
+			{"candidate-created-path:a/../b.go:1", "candidate-created-path:a/../b.go:1"},
+			{"candidate-created-path:/abs/path.go:1", "candidate-created-path:/abs/path.go:1"},
+			{"candidate-created-path:././new.go:1", "candidate-created-path:././new.go:1"},
+			{`candidate-created-path:dir\new.go:1`, `candidate-created-path:dir\new.go:1`},
+			{"candidate-created-path:dir/with space.go:1", "candidate-created-path:dir/with space.go:1"},
+			{"candidate-created-path:path/to/new.go", "candidate-created-path:path/to/new.go"},
+			{"candidate-created-path:path/to/new.go:0", "candidate-created-path:path/to/new.go:0"},
+			{"candidate-created-path:path/to/new.go:20-10", "candidate-created-path:path/to/new.go:20-10"},
+			{"candidate-created-path:path/to/new.go:1,2", "candidate-created-path:path/to/new.go:1,2"},
+			{"../escape.go:1", "../escape.go:1"},
+			{"./../escape.go:1", "./../escape.go:1"},
+			{"changed-hunk:path/to/file.go:1", "changed-hunk:path/to/file.go:1"},
+		}
+		for _, tc := range cases {
+			if got := normalizeGentleAIPathRef(tc.in); got != tc.want {
+				t.Errorf("normalizeGentleAIPathRef(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("TranslateCompactV2ToGentleAI normalizes safe candidate-created-path and keeps unsafe untouched", func(t *testing.T) {
+		lr := LensResult{
+			Lens:     "review-risk",
+			Evidence: []string{"Inspected path/to/new.go:10-20."},
+			Findings: []LensFinding{
+				{
+					ID:                "R1-001",
+					Lens:              "review-risk",
+					Location:          "candidate-created-path:path/to/new.go:10-20",
+					Severity:          "WARNING",
+					Claim:             "Missing validation on new file.",
+					EvidenceClass:     "deterministic",
+					CausalDisposition: "introduced",
+					ProofRefs:         []string{"candidate-created-path:path/to/new.go:10-20", "candidate-created-path:./path/to/other.go:5"},
+				},
+			},
+		}
+		out, err := TranslateCompactV2ToGentleAI(lr, "review-risk", nil)
+		if err != nil {
+			t.Fatalf("TranslateCompactV2ToGentleAI failed: %v", err)
+		}
+		var doc gentleAIReviewerPayload
+		if err := json.Unmarshal(out, &doc); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if doc.Findings[0].Location != "path/to/new.go:10-20" {
+			t.Errorf("location = %q, want path/to/new.go:10-20", doc.Findings[0].Location)
+		}
+		if len(doc.Findings[0].ProofRefs) != 2 || doc.Findings[0].ProofRefs[0] != "path/to/new.go:10-20" || doc.Findings[0].ProofRefs[1] != "path/to/other.go:5" {
+			t.Errorf("proof_refs = %v", doc.Findings[0].ProofRefs)
+		}
+		if len(doc.Inspection.Paths) != 1 || doc.Inspection.Paths[0] != "path/to/new.go" {
+			t.Errorf("inspection.paths = %v, want [path/to/new.go]", doc.Inspection.Paths)
+		}
+
+		// Unsafe string must NOT be stripped in TranslateCompactV2ToGentleAI.
+		unsafeLR := LensResult{
+			Lens:     "review-risk",
+			Evidence: []string{"Inspected path/to/new.go:1."},
+			Findings: []LensFinding{
+				{
+					ID:                "R1-002",
+					Lens:              "review-risk",
+					Location:          "candidate-created-path:../escape.go:1",
+					Severity:          "WARNING",
+					Claim:             "Unsafe path test.",
+					EvidenceClass:     "deterministic",
+					CausalDisposition: "introduced",
+					ProofRefs:         []string{"candidate-created-path:/abs/path.go:1"},
+				},
+			},
+		}
+		unsafeOut, err := TranslateCompactV2ToGentleAI(unsafeLR, "review-risk", []string{"path/to/new.go"})
+		if err != nil {
+			t.Fatalf("TranslateCompactV2ToGentleAI unsafe failed: %v", err)
+		}
+		var unsafeDoc gentleAIReviewerPayload
+		if err := json.Unmarshal(unsafeOut, &unsafeDoc); err != nil {
+			t.Fatal(err)
+		}
+		if unsafeDoc.Findings[0].Location != "candidate-created-path:../escape.go:1" {
+			t.Errorf("unsafe location was modified: %q", unsafeDoc.Findings[0].Location)
+		}
+		if unsafeDoc.Findings[0].ProofRefs[0] != "candidate-created-path:/abs/path.go:1" {
+			t.Errorf("unsafe proof_ref was modified: %q", unsafeDoc.Findings[0].ProofRefs[0])
+		}
+	})
+
+	t.Run("parseOrTranslateLensPayload normalizes compact-v2 and native payloads preserving unknown fields", func(t *testing.T) {
+		compact := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[{"id":"R1-001","lens":"review-risk","location":"candidate-created-path:path/to/new.go:10-20","severity":"WARNING","claim":"New file check","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["candidate-created-path:path/to/new.go:10-20"]}],"evidence":["Inspected path/to/new.go:10-20"]}]}}`)
+		lrC, outC, err := parseOrTranslateLensPayload("review-risk", compact, []string{"path/to/new.go"})
+		if err != nil {
+			t.Fatalf("compact parseOrTranslateLensPayload failed: %v", err)
+		}
+		if lrC.Findings[0].Location != "path/to/new.go:10-20" || lrC.Findings[0].ProofRefs[0] != "path/to/new.go:10-20" {
+			t.Errorf("compact LensResult not normalized: %+v", lrC.Findings[0])
+		}
+		var docC gentleAIReviewerPayload
+		if err := json.Unmarshal(outC, &docC); err != nil {
+			t.Fatal(err)
+		}
+		if docC.Findings[0].Location != "path/to/new.go:10-20" || docC.Findings[0].ProofRefs[0] != "path/to/new.go:10-20" {
+			t.Errorf("compact translated payload not normalized: %+v", docC.Findings[0])
+		}
+
+		native := []byte(`{"evidence":["Inspected path/to/new.go:10-20"],"findings":[{"id":"R1-001","lens":"review-risk","location":"candidate-created-path:path/to/new.go:10-20","severity":"WARNING","claim":"New file check","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["candidate-created-path:path/to/new.go:10-20"],"extra_finding_field":"keep-me"}],"inspection":{"paths":["path/to/new.go"],"status":"completed"},"extra_top_field":"preserve-me"}`)
+		lrN, outN, err := parseOrTranslateLensPayload("review-risk", native, []string{"path/to/new.go"})
+		if err != nil {
+			t.Fatalf("native parseOrTranslateLensPayload failed: %v", err)
+		}
+		if lrN.Findings[0].Location != "path/to/new.go:10-20" || lrN.Findings[0].ProofRefs[0] != "path/to/new.go:10-20" {
+			t.Errorf("native LensResult not normalized: %+v", lrN.Findings[0])
+		}
+		var rawDoc map[string]any
+		if err := json.Unmarshal(outN, &rawDoc); err != nil {
+			t.Fatal(err)
+		}
+		if rawDoc["extra_top_field"] != "preserve-me" {
+			t.Errorf("unknown top-level field dropped: %#v", rawDoc)
+		}
+		f0 := rawDoc["findings"].([]any)[0].(map[string]any)
+		if f0["extra_finding_field"] != "keep-me" {
+			t.Errorf("unknown finding field dropped: %#v", f0)
+		}
+		if f0["location"] != "path/to/new.go:10-20" || f0["proof_refs"].([]any)[0] != "path/to/new.go:10-20" {
+			t.Errorf("native normalized payload mismatch: %#v", f0)
+		}
+
+		// Fail-closed: unsafe candidate-created-path in location or proof_refs is rejected.
+		unsafeCases := []struct {
+			name string
+			raw  []byte
+		}{
+			{"compact unsafe location traversal", []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[{"id":"R1-001","lens":"review-risk","location":"candidate-created-path:../escape.go:1","severity":"WARNING","claim":"Escape","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["app.go:1"]}],"evidence":["Inspected app.go:1"]}]}}`)},
+			{"compact unsafe location absolute", []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[{"id":"R1-001","lens":"review-risk","location":"candidate-created-path:/abs/path.go:1","severity":"WARNING","claim":"Abs","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["app.go:1"]}],"evidence":["Inspected app.go:1"]}]}}`)},
+			{"native unsafe location traversal", []byte(`{"evidence":["Inspected app.go:1"],"findings":[{"id":"R1-001","lens":"review-risk","location":"candidate-created-path:../escape.go:1","severity":"WARNING","claim":"Escape","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["app.go:1"]}],"inspection":{"paths":["app.go"],"status":"completed"}}`)},
+			{"native unsafe proof_ref absolute", []byte(`{"evidence":["Inspected app.go:1"],"findings":[{"id":"R1-001","lens":"review-risk","location":"app.go:1","severity":"WARNING","claim":"Abs","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["candidate-created-path:/abs/path.go:1"]}],"inspection":{"paths":["app.go"],"status":"completed"}}`)},
+		}
+		for _, tc := range unsafeCases {
+			t.Run("fail_closed/"+tc.name, func(t *testing.T) {
+				if _, _, err := parseOrTranslateLensPayload("review-risk", tc.raw, []string{"app.go"}); err == nil {
+					t.Fatalf("expected unsafe payload %s to be rejected fail-closed", tc.name)
+				}
+			})
 		}
 	})
 }
