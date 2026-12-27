@@ -2281,6 +2281,7 @@ func TestCanonicalMemoryAndTrackingTaskSchema(t *testing.T) {
 		parsed = append(parsed, item)
 	}
 
+	const wantTitle = "Short imperative task title"
 	wantIDs := []string{"T1", "T2"}
 	for i, wantID := range wantIDs {
 		if parsed[i].ID != wantID {
@@ -2292,9 +2293,43 @@ func TestCanonicalMemoryAndTrackingTaskSchema(t *testing.T) {
 		if item.Title == "" || item.Title == item.ID || item.Title == "-" {
 			t.Errorf("schema task %s parsed without human-readable title: %+v", item.ID, item)
 		}
-		if strings.HasPrefix(strings.ToLower(item.Title), "evidence:") {
-			t.Errorf("schema task %s fell back to evidence metadata as title: %+v", item.ID, item)
+		if item.Title != wantTitle {
+			t.Errorf("schema task %s parsed Title = %q, want %q", item.ID, item.Title, wantTitle)
 		}
+	}
+
+	agentsPath := filepath.Join("..", "..", "..", "..", "rules", "AGENTS.md")
+	agentsData, err := os.ReadFile(agentsPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", agentsPath, err)
+	}
+	var agentsTaskExample string
+	for _, line := range strings.Split(strings.ReplaceAll(string(agentsData), "\r\n", "\n"), "\n") {
+		if !strings.Contains(line, "## Tasks") {
+			continue
+		}
+		start := strings.Index(line, "`- [ ] T1 |")
+		if start < 0 {
+			continue
+		}
+		rest := line[start+1:]
+		if end := strings.Index(rest, "`"); end >= 0 {
+			agentsTaskExample = rest[:end]
+		}
+		break
+	}
+	if agentsTaskExample == "" {
+		t.Fatalf("could not find inline backticked `- [ ] T1 | ...` example in ## Tasks bullet of %s", agentsPath)
+	}
+	if agentsTaskExample != taskLines[0] {
+		t.Errorf("AGENTS.md T1 example = %q, want %q (from %s)", agentsTaskExample, taskLines[0], schemaPath)
+	}
+	agentsItem, ok := parseTaskLine(agentsTaskExample)
+	if !ok {
+		t.Fatalf("parseTaskLine(%q) from %s returned ok=false", agentsTaskExample, agentsPath)
+	}
+	if agentsItem.ID != "T1" || agentsItem.Title != wantTitle || agentsItem.Status != "pending" {
+		t.Errorf("AGENTS.md T1 example parsed as %+v, want {ID:\"T1\" Title:%q Status:\"pending\"}", agentsItem, wantTitle)
 	}
 
 	if t.Failed() {
@@ -2302,63 +2337,39 @@ func TestCanonicalMemoryAndTrackingTaskSchema(t *testing.T) {
 	}
 
 	baseLine := taskLines[0]
-	wantBaseTitle := parsed[0].Title
+	const sampleEvidence = "c245600, vitest PASS"
 	variants := []struct {
 		name       string
-		line       string
+		checkbox   string
+		status     string
+		evidence   string
 		wantStatus string
 	}{
-		{
-			name: "in_progress_with_evidence",
-			line: strings.Replace(
-				strings.Replace(baseLine, "status: pending", "status: in_progress", 1),
-				"evidence: -", "evidence: c245600, vitest PASS", 1,
-			),
-			wantStatus: "in_progress",
-		},
-		{
-			name: "done_status_with_evidence",
-			line: strings.Replace(
-				strings.Replace(baseLine, "status: pending", "status: done", 1),
-				"evidence: -", "evidence: c245600, vitest PASS", 1,
-			),
-			wantStatus: "done",
-		},
-		{
-			name: "checked_box_with_evidence",
-			line: strings.Replace(
-				strings.Replace(baseLine, "- [ ] ", "- [x] ", 1),
-				"evidence: -", "evidence: c245600, vitest PASS", 1,
-			),
-			wantStatus: "done",
-		},
-		{
-			name: "checked_box_done_status_with_evidence",
-			line: strings.Replace(
-				strings.Replace(
-					strings.Replace(baseLine, "- [ ] ", "- [x] ", 1),
-					"status: pending", "status: done", 1,
-				),
-				"evidence: -", "evidence: c245600, vitest PASS", 1,
-			),
-			wantStatus: "done",
-		},
+		{name: "in_progress_with_evidence", checkbox: "- [ ] ", status: "in_progress", evidence: sampleEvidence, wantStatus: "in_progress"},
+		{name: "done_status_with_evidence", checkbox: "- [ ] ", status: "done", evidence: sampleEvidence, wantStatus: "done"},
+		{name: "checked_box_with_evidence", checkbox: "- [x] ", status: "pending", evidence: sampleEvidence, wantStatus: "done"},
+		{name: "checked_box_done_status_with_evidence", checkbox: "- [x] ", status: "done", evidence: sampleEvidence, wantStatus: "done"},
 	}
 
 	for _, tc := range variants {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := parseTaskLine(tc.line)
+			line := strings.NewReplacer(
+				"- [ ] ", tc.checkbox,
+				"status: pending", "status: "+tc.status,
+				"evidence: -", "evidence: "+tc.evidence,
+			).Replace(baseLine)
+			got, ok := parseTaskLine(line)
 			if !ok {
-				t.Fatalf("parseTaskLine(%q) returned ok=false", tc.line)
+				t.Fatalf("parseTaskLine(%q) returned ok=false", line)
 			}
 			if got.Status != tc.wantStatus {
-				t.Errorf("parseTaskLine(%q).Status = %q, want %q", tc.line, got.Status, tc.wantStatus)
+				t.Errorf("parseTaskLine(%q).Status = %q, want %q", line, got.Status, tc.wantStatus)
 			}
-			if got.Title != wantBaseTitle {
-				t.Errorf("parseTaskLine(%q).Title = %q, want %q", tc.line, got.Title, wantBaseTitle)
+			if got.Title != wantTitle {
+				t.Errorf("parseTaskLine(%q).Title = %q, want %q", line, got.Title, wantTitle)
 			}
 			if strings.Contains(got.Title, "c245600") || strings.Contains(got.Title, "vitest") {
-				t.Errorf("parseTaskLine(%q).Title unexpectedly used evidence text: %q", tc.line, got.Title)
+				t.Errorf("parseTaskLine(%q).Title unexpectedly used evidence text: %q", line, got.Title)
 			}
 		})
 	}
