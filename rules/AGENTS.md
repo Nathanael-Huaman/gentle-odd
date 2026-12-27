@@ -27,7 +27,7 @@ Orchestrator mode is user-owned — never switch it silently. When global/profil
    Keep this fixed section order (stable content first, growing log last):
    - 2–3 line header: objective, branch, delivery strategy, test runner.
    - `## Specs`: numbered `S1`..`Sn` quoting the user's exact strings, error messages, commands, and examples verbatim in the user's language (never summarized or reworded; never add unrequested requirements; mark assumptions explicitly).
-   - `## Tasks`: one line per task with stable ID (`T1`, `T2`, ...), linked `S#`, route (`inline` or `delegated`), status, and commit/evidence.
+   - `## Tasks`: one line per task with stable ID (`T1`, `T2`, ...), linked `S#`, route (`inline` or `delegated`), a **short human-readable task title**, status, and commit/evidence (e.g. `- [ ] T1 | S1 | route: delegated (gentle-ai-worker) | Short imperative task title | status: pending | evidence: -`). Never omit the task title.
    - `## Log`: `L1` holds the user's original request verbatim; append later user corrections verbatim with date, rationale, evidence, progress, and next step.
 6. **Implement task by task.**
    - **Handoff by reference, never paraphrase**: point workers to `Spec: odd/tasks/<feature>.md (read until "## Log"). Do T#; S#.` and ask which `S#` were covered. Without a feature document, include the user's request verbatim.

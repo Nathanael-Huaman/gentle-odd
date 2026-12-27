@@ -2226,3 +2226,140 @@ func TestProbeEngramModesAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestCanonicalMemoryAndTrackingTaskSchema(t *testing.T) {
+	schemaPath := filepath.Join("..", "..", "..", "..", "skills", "gentle-ai", "references", "memory-and-tracking.md")
+	data, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", schemaPath, err)
+	}
+
+	raw := strings.ReplaceAll(string(data), "\r\n", "\n")
+	lines := strings.Split(raw, "\n")
+
+	inCodeBlock := false
+	inTasks := false
+	var taskLines []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			if inCodeBlock && inTasks {
+				break
+			}
+			inCodeBlock = !inCodeBlock
+			continue
+		}
+		if !inCodeBlock {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "## ") {
+			heading := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")))
+			if heading == "tasks" {
+				inTasks = true
+				continue
+			}
+			if inTasks {
+				break
+			}
+			continue
+		}
+		if inTasks && trimmed != "" {
+			taskLines = append(taskLines, trimmed)
+		}
+	}
+
+	if len(taskLines) < 2 {
+		t.Fatalf("expected at least 2 task lines in ## Tasks schema of %s, got %d (%v)", schemaPath, len(taskLines), taskLines)
+	}
+
+	var parsed []TaskItem
+	for _, line := range taskLines {
+		item, ok := parseTaskLine(line)
+		if !ok {
+			t.Fatalf("parseTaskLine(%q) returned ok=false", line)
+		}
+		parsed = append(parsed, item)
+	}
+
+	wantIDs := []string{"T1", "T2"}
+	for i, wantID := range wantIDs {
+		if parsed[i].ID != wantID {
+			t.Errorf("parsed[%d].ID = %q, want %q", i, parsed[i].ID, wantID)
+		}
+	}
+
+	for _, item := range parsed {
+		if item.Title == "" || item.Title == item.ID || item.Title == "-" {
+			t.Errorf("schema task %s parsed without human-readable title: %+v", item.ID, item)
+		}
+		if strings.HasPrefix(strings.ToLower(item.Title), "evidence:") {
+			t.Errorf("schema task %s fell back to evidence metadata as title: %+v", item.ID, item)
+		}
+	}
+
+	if t.Failed() {
+		return
+	}
+
+	baseLine := taskLines[0]
+	wantBaseTitle := parsed[0].Title
+	variants := []struct {
+		name       string
+		line       string
+		wantStatus string
+	}{
+		{
+			name: "in_progress_with_evidence",
+			line: strings.Replace(
+				strings.Replace(baseLine, "status: pending", "status: in_progress", 1),
+				"evidence: -", "evidence: c245600, vitest PASS", 1,
+			),
+			wantStatus: "in_progress",
+		},
+		{
+			name: "done_status_with_evidence",
+			line: strings.Replace(
+				strings.Replace(baseLine, "status: pending", "status: done", 1),
+				"evidence: -", "evidence: c245600, vitest PASS", 1,
+			),
+			wantStatus: "done",
+		},
+		{
+			name: "checked_box_with_evidence",
+			line: strings.Replace(
+				strings.Replace(baseLine, "- [ ] ", "- [x] ", 1),
+				"evidence: -", "evidence: c245600, vitest PASS", 1,
+			),
+			wantStatus: "done",
+		},
+		{
+			name: "checked_box_done_status_with_evidence",
+			line: strings.Replace(
+				strings.Replace(
+					strings.Replace(baseLine, "- [ ] ", "- [x] ", 1),
+					"status: pending", "status: done", 1,
+				),
+				"evidence: -", "evidence: c245600, vitest PASS", 1,
+			),
+			wantStatus: "done",
+		},
+	}
+
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseTaskLine(tc.line)
+			if !ok {
+				t.Fatalf("parseTaskLine(%q) returned ok=false", tc.line)
+			}
+			if got.Status != tc.wantStatus {
+				t.Errorf("parseTaskLine(%q).Status = %q, want %q", tc.line, got.Status, tc.wantStatus)
+			}
+			if got.Title != wantBaseTitle {
+				t.Errorf("parseTaskLine(%q).Title = %q, want %q", tc.line, got.Title, wantBaseTitle)
+			}
+			if strings.Contains(got.Title, "c245600") || strings.Contains(got.Title, "vitest") {
+				t.Errorf("parseTaskLine(%q).Title unexpectedly used evidence text: %q", tc.line, got.Title)
+			}
+		})
+	}
+}

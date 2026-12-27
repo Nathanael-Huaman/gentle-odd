@@ -15,14 +15,15 @@ Objective: <one sentence> | Branch: <branch> | Delivery: <strategy> | Runner: <t
 - S2: ...
 
 ## Tasks
-- [ ] T1 | S1 | route: inline | status: pending | evidence: -
-- [ ] T2 | S2 | route: delegated (gentle-ai-worker) | status: pending | evidence: -
+- [ ] T1 | S1 | route: inline | Short imperative task title | status: pending | evidence: -
+- [ ] T2 | S2 | route: delegated (gentle-ai-worker) | Short imperative task title | status: pending | evidence: -
 
 ## Log
 - L1 (<YYYY-MM-DD>): <user's original request verbatim>
 ```
 
 ### Rules
+- Every `## Tasks` line MUST include a short human-readable title (not only metadata columns) so the sidebar displays meaningful task descriptions instead of falling back to `evidence:` or the bare task ID.
 - Quote exact user strings, error messages, CLI flags, and examples **verbatim** in `## Specs`; never paraphrase or add unrequested requirements. Mark assumptions explicitly.
 - Update the feature document with targeted edits (`edit_file`); never rewrite the whole file to check off one task or append a log line.
 - A requirement change appends its verbatim `## Log` entry, updates only affected `S#`, and reopens only its linked task — preserving valid completed work. Findings alone never authorize scope expansion or automatic acceptance; new business scope still requires user authorization. Check off only observed outcomes with applicable proof; record failed, unavailable, skipped, or pending checks honestly.
