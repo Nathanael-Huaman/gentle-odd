@@ -407,6 +407,7 @@ type candidateSyncResult struct {
 	expectedPrevPath        string
 	expectedPrevOffset      int64
 	newOffset               int64
+	modTimeUnixNano         int64
 	rewindOffset            bool
 	resetLastStep           bool
 	maxSeenStep             int
@@ -500,7 +501,16 @@ func syncSessionTranscriptsAtPathWithFallback(canonRoot, statePath, fallbackSess
 					prevHighStep = -1
 				}
 			} else if info.Size() == cur.ByteOffset {
-				continue
+				if cur.ModTimeUnixNano == 0 || info.ModTime().UnixNano() == cur.ModTimeUnixNano {
+					continue
+				}
+				rewindOffset = true
+				currentHeadDigest := readTranscriptHeadDigest(resolvedPath)
+				if cur.HeadDigest == "" || currentHeadDigest == "" || cur.HeadDigest != currentHeadDigest {
+					resetLastStep = true
+					lastStep = -1
+					prevHighStep = -1
+				}
 			} else if info.Size() < cur.ByteOffset {
 				rewindOffset = true
 				currentHeadDigest := readTranscriptHeadDigest(resolvedPath)
@@ -555,6 +565,7 @@ func syncSessionTranscriptsAtPathWithFallback(canonRoot, statePath, fallbackSess
 				expectedPrevPath:        expectedPrevPath,
 				expectedPrevOffset:      expectedPrevOffset,
 				newOffset:               scanRes.newOffset,
+				modTimeUnixNano:         info.ModTime().UnixNano(),
 				rewindOffset:            rewindOffset,
 				resetLastStep:           resetLastStep,
 				maxSeenStep:             scanRes.maxSeenStep,
@@ -677,6 +688,68 @@ type transcriptScanResult struct {
 func digestTranscriptLine(trimmed []byte) string {
 	sum := sha256.Sum256(trimmed)
 	return hex.EncodeToString(sum[:])
+}
+
+func isNativeSubagentTranscriptFile(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return false
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return false
+	}
+	linfo, err := os.Lstat(clean)
+	if err != nil || !linfo.Mode().IsRegular() {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil || !isAllowedTranscriptPath(resolved, true) {
+		return false
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, transcriptBufSize)
+	const maxHeadLines = 10
+	checked := 0
+	for checked < maxHeadLines {
+		lineBytes, complete, tooLong, _, readErr := readLineBounded(reader, maxTranscriptLineBytes)
+		if !complete {
+			return false
+		}
+		if !tooLong {
+			trimmedLine := bytes.TrimSpace(lineBytes)
+			if len(trimmedLine) > 0 {
+				checked++
+				var head struct {
+					Source  string `json:"source"`
+					Type    string `json:"type"`
+					Content string `json:"content"`
+				}
+				if json.Unmarshal(trimmedLine, &head) == nil {
+					srcUpper := strings.ToUpper(strings.TrimSpace(head.Source))
+					typeUpper := strings.ToUpper(strings.TrimSpace(head.Type))
+					if typeUpper == "USER_INPUT" || strings.HasPrefix(srcUpper, "USER") {
+						return false
+					}
+					if (typeUpper == "SYSTEM" || typeUpper == "SYSTEM_MESSAGE") &&
+						strings.Contains(head.Content, "[Message]") &&
+						strings.Contains(head.Content, "sender=") &&
+						!strings.Contains(head.Content, "/task-") {
+						return true
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			return false
+		}
+	}
+	return false
 }
 
 func readTranscriptHeadDigest(path string) string {
@@ -1234,6 +1307,9 @@ func applyCandidateSyncResult(st *RepoLiveState, res candidateSyncResult, now ti
 	} else if res.newOffset > cur.ByteOffset {
 		cur.ByteOffset = res.newOffset
 	}
+	if res.modTimeUnixNano != 0 {
+		cur.ModTimeUnixNano = res.modTimeUnixNano
+	}
 	if !res.isSubagent && (res.resetLastStep || res.rewindOffset || !hadCursor || res.newOffset > prevByteOffset) {
 		cur.PendingSubagentCalls = capAndClonePendingCalls(res.pendingCalls)
 	}
@@ -1243,7 +1319,7 @@ func applyCandidateSyncResult(st *RepoLiveState, res candidateSyncResult, now ti
 	st.TranscriptCursors[res.convID] = cur
 
 	if !res.isSubagent {
-		if res.convID != "" && res.convID == st.Session.ConversationID && strings.TrimSpace(st.Session.ActiveModel) == "" && cur.LastModel != "" {
+		if res.convID != "" && res.convID == st.Session.ConversationID && cur.LastModel != "" {
 			st.Session.ActiveModel = cur.LastModel
 		}
 		return

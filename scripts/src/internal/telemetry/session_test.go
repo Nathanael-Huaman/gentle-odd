@@ -401,8 +401,8 @@ func TestFinishAgentWithModelForSessionAndNativeAgentByID(t *testing.T) {
 	if st.Models["gemini-4-neon-high"].Runs != 1 || st.Models["gemini-4-neon-high"].Usage.TotalTokens != 1700 {
 		t.Errorf("unexpected runner model usage: %+v", st.Models)
 	}
-	if st.Models["gemini-4-flash"].Runs != 1 {
-		t.Errorf("expected nil-usage finished agent to record 1 run, got %+v", st.Models["gemini-4-flash"])
+	if _, ok := st.Models["gemini-4-flash"]; ok {
+		t.Errorf("expected failed nil-usage agent NOT to pollute Models, got %+v", st.Models["gemini-4-flash"])
 	}
 	byID := map[string]AgentEntry{}
 	for _, a := range st.Agents {
@@ -1680,5 +1680,130 @@ func TestStaleTempFileSweepWiredIntoScopesSessionsAndLiveDir(t *testing.T) {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Errorf("LiveDir preserved file %q missing after SaveQuotaCache: %v", kept, err)
 		}
+	}
+}
+
+func TestListRepoSessionsFiltersGhostNativeSubagents(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	now := time.Now().UTC()
+
+	parentID := "aaaa0000-1111-2222-3333-444444444444"
+	childByAgentID := "bbbb0000-1111-2222-3333-444444444444"
+	childByTranscriptID := "cccc0000-1111-2222-3333-444444444444"
+	taskCronSessionID := "dddd0000-1111-2222-3333-444444444444"
+	selfMentionID := "eeee0000-1111-2222-3333-444444444444"
+
+	parentTP := brainTranscriptPath(brain, parentID)
+	writeTranscriptLines(t, parentTP,
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hello"}`,
+	)
+
+	// Native subagent transcript: starts with SYSTEM_MESSAGE [Message] ... sender=<parent> without "/task-" and before any USER_INPUT.
+	childTP := brainTranscriptPath(brain, childByTranscriptID)
+	writeTranscriptLines(t, childTP,
+		`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] from sender=aaaa0000-1111-2222-3333-444444444444: explore repo"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-flash","input_tokens":50,"output_tokens":10}`,
+	)
+
+	// Scheduled task message containing "/task-" is NOT a native subagent handoff.
+	taskTP := brainTranscriptPath(brain, taskCronSessionID)
+	writeTranscriptLines(t, taskTP,
+		`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=scheduler/task-123 run nightly check"}`,
+	)
+
+	// Session with USER_INPUT before any SYSTEM_MESSAGE is a real top-level chat.
+	selfTP := brainTranscriptPath(brain, selfMentionID)
+	writeTranscriptLines(t, selfTP,
+		`{"step_index":0,"source":"USER","type":"USER_INPUT","status":"DONE","content":"hi"}`,
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=other-id"}`,
+	)
+
+	// Persist parent session referencing childByAgentID in Agents.
+	parentState := newRepoLiveState(CanonicalRepoRoot(repo))
+	parentState.UpdatedAt = now.Add(-1 * time.Minute)
+	parentState.Session = SessionInfo{ConversationID: parentID, TranscriptPath: parentTP, State: "idle", UpdatedAt: parentState.UpdatedAt}
+	parentState.Agents = []AgentEntry{
+		{ID: "ag-child", Role: "gentle-ai-explore", Effort: "native", ConversationID: childByAgentID, Status: "done", StartedAt: now.Add(-2 * time.Minute)},
+	}
+	parentState.Models["gemini-4-neon-high"] = ModelUsageEntry{Model: "gemini-4-neon-high", Runs: 1, Usage: TokenUsage{InputTokens: 100, TotalTokens: 100}}
+	if err := writeJSONAtomic(SessionStatePath(repo, parentID), parentState); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ghost session 1: matches parent's AgentEntry.ConversationID.
+	ghost1 := newRepoLiveState(CanonicalRepoRoot(repo))
+	ghost1.UpdatedAt = now
+	ghost1.Session = SessionInfo{ConversationID: childByAgentID, State: "working", UpdatedAt: now}
+	ghost1.Models["gemini-4-flash"] = ModelUsageEntry{Model: "gemini-4-flash", Runs: 1, Usage: TokenUsage{InputTokens: 30, TotalTokens: 30}}
+	if err := writeJSONAtomic(SessionStatePath(repo, childByAgentID), ghost1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ghost session 2: identified only by native subagent handoff transcript header.
+	ghost2 := newRepoLiveState(CanonicalRepoRoot(repo))
+	ghost2.UpdatedAt = now.Add(-30 * time.Second)
+	ghost2.Session = SessionInfo{ConversationID: childByTranscriptID, TranscriptPath: childTP, State: "working", UpdatedAt: ghost2.UpdatedAt}
+	if err := writeJSONAtomic(SessionStatePath(repo, childByTranscriptID), ghost2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Real session with /task- sender header -> MUST stay visible.
+	taskState := newRepoLiveState(CanonicalRepoRoot(repo))
+	taskState.UpdatedAt = now.Add(-2 * time.Minute)
+	taskState.Session = SessionInfo{ConversationID: taskCronSessionID, TranscriptPath: taskTP, State: "idle", UpdatedAt: taskState.UpdatedAt}
+	if err := writeJSONAtomic(SessionStatePath(repo, taskCronSessionID), taskState); err != nil {
+		t.Fatal(err)
+	}
+
+	// Real session that lists its own ConversationID in Agents and has USER_INPUT before SYSTEM_MESSAGE -> MUST stay visible.
+	selfState := newRepoLiveState(CanonicalRepoRoot(repo))
+	selfState.UpdatedAt = now.Add(-3 * time.Minute)
+	selfState.Session = SessionInfo{ConversationID: selfMentionID, TranscriptPath: selfTP, State: "idle", UpdatedAt: selfState.UpdatedAt}
+	selfState.Agents = []AgentEntry{
+		{ID: "ag-self", Role: "self", ConversationID: selfMentionID, Status: "done", StartedAt: now.Add(-3 * time.Minute)},
+	}
+	if err := writeJSONAtomic(SessionStatePath(repo, selfMentionID), selfState); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions, err := ListRepoSessions(repo)
+	if err != nil {
+		t.Fatalf("ListRepoSessions failed: %v", err)
+	}
+	got := map[string]bool{}
+	for _, s := range sessions {
+		got[s.ConversationID] = true
+	}
+	if len(sessions) != 3 || !got[parentID] || !got[taskCronSessionID] || !got[selfMentionID] {
+		t.Fatalf("expected only [parent, task, self] sessions, got %+v", sessions)
+	}
+	if got[childByAgentID] || got[childByTranscriptID] {
+		t.Fatalf("ghost native subagent sessions leaked into ListRepoSessions: %+v", sessions)
+	}
+
+	// Verify helper directly.
+	if !isNativeSubagentTranscriptFile(childTP) {
+		t.Errorf("isNativeSubagentTranscriptFile(childTP) = false, want true")
+	}
+	if isNativeSubagentTranscriptFile(parentTP) {
+		t.Errorf("isNativeSubagentTranscriptFile(parentTP) = true, want false")
+	}
+	if isNativeSubagentTranscriptFile(taskTP) {
+		t.Errorf("isNativeSubagentTranscriptFile(taskTP) = true, want false")
+	}
+	if isNativeSubagentTranscriptFile(selfTP) {
+		t.Errorf("isNativeSubagentTranscriptFile(selfTP) = true, want false")
+	}
+	if isNativeSubagentTranscriptFile(filepath.Join(brain, "missing.jsonl")) {
+		t.Errorf("isNativeSubagentTranscriptFile(missing) = true, want false")
+	}
+
+	// Verify LoadProjectAggregateState does NOT drop token usage recorded on childByAgentID.
+	agg, err := LoadProjectAggregateState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agg.Models["gemini-4-neon-high"].Usage.TotalTokens != 100 || agg.Models["gemini-4-flash"].Usage.TotalTokens != 30 {
+		t.Fatalf("LoadProjectAggregateState dropped legitimate token usage: %+v", agg.Models)
 	}
 }

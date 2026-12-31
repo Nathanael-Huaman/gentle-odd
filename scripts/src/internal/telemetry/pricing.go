@@ -42,19 +42,35 @@ var builtInPriceCatalog = map[string]ModelPrice{
 	"gemini-4-carbon":         {InputPer1M: 4.00, OutputPer1M: 20.00, CacheReadPer1M: 0.20},
 	"carbon":                  {InputPer1M: 4.00, OutputPer1M: 20.00, CacheReadPer1M: 0.20},
 
-	// Gemini 2.5 / 3 / 3.1 Pro ($2.00 / $12.00 / $0.20)
+	// Gemini 2.5 / 3 / 3.1 / 4 Pro ($2.00 / $12.00 / $0.20)
+	"gemini-4-pro":   {InputPer1M: 2.00, OutputPer1M: 12.00, CacheReadPer1M: 0.20},
 	"gemini-3.1-pro": {InputPer1M: 2.00, OutputPer1M: 12.00, CacheReadPer1M: 0.20},
 	"gemini-2.5-pro": {InputPer1M: 2.00, OutputPer1M: 12.00, CacheReadPer1M: 0.20},
 	"gemini-3-pro":   {InputPer1M: 2.00, OutputPer1M: 12.00, CacheReadPer1M: 0.20},
 
-	// Gemini 2.0 / 2.5 / 3.8 Flash ($0.75 / $3.75 / $0.075)
+	// Gemini 2.0 / 2.5 / 3 / 3.5 / 3.8 / 4 Flash ($0.75 / $3.75 / $0.075)
+	"gemini-4-flash":   {InputPer1M: 0.75, OutputPer1M: 3.75, CacheReadPer1M: 0.075},
 	"gemini-3.8-flash": {InputPer1M: 0.75, OutputPer1M: 3.75, CacheReadPer1M: 0.075},
+	"gemini-3.5-flash": {InputPer1M: 0.75, OutputPer1M: 3.75, CacheReadPer1M: 0.075},
+	"gemini-3-flash":   {InputPer1M: 0.75, OutputPer1M: 3.75, CacheReadPer1M: 0.075},
 	"gemini-2.5-flash": {InputPer1M: 0.75, OutputPer1M: 3.75, CacheReadPer1M: 0.075},
 	"gemini-2.0-flash": {InputPer1M: 0.75, OutputPer1M: 3.75, CacheReadPer1M: 0.075},
 
 	// Gemini 3.1 Flash-Lite ($0.25 / $1.50 / $0.025)
 	"gemini-3.1-flash-lite": {InputPer1M: 0.25, OutputPer1M: 1.50, CacheReadPer1M: 0.025},
 	"flash-lite":            {InputPer1M: 0.25, OutputPer1M: 1.50, CacheReadPer1M: 0.025},
+
+	// OpenAI / GPT models (since quota tracks Claude / GPT)
+	"gpt-5-mini": {InputPer1M: 0.25, OutputPer1M: 2.00, CacheReadPer1M: 0.025},
+	"gpt-5":      {InputPer1M: 1.25, OutputPer1M: 10.00, CacheReadPer1M: 0.125},
+	"gpt-4.1":    {InputPer1M: 2.00, OutputPer1M: 8.00, CacheReadPer1M: 0.50},
+	"gpt-4o":     {InputPer1M: 2.50, OutputPer1M: 10.00, CacheReadPer1M: 1.25},
+	"o3":         {InputPer1M: 2.00, OutputPer1M: 8.00, CacheReadPer1M: 0.50},
+	"o4-mini":    {InputPer1M: 1.10, OutputPer1M: 4.40, CacheReadPer1M: 0.275},
+
+	// Claude 4 distinct rate cards (avoid colliding with Claude 5.5 via substring match)
+	"claude-sonnet-4": {InputPer1M: 3.00, OutputPer1M: 15.00, CacheReadPer1M: 0.30},
+	"claude-opus-4":   {InputPer1M: 15.00, OutputPer1M: 75.00, CacheReadPer1M: 1.50},
 
 	// Claude Sonnet 5.5 ($2.00 / $10.00 / $0.10)
 	"claude-sonnet-5-5": {InputPer1M: 2.00, OutputPer1M: 10.00, CacheReadPer1M: 0.10},

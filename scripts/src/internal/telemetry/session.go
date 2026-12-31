@@ -389,9 +389,33 @@ func ListRepoSessions(repoRoot string) ([]SessionSummary, error) {
 		return []SessionSummary{}, nil
 	}
 
+	childConvIDs := make(map[string]bool)
+	for _, item := range loaded {
+		ownerID := strings.TrimSpace(item.state.Session.ConversationID)
+		for _, ag := range item.state.Agents {
+			cid := strings.TrimSpace(ag.ConversationID)
+			if cid != "" && cid != ownerID {
+				childConvIDs[cid] = true
+			}
+		}
+	}
+
 	now := time.Now().UTC()
 	summaries := make([]SessionSummary, 0, len(loaded))
 	for _, item := range loaded {
+		cid := strings.TrimSpace(item.state.Session.ConversationID)
+		if childConvIDs[cid] {
+			continue
+		}
+		tp := strings.TrimSpace(item.state.Session.TranscriptPath)
+		if tp == "" && ValidConversationID(cid) {
+			if resolved, tpErr := transcriptPathFor(cid, ""); tpErr == nil {
+				tp = resolved
+			}
+		}
+		if tp != "" && isNativeSubagentTranscriptFile(tp) {
+			continue
+		}
 		item.state.Prune(now)
 		activeJobs := 0
 		for _, j := range item.state.Jobs {
@@ -406,7 +430,7 @@ func ListRepoSessions(repoRoot string) ([]SessionSummary, error) {
 			}
 		}
 		summaries = append(summaries, SessionSummary{
-			ConversationID: strings.TrimSpace(item.state.Session.ConversationID),
+			ConversationID: cid,
 			State:          item.state.Session.State,
 			ActiveModel:    item.state.Session.ActiveModel,
 			ContextPct:     item.state.Session.ContextPct,

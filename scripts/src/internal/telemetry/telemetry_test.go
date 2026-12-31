@@ -931,6 +931,399 @@ func TestRecordStatuslineUpdateCoalesced(t *testing.T) {
 	}
 }
 
+func TestWorkingSessionStalenessTTLReconciliation(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	now := time.Now().UTC()
+
+	// 1. Stale working session with zero active work -> reconciled to idle on LoadSessionState and ListRepoSessions.
+	sidStale := "sess-working-stale"
+	stStale := newRepoLiveState(CanonicalRepoRoot(repo))
+	stStale.UpdatedAt = now.Add(-11 * time.Minute)
+	stStale.Session = SessionInfo{
+		ConversationID: sidStale,
+		State:          "working",
+		UpdatedAt:      now.Add(-11 * time.Minute),
+	}
+	if err := writeJSONAtomic(SessionStatePath(repo, sidStale), stStale); err != nil {
+		t.Fatal(err)
+	}
+	loadedStale, err := LoadSessionState(repo, sidStale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedStale.Session.State != "idle" {
+		t.Errorf("stale working session State = %q, want idle", loadedStale.Session.State)
+	}
+
+	// 2. Stale working session WITH a live running job -> remains working.
+	sidWithJob := "sess-working-job"
+	stWithJob := newRepoLiveState(CanonicalRepoRoot(repo))
+	stWithJob.UpdatedAt = now.Add(-11 * time.Minute)
+	stWithJob.Session = SessionInfo{
+		ConversationID: sidWithJob,
+		State:          "working",
+		UpdatedAt:      now.Add(-11 * time.Minute),
+	}
+	stWithJob.Jobs = []JobEntry{{ID: "j-live", Status: "running", StartedAt: now.Add(-2 * time.Minute)}}
+	if err := writeJSONAtomic(SessionStatePath(repo, sidWithJob), stWithJob); err != nil {
+		t.Fatal(err)
+	}
+	loadedWithJob, err := LoadSessionState(repo, sidWithJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedWithJob.Session.State != "working" {
+		t.Errorf("working session with active job State = %q, want working", loadedWithJob.Session.State)
+	}
+
+	// 3. Stale working session WITH a live running agent -> remains working.
+	sidWithAgent := "sess-working-agent"
+	stWithAgent := newRepoLiveState(CanonicalRepoRoot(repo))
+	stWithAgent.UpdatedAt = now.Add(-11 * time.Minute)
+	stWithAgent.Session = SessionInfo{
+		ConversationID: sidWithAgent,
+		State:          "working",
+		UpdatedAt:      now.Add(-11 * time.Minute),
+	}
+	stWithAgent.Agents = []AgentEntry{{ID: "a-live", Status: "running", StartedAt: now.Add(-2 * time.Minute)}}
+	if err := writeJSONAtomic(SessionStatePath(repo, sidWithAgent), stWithAgent); err != nil {
+		t.Fatal(err)
+	}
+	loadedWithAgent, err := LoadSessionState(repo, sidWithAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedWithAgent.Session.State != "working" {
+		t.Errorf("working session with active agent State = %q, want working", loadedWithAgent.Session.State)
+	}
+
+	// 4. Fresh working session (5m old) -> remains working.
+	sidFresh := "sess-working-fresh"
+	stFresh := newRepoLiveState(CanonicalRepoRoot(repo))
+	stFresh.UpdatedAt = now.Add(-5 * time.Minute)
+	stFresh.Session = SessionInfo{
+		ConversationID: sidFresh,
+		State:          "working",
+		UpdatedAt:      now.Add(-5 * time.Minute),
+	}
+	if err := writeJSONAtomic(SessionStatePath(repo, sidFresh), stFresh); err != nil {
+		t.Fatal(err)
+	}
+	loadedFresh, err := LoadSessionState(repo, sidFresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedFresh.Session.State != "working" {
+		t.Errorf("fresh working session State = %q, want working", loadedFresh.Session.State)
+	}
+
+	// 5. Working session with zero UpdatedAt -> left untouched.
+	sidZero := "sess-working-zero"
+	stZero := newRepoLiveState(CanonicalRepoRoot(repo))
+	stZero.Session = SessionInfo{
+		ConversationID: sidZero,
+		State:          "working",
+	}
+	if err := writeJSONAtomic(SessionStatePath(repo, sidZero), stZero); err != nil {
+		t.Fatal(err)
+	}
+	loadedZero, err := LoadSessionState(repo, sidZero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedZero.Session.State != "working" {
+		t.Errorf("zero-UpdatedAt working session State = %q, want working", loadedZero.Session.State)
+	}
+
+	// Verify ListRepoSessions reflects reconciled idle state for sidStale.
+	summaries, err := ListRepoSessions(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]SessionSummary{}
+	for _, s := range summaries {
+		byID[s.ConversationID] = s
+	}
+	if byID[sidStale].State != "idle" {
+		t.Errorf("ListRepoSessions stale session State = %q, want idle", byID[sidStale].State)
+	}
+	if byID[sidWithJob].State != "working" || byID[sidWithAgent].State != "working" || byID[sidFresh].State != "working" {
+		t.Errorf("ListRepoSessions wrongly idled active/fresh session: %+v", byID)
+	}
+
+	// 6. Stale working session whose only running job is itself expired (>staleRunningJobTTL) -> reconciled to idle.
+	stExpiredJob := newRepoLiveState(CanonicalRepoRoot(repo))
+	stExpiredJob.Session = SessionInfo{
+		ConversationID: "sess-working-expired-job",
+		State:          "working",
+		UpdatedAt:      now.Add(-20 * time.Minute),
+	}
+	stExpiredJob.Jobs = []JobEntry{{ID: "j-expired", Status: "running", StartedAt: now.Add(-20 * time.Minute)}}
+	stExpiredJob.Prune(now)
+	if stExpiredJob.Session.State != "idle" {
+		t.Errorf("working session with expired job after Prune State = %q, want idle", stExpiredJob.Session.State)
+	}
+}
+
+func TestCallIDPairingForJobsAndNativeAgents(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	sid := "sess-callid-01"
+
+	// Start two concurrent jobs with identical command/label but distinct CallIDs.
+	j1, err := StartJobWithCallIDForSession(repo, sid, "call-job-1", "test", "go test ./...")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2, err := StartJobWithCallIDForSession(repo, sid, "call-job-2", "test", "go test ./...")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j1 == "" || j2 == "" || j1 == j2 {
+		t.Fatalf("expected distinct non-empty job IDs, got j1=%q j2=%q", j1, j2)
+	}
+
+	code1 := 1
+	// Finish call-job-1 out of order (older job) -> must NOT finish call-job-2!
+	if err := FinishJobByCallIDForSession(repo, sid, "call-job-1", "go test ./...", "failed", &code1, "t1", "/tmp/1.log"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadSessionState(repo, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobsByID := map[string]JobEntry{}
+	for _, j := range st.Jobs {
+		jobsByID[j.ID] = j
+	}
+	if jobsByID[j1].Status != "failed" || jobsByID[j1].CallID != "call-job-1" || jobsByID[j1].ExitCode == nil || *jobsByID[j1].ExitCode != 1 {
+		t.Errorf("j1 mismatch: %+v", jobsByID[j1])
+	}
+	if jobsByID[j2].Status != "running" {
+		t.Errorf("j2 should still be running after finishing call-job-1, got %+v", jobsByID[j2])
+	}
+
+	// Re-finishing already-finished call-job-1 must NOT steal running j2.
+	code0 := 0
+	if err := FinishJobByCallIDForSession(repo, sid, "call-job-1", "go test ./...", "done", &code0, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = LoadSessionState(repo, sid)
+	for _, j := range st.Jobs {
+		if j.ID == j2 && j.Status != "running" {
+			t.Errorf("re-finishing call-job-1 stole j2: %+v", j)
+		}
+	}
+
+	// Fallback when callID is unmatched -> finishes j2 by command/LIFO.
+	if err := FinishJobByCallIDForSession(repo, sid, "call-job-unknown", "go test ./...", "done", &code0, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = LoadSessionState(repo, sid)
+	for _, j := range st.Jobs {
+		if j.ID == j2 && j.Status != "done" {
+			t.Errorf("expected fallback finish to close j2, got %+v", j)
+		}
+	}
+
+	// Native agents with identical role and distinct CallIDs.
+	a1, err := StartNativeAgentWithCallIDForSession(repo, sid, "call-ag-1", "gentle-ai-explore", "flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := StartNativeAgentWithCallIDForSession(repo, sid, "call-ag-2", "gentle-ai-explore", "flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishNativeAgentByCallIDForSession(repo, sid, "call-ag-1", "gentle-ai-explore", "failed"); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = LoadSessionState(repo, sid)
+	agByID := map[string]AgentEntry{}
+	for _, a := range st.Agents {
+		agByID[a.ID] = a
+	}
+	if agByID[a1].Status != "failed" || agByID[a1].CallID != "call-ag-1" {
+		t.Errorf("a1 mismatch: %+v", agByID[a1])
+	}
+	if agByID[a2].Status != "running" {
+		t.Errorf("a2 should remain running after finishing call-ag-1, got %+v", agByID[a2])
+	}
+	// Re-finishing already-finished call-ag-1 must NOT steal running a2.
+	if err := FinishNativeAgentByCallIDForSession(repo, sid, "call-ag-1", "gentle-ai-explore", "done"); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = LoadSessionState(repo, sid)
+	for _, a := range st.Agents {
+		if a.ID == a2 && a.Status != "running" {
+			t.Errorf("re-finishing call-ag-1 stole a2: %+v", a)
+		}
+	}
+	// Fallback when callID is empty -> LIFO role match finishes a2.
+	if err := FinishNativeAgentByCallIDForSession(repo, sid, "", "gentle-ai-explore", "done"); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = LoadSessionState(repo, sid)
+	for _, a := range st.Agents {
+		if a.ID == a2 && a.Status != "done" {
+			t.Errorf("expected LIFO fallback to finish a2, got %+v", a)
+		}
+	}
+}
+
+func TestAgentPIDLivenessReconciliation(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	sid := "sess-pid-01"
+
+	origAlive := isProcessAlive
+	t.Cleanup(func() { isProcessAlive = origAlive })
+	aliveMap := map[int]bool{
+		11111: false, // dead PID
+		22222: true,  // alive PID
+		33333: false, // dead PID on native agent (must NOT be PID-reaped)
+	}
+	isProcessAlive = func(pid int) bool {
+		return aliveMap[pid]
+	}
+
+	deadAgID, err := StartAgentForSession(repo, sid, "gentle-ai-worker", "gemini-4-neon-high", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliveAgID, err := StartAgentForSession(repo, sid, "gentle-ai-worker", "gemini-4-neon-high", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noPIDAgID, err := StartAgentForSession(repo, sid, "gentle-ai-worker", "gemini-4-neon-high", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeID, err := StartNativeAgentForSession(repo, sid, "research", "inherit")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetAgentPIDForSession(repo, sid, deadAgID, 11111); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetAgentPIDForSession(repo, sid, aliveAgID, 22222); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetAgentPIDForSession(repo, sid, nativeID, 33333); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetAgentPIDForSession(repo, sid, noPIDAgID, 0); err == nil {
+		t.Error("expected error for non-positive PID")
+	}
+
+	st, err := LoadSessionState(repo, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]AgentEntry{}
+	for _, a := range st.Agents {
+		byID[a.ID] = a
+	}
+	if byID[deadAgID].Status != "error" || byID[deadAgID].EndedAt == nil {
+		t.Errorf("dead PID agent should transition to error with EndedAt, got %+v", byID[deadAgID])
+	}
+	if byID[deadAgID].PID != 11111 {
+		t.Errorf("dead PID agent PID = %d, want 11111", byID[deadAgID].PID)
+	}
+	if byID[aliveAgID].Status != "running" || byID[aliveAgID].EndedAt != nil {
+		t.Errorf("alive PID agent should remain running, got %+v", byID[aliveAgID])
+	}
+	if byID[noPIDAgID].Status != "running" {
+		t.Errorf("zero-PID agent within TTL should remain running, got %+v", byID[noPIDAgID])
+	}
+	if byID[nativeID].Status != "running" {
+		t.Errorf("native agent must not be reaped by PID check, got %+v", byID[nativeID])
+	}
+
+	// Verify defaultProcessAlive against current process (alive) and invalid PID (dead).
+	if !defaultProcessAlive(os.Getpid()) {
+		t.Errorf("defaultProcessAlive(os.Getpid()) = false, want true")
+	}
+	if defaultProcessAlive(0) || defaultProcessAlive(-1) {
+		t.Errorf("defaultProcessAlive must return false for <= 0")
+	}
+}
+
+func TestFinishAgentSkipsZeroTokenFailureAndRecordModelUsageForSession(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	sid := "sess-usage-01"
+
+	// Failed zero-token run (nil usage) must NOT increment Runs.
+	ag1, err := StartAgentForSession(repo, sid, "gentle-ai-worker", "model-fail-nil", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishAgentWithModelForSession(repo, sid, ag1, "failed", "", 1, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Timeout zero-token run (empty TokenUsage) must NOT increment Runs.
+	ag2, err := StartAgentForSession(repo, sid, "gentle-ai-worker", "model-timeout-zero", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishAgentWithModelForSession(repo, sid, ag2, "timeout", "", 1, &TokenUsage{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Failed run WITH non-zero tokens MUST still record Runs and tokens.
+	ag3, err := StartAgentForSession(repo, sid, "gentle-ai-worker", "model-fail-tokens", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishAgentWithModelForSession(repo, sid, ag3, "failed", "", 1, &TokenUsage{InputTokens: 200, OutputTokens: 50, TotalTokens: 250}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Done/ok zero-token run still records Runs.
+	ag4, err := StartAgentForSession(repo, sid, "gentle-ai-worker", "model-done-zero", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishAgentWithModelForSession(repo, sid, ag4, "done", "", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// RecordModelUsageForSession records non-zero retry usage and ignores zero usage.
+	if err := RecordModelUsageForSession(repo, sid, "model-retry", TokenUsage{InputTokens: 300, OutputTokens: 40, TotalTokens: 340}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordModelUsageForSession(repo, sid, "model-retry-zero", TokenUsage{}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := LoadSessionState(repo, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Models["model-fail-nil"]; ok {
+		t.Errorf("failed nil-usage run polluted Models: %+v", st.Models["model-fail-nil"])
+	}
+	if _, ok := st.Models["model-timeout-zero"]; ok {
+		t.Errorf("timeout zero-usage run polluted Models: %+v", st.Models["model-timeout-zero"])
+	}
+	if m := st.Models["model-fail-tokens"]; m.Runs != 1 || m.Usage.TotalTokens != 250 {
+		t.Errorf("failed non-zero run missing from Models: %+v", m)
+	}
+	if m := st.Models["model-done-zero"]; m.Runs != 1 {
+		t.Errorf("done zero-usage run should record Runs=1: %+v", m)
+	}
+	if m := st.Models["model-retry"]; m.Runs != 1 || m.Usage.TotalTokens != 340 {
+		t.Errorf("RecordModelUsageForSession mismatch: %+v", m)
+	}
+	if _, ok := st.Models["model-retry-zero"]; ok {
+		t.Errorf("RecordModelUsageForSession zero usage polluted Models: %+v", st.Models["model-retry-zero"])
+	}
+}
+
 func TestBindScopeFastPathSkipsRewrite(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	repoA := t.TempDir()

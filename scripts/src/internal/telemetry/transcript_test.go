@@ -532,8 +532,8 @@ func TestSyncSessionTranscriptsModelSwitchMalformedLineAndPreservesActiveModel(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Session.ActiveModel != "preset-active-model" {
-		t.Errorf("ActiveModel = %q, want preset-active-model preserved", st.Session.ActiveModel)
+	if st.Session.ActiveModel != "claude-sonnet-5-5-high" {
+		t.Errorf("ActiveModel = %q, want claude-sonnet-5-5-high", st.Session.ActiveModel)
 	}
 	if st.Models["gemini-4-neon-high"].Runs != 1 || st.Models["claude-sonnet-5-5-high"].Runs != 1 || st.Models["gemini-4-flash"].Runs != 1 {
 		t.Errorf("unexpected model runs on model switch + subagent: %+v", st.Models)
@@ -2088,5 +2088,130 @@ func TestPendingSubagentCallsBoundedAndRegularFileGuards(t *testing.T) {
 	}
 	if !isAllowedTranscriptPath(resolvedTemp, true) {
 		t.Errorf("expected explicit temp path allowed when allowTemp=true")
+	}
+}
+
+func TestSyncSessionTranscriptsUpdatesActiveModelAcrossSwitch(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convID := "70707070-1111-2222-3333-444444444444"
+	tPath := brainTranscriptPath(brain, convID)
+
+	writeTranscriptLines(t, tPath,
+		`{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-helium-xhigh","input_tokens":100,"output_tokens":20}`,
+	)
+	if err := RecordSessionTranscript(repo, convID, tPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "gemini-helium-xhigh" {
+		t.Fatalf("initial ActiveModel = %q, want gemini-helium-xhigh", st.Session.ActiveModel)
+	}
+
+	// Switch model mid-session in the transcript: ActiveModel must update immediately.
+	f, err := os.OpenFile(tPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-xhigh","input_tokens":120,"output_tokens":30}` + "\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "gemini-4-neon-xhigh" {
+		t.Fatalf("updated ActiveModel = %q, want gemini-4-neon-xhigh", st.Session.ActiveModel)
+	}
+}
+
+func TestSyncSessionTranscriptsSameSizeRewriteDetectedByModTime(t *testing.T) {
+	repo, brain := setupTranscriptEnv(t)
+	convID := "80808080-1111-2222-3333-444444444444"
+	tPath := brainTranscriptPath(brain, convID)
+
+	lineA := `{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20}` + "\n"
+	if err := os.MkdirAll(filepath.Dir(tPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tPath, []byte(lineA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(tPath, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := RecordSessionTranscript(repo, convID, tPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.TranscriptCursors[convID].ModTimeUnixNano != t1.UnixNano() {
+		t.Fatalf("ModTimeUnixNano = %d, want %d", st.TranscriptCursors[convID].ModTimeUnixNano, t1.UnixNano())
+	}
+
+	// Rewrite with EXACT SAME byte size, different content, and newer ModTime.
+	lineB := `{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":250,"output_tokens":40}` + "\n"
+	if len(lineA) != len(lineB) {
+		t.Fatalf("test setup error: len(lineA)=%d != len(lineB)=%d", len(lineA), len(lineB))
+	}
+	if err := os.WriteFile(tPath, []byte(lineB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t2 := t1.Add(10 * time.Second)
+	if err := os.Chtimes(tPath, t2, t2); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// HeadDigest differs -> resetLastStep and count the replacement step without inflating Runs.
+	m := st.Models["gemini-4-neon-high"]
+	if m.Runs != 1 || m.Usage.InputTokens != 350 || m.Usage.OutputTokens != 60 {
+		t.Fatalf("same-size rewrite with new HeadDigest mismatch: %+v", m)
+	}
+	if st.TranscriptCursors[convID].ModTimeUnixNano != t2.UnixNano() {
+		t.Fatalf("updated ModTimeUnixNano = %d, want %d", st.TranscriptCursors[convID].ModTimeUnixNano, t2.UnixNano())
+	}
+
+	// Same-size rewrite with SAME first line (same HeadDigest) and newer ModTime must NOT double-count already-seen step 0.
+	t3 := t2.Add(10 * time.Second)
+	if err := os.Chtimes(tPath, t3, t3); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncSessionTranscripts(repo); err != nil {
+		t.Fatal(err)
+	}
+	st, err = LoadRepoState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := st.Models["gemini-4-neon-high"]; m.Usage.InputTokens != 350 || m.Runs != 1 {
+		t.Fatalf("same-size rewrite with matching HeadDigest double-counted step 0: %+v", m)
+	}
+	if st.TranscriptCursors[convID].ModTimeUnixNano != t3.UnixNano() {
+		t.Fatalf("ModTimeUnixNano after rescan = %d, want %d", st.TranscriptCursors[convID].ModTimeUnixNano, t3.UnixNano())
 	}
 }

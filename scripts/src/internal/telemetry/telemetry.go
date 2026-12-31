@@ -31,10 +31,11 @@ const (
 	finishedRetentionTTL = 24 * time.Hour
 	maxFinishedJobs      = 3
 	maxFinishedAgents    = 8
-	staleRunningJobTTL   = 15 * time.Minute
-	staleBgJobTTL        = 30 * time.Minute
-	staleRunningAgentTTL = 30 * time.Minute
-	maxTranscriptCursors = 64
+	staleRunningJobTTL     = 15 * time.Minute
+	staleBgJobTTL          = 30 * time.Minute
+	staleRunningAgentTTL   = 30 * time.Minute
+	staleWorkingSessionTTL = 10 * time.Minute
+	maxTranscriptCursors   = 64
 
 	staleScopeTTL        = 24 * time.Hour
 	staleSessionTTL      = 7 * 24 * time.Hour
@@ -53,7 +54,22 @@ var (
 	pathMuMap        = map[string]*sync.Mutex{}
 	idSeq            uint64
 	safeStorageKeyRe = regexp.MustCompile(`\A[a-z0-9][a-z0-9_-]{0,63}\z`)
+	isProcessAlive   = defaultProcessAlive
 )
+
+func defaultProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	if err == nil || errors.Is(err, syscall.EPERM) {
+		return true
+	}
+	if errors.Is(err, syscall.ESRCH) {
+		return false
+	}
+	return true
+}
 
 // ActiveSessionIDFromEnv returns the trimmed ANTIGRAVITY_CONVERSATION_ID env var.
 func ActiveSessionIDFromEnv() string {
@@ -191,6 +207,7 @@ type SessionSummary struct {
 // JobEntry tracks one foreground or background shell command.
 type JobEntry struct {
 	ID        string     `json:"id"`
+	CallID    string     `json:"call_id,omitempty"`
 	Label     string     `json:"label"`
 	Command   string     `json:"command"`
 	Status    string     `json:"status"`
@@ -226,10 +243,13 @@ type AgentEntry struct {
 	Model          string     `json:"model"`
 	Effort         string     `json:"effort,omitempty"`
 	ConversationID string     `json:"conversation_id,omitempty"`
+	CallID         string     `json:"call_id,omitempty"`
+	PID            int        `json:"pid,omitempty"`
 	Status         string     `json:"status"`
 	StartedAt      time.Time  `json:"started_at"`
 	EndedAt        *time.Time `json:"ended_at,omitempty"`
 	ExitCode       *int       `json:"exit_code,omitempty"`
+	DurationMs     int64      `json:"duration_ms,omitempty"`
 	Usage          TokenUsage `json:"usage"`
 }
 
@@ -246,6 +266,7 @@ type PendingSubagentCall struct {
 type TranscriptCursor struct {
 	Path                 string                `json:"path,omitempty"`
 	ByteOffset           int64                 `json:"byte_offset"`
+	ModTimeUnixNano      int64                 `json:"mod_time_unix_nano,omitempty"`
 	LastStepIndex        int                   `json:"last_step_index"`
 	LastSyncedStep       int                   `json:"last_synced_step,omitempty"`
 	HeadDigest           string                `json:"head_digest,omitempty"`
@@ -343,14 +364,70 @@ func normalizeRepoLiveState(st *RepoLiveState, canonRoot string) *RepoLiveState 
 	return st
 }
 
+func reconcileDeadAgents(st *RepoLiveState, now time.Time) {
+	if st == nil {
+		return
+	}
+	for i := range st.Agents {
+		ag := &st.Agents[i]
+		if ag.Effort == "native" || ag.Status != "running" || ag.PID <= 0 {
+			continue
+		}
+		if !isProcessAlive(ag.PID) {
+			end := now
+			ag.Status = "error"
+			ag.EndedAt = &end
+			if !ag.StartedAt.IsZero() && end.After(ag.StartedAt) {
+				ag.DurationMs = end.Sub(ag.StartedAt).Milliseconds()
+			}
+		}
+	}
+}
+
+func hasLiveActiveWork(st *RepoLiveState, now time.Time) bool {
+	if st == nil {
+		return false
+	}
+	for _, j := range st.Jobs {
+		switch j.Status {
+		case "running":
+			if j.StartedAt.IsZero() || now.Sub(j.StartedAt) <= staleRunningJobTTL {
+				return true
+			}
+		case "bg":
+			if j.StartedAt.IsZero() || now.Sub(j.StartedAt) <= staleBgJobTTL {
+				return true
+			}
+		}
+	}
+	for _, a := range st.Agents {
+		if a.Status == "running" && (a.StartedAt.IsZero() || now.Sub(a.StartedAt) <= staleRunningAgentTTL) {
+			return true
+		}
+	}
+	return false
+}
+
+func reconcileStaleState(st *RepoLiveState, now time.Time) {
+	if st == nil {
+		return
+	}
+	reconcileDeadAgents(st, now)
+	if st.Session.State == "working" && !st.Session.UpdatedAt.IsZero() && now.Sub(st.Session.UpdatedAt) > staleWorkingSessionTTL && !hasLiveActiveWork(st, now) {
+		st.Session.State = "idle"
+	}
+}
+
 // Prune removes stale active entries and finished entries past retention or per-type finished caps.
 func (s *RepoLiveState) Prune(now time.Time) {
 	if s == nil {
 		return
 	}
+	reconcileDeadAgents(s, now)
 	s.Jobs = pruneJobs(s.Jobs, now)
 	s.Agents = pruneAgents(s.Agents, now)
 	s.TranscriptCursors = pruneTranscriptCursors(s.TranscriptCursors, s.Session.ConversationID, s.Agents, now)
+	reconcileStaleState(s, now)
 }
 
 func pruneTranscriptCursors(cursors map[string]TranscriptCursor, sessionConvID string, agents []AgentEntry, now time.Time) map[string]TranscriptCursor {
@@ -705,6 +782,7 @@ func LoadSessionState(repoRoot, sessionID string) (*RepoLiveState, error) {
 	if sid != "" && strings.TrimSpace(st.Session.ConversationID) == "" {
 		st.Session.ConversationID = sid
 	}
+	reconcileStaleState(st, time.Now().UTC())
 	return st, err
 }
 
@@ -929,11 +1007,18 @@ func StartJob(repoRoot string, job JobEntry) error {
 
 // StartJobForSession records a new running job in sessionID's live telemetry and returns its job ID.
 func StartJobForSession(repoRoot, sessionID, label, command string) (string, error) {
+	return StartJobWithCallIDForSession(repoRoot, sessionID, "", label, command)
+}
+
+// StartJobWithCallIDForSession records a new running job with an optional tool CallID and returns its job ID.
+func StartJobWithCallIDForSession(repoRoot, sessionID, callID, label, command string) (string, error) {
 	var createdID string
+	trimmedCallID := strings.TrimSpace(callID)
 	err := updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		createdID = nextID("job", now)
 		st.Jobs = append(st.Jobs, JobEntry{
 			ID:        createdID,
+			CallID:    trimmedCallID,
 			Label:     label,
 			Command:   command,
 			Status:    "running",
@@ -968,9 +1053,21 @@ func FinishJob(repoRoot, matchLabelOrCmd, status string, exitCode *int, taskID, 
 
 // FinishJobForSession transitions a running job (matched by jobID or command/label) to done/failed/bg.
 func FinishJobForSession(repoRoot, sessionID, jobID, command, status string, exitCode *int, taskID, logPath string) error {
+	return finishJobInState(repoRoot, sessionID, jobID, "", command, status, exitCode, taskID, logPath)
+}
+
+// FinishJobByCallIDForSession transitions a running job matching callID first, falling back to
+// command/label and LIFO running matching when callID is empty or not found.
+func FinishJobByCallIDForSession(repoRoot, sessionID, callID, command, status string, exitCode *int, taskID, logPath string) error {
+	return finishJobInState(repoRoot, sessionID, "", callID, command, status, exitCode, taskID, logPath)
+}
+
+func finishJobInState(repoRoot, sessionID, jobID, callID, command, status string, exitCode *int, taskID, logPath string) error {
 	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		idx := -1
 		targetID := strings.TrimSpace(jobID)
+		targetCallID := strings.TrimSpace(callID)
+		matchedKnownCallID := false
 		if targetID != "" {
 			for i := len(st.Jobs) - 1; i >= 0; i-- {
 				if st.Jobs[i].Status == "running" && st.Jobs[i].ID == targetID {
@@ -979,7 +1076,18 @@ func FinishJobForSession(repoRoot, sessionID, jobID, command, status string, exi
 				}
 			}
 		}
-		if idx < 0 && targetID == "" {
+		if idx < 0 && targetID == "" && targetCallID != "" {
+			for i := len(st.Jobs) - 1; i >= 0; i-- {
+				if st.Jobs[i].CallID == targetCallID {
+					matchedKnownCallID = true
+					if st.Jobs[i].Status == "running" {
+						idx = i
+					}
+					break
+				}
+			}
+		}
+		if idx < 0 && targetID == "" && !matchedKnownCallID {
 			target := strings.TrimSpace(command)
 			if target != "" {
 				for i := len(st.Jobs) - 1; i >= 0; i-- {
@@ -1072,11 +1180,34 @@ func FinishNativeAgent(repoRoot, role, status string) error {
 // FinishNativeAgentForSession transitions a running native subagent (matched by agentID or role)
 // within sessionID's state file to done or failed without altering runner model usage stats.
 func FinishNativeAgentForSession(repoRoot, sessionID, agentID, status string) error {
+	return finishNativeAgentInState(repoRoot, sessionID, agentID, "", "", status)
+}
+
+// FinishNativeAgentByCallIDForSession transitions a running native subagent matching callID first,
+// falling back to LIFO role matching and LIFO running native matching when callID is empty or not found.
+func FinishNativeAgentByCallIDForSession(repoRoot, sessionID, callID, role, status string) error {
+	return finishNativeAgentInState(repoRoot, sessionID, "", callID, role, status)
+}
+
+func finishNativeAgentInState(repoRoot, sessionID, agentID, callID, role, status string) error {
 	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		idx := -1
 		target := strings.TrimSpace(agentID)
+		targetCallID := strings.TrimSpace(callID)
+		targetRole := strings.TrimSpace(role)
 		matchedKnownID := false
-		if target != "" {
+		if targetCallID != "" {
+			for i := len(st.Agents) - 1; i >= 0; i-- {
+				if st.Agents[i].Effort == "native" && st.Agents[i].CallID == targetCallID {
+					matchedKnownID = true
+					if st.Agents[i].Status == "running" {
+						idx = i
+					}
+					break
+				}
+			}
+		}
+		if idx < 0 && !matchedKnownID && target != "" {
 			for i := len(st.Agents) - 1; i >= 0; i-- {
 				if st.Agents[i].Effort == "native" && st.Agents[i].ID == target {
 					matchedKnownID = true
@@ -1092,6 +1223,14 @@ func FinishNativeAgentForSession(repoRoot, sessionID, agentID, status string) er
 						idx = i
 						break
 					}
+				}
+			}
+		}
+		if idx < 0 && !matchedKnownID && targetRole != "" {
+			for i := len(st.Agents) - 1; i >= 0; i-- {
+				if st.Agents[i].Status == "running" && st.Agents[i].Effort == "native" && st.Agents[i].Role == targetRole {
+					idx = i
+					break
 				}
 			}
 		}
@@ -1145,6 +1284,48 @@ func StartNativeAgentForSession(repoRoot, sessionID, role, model string) (string
 	return StartAgentForSession(repoRoot, sessionID, role, model, "native")
 }
 
+// StartNativeAgentWithCallIDForSession records a new running native subagent entry with an optional tool CallID.
+func StartNativeAgentWithCallIDForSession(repoRoot, sessionID, callID, role, model string) (string, error) {
+	var createdID string
+	trimmedCallID := strings.TrimSpace(callID)
+	err := updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
+		createdID = nextID(role, now)
+		st.Agents = append(st.Agents, AgentEntry{
+			ID:        createdID,
+			CallID:    trimmedCallID,
+			Role:      role,
+			Model:     model,
+			Effort:    "native",
+			Status:    "running",
+			StartedAt: now,
+		})
+	})
+	if err != nil {
+		return "", err
+	}
+	return createdID, nil
+}
+
+// SetAgentPIDForSession records the OS process ID for a headless agent entry so stale reconciliation
+// can immediately detect dead processes.
+func SetAgentPIDForSession(repoRoot, sessionID, agentID string, pid int) error {
+	targetID := strings.TrimSpace(agentID)
+	if targetID == "" {
+		return fmt.Errorf("empty agent ID")
+	}
+	if pid <= 0 {
+		return fmt.Errorf("invalid PID %d", pid)
+	}
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, _ time.Time) {
+		for i := len(st.Agents) - 1; i >= 0; i-- {
+			if st.Agents[i].ID == targetID {
+				st.Agents[i].PID = pid
+				break
+			}
+		}
+	})
+}
+
 func startAgentInState(repoRoot, sessionID string, ag AgentEntry) error {
 	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
 		if strings.TrimSpace(ag.ID) == "" {
@@ -1168,6 +1349,27 @@ func FinishAgent(repoRoot, id, status string, exitCode int, usage TokenUsage) er
 // FinishAgentWithModel marks an agent finished, optionally updates the effective model, and accumulates usage into Models.
 func FinishAgentWithModel(repoRoot, id, model, status string, exitCode int, usage TokenUsage) error {
 	return FinishAgentWithModelForSession(repoRoot, "", id, status, model, exitCode, &usage)
+}
+
+func hasNonZeroUsage(u TokenUsage) bool {
+	return u.InputTokens > 0 || u.OutputTokens > 0 || u.ThinkingTokens > 0 || u.CacheReadTokens > 0 || u.TotalTokens > 0
+}
+
+// RecordModelUsageForSession accumulates non-zero token usage (and increments Runs) for a model attempt
+// in sessionID's state (e.g., failed fallback retries before retrying with another model).
+func RecordModelUsageForSession(repoRoot, sessionID, model string, usage TokenUsage) error {
+	m := strings.TrimSpace(model)
+	if m == "" || !hasNonZeroUsage(usage) {
+		return nil
+	}
+	return updateStateForSession(repoRoot, sessionID, func(st *RepoLiveState, now time.Time) {
+		entry := st.Models[m]
+		entry.Model = m
+		entry.Runs++
+		addTokenUsage(&entry.Usage, usage)
+		entry.LastUsedAt = now
+		st.Models[m] = entry
+	})
 }
 
 // FinishAgentWithModelForSession marks an agent finished in sessionID's state, optionally updates its model, and accumulates usage.
@@ -1204,7 +1406,8 @@ func FinishAgentWithModelForSession(repoRoot, sessionID, agentID, status, actual
 			break
 		}
 
-		if effectiveModel != "" {
+		isSuccess := status == "done" || status == "ok"
+		if effectiveModel != "" && (isSuccess || hasNonZeroUsage(u)) {
 			entry := st.Models[effectiveModel]
 			entry.Model = effectiveModel
 			entry.Runs++
