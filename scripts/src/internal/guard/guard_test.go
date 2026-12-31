@@ -629,11 +629,9 @@ func TestCheckChildShellMutation_JDB001(t *testing.T) {
 		"echo x >> src/auth/a.go",
 		"echo x >| src/auth/a.go",
 		"echo x &> src/auth/a.go",
-		"cp src/auth/a.go src/auth/b.go",
 		"cp -t src/auth a.go",
 		"mv src/auth/a.go src/auth/b.go",
 		"rm src/auth/a.go",
-		"mkdir -p src/auth/sub",
 		"rmdir src/auth/sub",
 		"touch src/auth/a.go",
 		"chmod 644 src/auth/a.go",
@@ -743,6 +741,14 @@ func TestCheckChildShellMutation_JDB001(t *testing.T) {
 	}
 	if reason, isBlocked := CheckChildShellMutation("npm run build", repo, false, surfaces); isBlocked {
 		t.Errorf("writer child should allow %q, blocked: %s", "npm run build", reason)
+	}
+	for _, cmd := range []string{"cp src/auth/a.go src/auth/b.go", "mkdir -p src/auth/sub"} {
+		if _, isBlocked := CheckChildShellMutation(cmd, repo, true, nil); !isBlocked {
+			t.Errorf("read-only child should block %q", cmd)
+		}
+		if reason, isBlocked := CheckChildShellMutation(cmd, repo, false, surfaces); isBlocked {
+			t.Errorf("writer child should allow surface-bounded %q, blocked: %s", cmd, reason)
+		}
 	}
 
 	allowed := []string{
@@ -3512,5 +3518,249 @@ func TestChildCodegraphExploreAllowlist(t *testing.T) {
 	}
 	if reason, isBlocked := CheckChildShellMutationForRole(`codegraph explore -p `+inRepoSub+` "auth"`, repo, true, nil, "gentle-ai-explore", otherTemp); isBlocked {
 		t.Errorf("gentle-ai-explore should allow valid absolute in-repo -p %q, blocked: %s", inRepoSub, reason)
+	}
+}
+
+func TestWriterMkdirAndCp(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	repo := t.TempDir()
+	outside := t.TempDir()
+	tmpSrc := t.TempDir()
+
+	// Repo structure
+	assetsDir := filepath.Join(repo, "assets")
+	productsDir := filepath.Join(repo, "apps", "web", "public", "images", "products")
+	apiDir := filepath.Join(repo, "apps", "api")
+	secretsDir := filepath.Join(repo, "secrets")
+	for _, d := range []string{assetsDir, productsDir, apiDir, secretsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile := func(p, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	repoAsset := filepath.Join(assetsDir, "a.jpg")
+	writeFile(repoAsset, "jpg")
+	writeFile(filepath.Join(repo, ".env"), "SECRET=1")
+	writeFile(filepath.Join(secretsDir, "api.txt"), "secret")
+	existingProductFile := filepath.Join(productsDir, "existing.jpg")
+	writeFile(existingProductFile, "old")
+
+	// Temp sources
+	tmpHero := filepath.Join(tmpSrc, "hero.jpg")
+	tmpA := filepath.Join(tmpSrc, "a.jpg")
+	tmpB := filepath.Join(tmpSrc, "b.jpg")
+	tmpDir := filepath.Join(tmpSrc, "somedir")
+	tmpEnv := filepath.Join(tmpSrc, ".env")
+	writeFile(tmpHero, "hero")
+	writeFile(tmpA, "a")
+	writeFile(tmpB, "b")
+	writeFile(tmpEnv, "SECRET=2")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmpLinkOutside := filepath.Join(tmpSrc, "escape.jpg")
+	if err := os.Symlink(filepath.Join(outside, "evil.jpg"), tmpLinkOutside); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(filepath.Join(outside, "evil.jpg"), "evil")
+	tmpLinkDirEscape := filepath.Join(tmpSrc, "dir-escape")
+	if err := os.Symlink("/etc", tmpLinkDirEscape); err != nil {
+		t.Fatal(err)
+	}
+	tmpLinkInternal := filepath.Join(tmpSrc, "internal-link.jpg")
+	if err := os.Symlink(tmpHero, tmpLinkInternal); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake HOME sources (allowed brain scratch/.user_uploaded vs blocked sensitive/arbitrary HOME)
+	brainScratch := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", "scratch")
+	brainUploaded := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", ".user_uploaded")
+	brainSys := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", ".system_generated", "logs")
+	convDB := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "conversations", "abc.db")
+	sshKey := filepath.Join(fakeHome, ".ssh", "id_rsa")
+	docSecret := "/opt/arbitrary-user/Documents/secret.txt"
+
+	brainScratchFile := filepath.Join(brainScratch, "a.jpg")
+	brainUploadedFile := filepath.Join(brainUploaded, "b.png")
+	brainSysFile := filepath.Join(brainSys, "t.jsonl")
+	writeFile(brainScratchFile, "brain-a")
+	writeFile(brainUploadedFile, "brain-b")
+	writeFile(brainSysFile, "sys")
+	writeFile(convDB, "db")
+	writeFile(sshKey, "key")
+	brainEscapeDir := filepath.Join(brainScratch, "escape-dir")
+	if err := os.Symlink(filepath.Join(fakeHome, ".ssh"), brainEscapeDir); err != nil {
+		t.Fatal(err)
+	}
+	brainLinkFile := filepath.Join(brainScratch, "link.jpg")
+	if err := os.Symlink(brainScratchFile, brainLinkFile); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinks inside repo escaping surface or repo
+	destLinkToOutside := filepath.Join(productsDir, "escape-out")
+	if err := os.Symlink(outside, destLinkToOutside); err != nil {
+		t.Fatal(err)
+	}
+	destLinkToAPI := filepath.Join(productsDir, "escape-api")
+	if err := os.Symlink(apiDir, destLinkToAPI); err != nil {
+		t.Fatal(err)
+	}
+
+	surfaces := []string{"apps/web/public/images/products/**"}
+	singleFileSurfaces := []string{"apps/web/public/images/products/hero.jpg"}
+
+	allowed := []struct {
+		name     string
+		cmd      string
+		role     string
+		surfaces []string
+	}{
+		{"mkdir -p exact dir", "mkdir -p apps/web/public/images/products", "gentle-ai-worker", surfaces},
+		{"mkdir --parents subdir", "mkdir --parents apps/web/public/images/products/sub/deep", "jd-fix-agent", surfaces},
+		{"mkdir bare without flags", "mkdir apps/web/public/images/products/sub", "", surfaces},
+		{"mkdir strict parent of glob", "mkdir -p apps/web/public/images", "gentle-ai-worker", surfaces},
+		{"mkdir strict parent of single file", "mkdir -p apps/web/public/images/products", "gentle-ai-worker", singleFileSurfaces},
+		{"cp tmp single file", "cp " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp with -- separator", "cp -- " + tmpHero + " apps/web/public/images/products/hero.jpg", "jd-fix-agent", surfaces},
+		{"cp tmp multiple to trailing slash dir", "cp " + tmpA + " " + tmpB + " apps/web/public/images/products/", "", surfaces},
+		{"cp tmp multiple to existing dir", "cp " + tmpA + " " + tmpB + " apps/web/public/images/products", "gentle-ai-worker", surfaces},
+		{"cp brain scratch file", "cp " + brainScratchFile + " apps/web/public/images/products/a.jpg", "gentle-ai-worker", surfaces},
+		{"cp brain user uploaded file", "cp " + brainUploadedFile + " apps/web/public/images/products/b.png", "gentle-ai-worker", surfaces},
+		{"cp repo absolute asset", "cp " + repoAsset + " apps/web/public/images/products/a.jpg", "gentle-ai-worker", surfaces},
+		{"cp repo relative asset", "cp assets/a.jpg apps/web/public/images/products/a.jpg", "gentle-ai-worker", surfaces},
+		{"cp abs dest inside surface", "cp " + tmpHero + " " + filepath.Join(productsDir, "hero.jpg"), "gentle-ai-worker", surfaces},
+		{"cp single file to single-file surface", "cp " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", singleFileSurfaces},
+		{"compound mkdir and cp", "mkdir -p apps/web/public/images/products && cp " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+	}
+	for _, tc := range allowed {
+		t.Run("allowed/"+tc.name, func(t *testing.T) {
+			if reason, blocked := CheckChildShellMutationForRole(tc.cmd, repo, false, tc.surfaces, tc.role, repo); blocked {
+				t.Errorf("expected allowed for role=%q cmd=%q, got blocked: %s", tc.role, tc.cmd, reason)
+			}
+		})
+	}
+
+	blockedWriter := []struct {
+		name     string
+		cmd      string
+		role     string
+		surfaces []string
+	}{
+		{"cp dest outside surface", "cp " + tmpHero + " apps/api/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp dest dotdot escape", "cp " + tmpHero + " ../outside.jpg", "gentle-ai-worker", surfaces},
+		{"cp dest abs outside repo", "cp " + tmpHero + " " + filepath.Join(outside, "hero.jpg"), "gentle-ai-worker", surfaces},
+		{"cp multi dest outside surface", "cp " + tmpA + " " + tmpB + " apps/api/", "gentle-ai-worker", surfaces},
+		{"cp multi dest existing regular file", "cp " + tmpA + " " + tmpB + " " + existingProductFile, "gentle-ai-worker", surfaces},
+		{"cp dest symlink outside repo", "cp " + tmpHero + " apps/web/public/images/products/escape-out/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp dest symlink outside surface", "cp " + tmpHero + " apps/web/public/images/products/escape-api/hero.jpg", "gentle-ai-worker", surfaces},
+		{"mkdir outside surface", "mkdir -p apps/api/other", "gentle-ai-worker", surfaces},
+		{"mkdir sibling prefix", "mkdir -p apps/web/public/images/products-evil", "gentle-ai-worker", surfaces},
+		{"mkdir unrelated sibling", "mkdir -p apps/web/public/images/other", "gentle-ai-worker", surfaces},
+		{"mkdir repo root dot", "mkdir -p .", "gentle-ai-worker", surfaces},
+		{"mkdir dotdot escape", "mkdir -p ../outside", "gentle-ai-worker", surfaces},
+		{"mkdir child of single-file surface", "mkdir -p apps/web/public/images/products/other", "gentle-ai-worker", singleFileSurfaces},
+		{"mkdir via symlink outside repo", "mkdir -p apps/web/public/images/products/escape-out/sub", "gentle-ai-worker", surfaces},
+		{"mkdir via symlink outside surface", "mkdir -p apps/web/public/images/products/escape-api/sub", "gentle-ai-worker", surfaces},
+		{"mkdir disallowed -m flag", "mkdir -m 755 apps/web/public/images/products/sub", "gentle-ai-worker", surfaces},
+		{"mkdir disallowed -v flag", "mkdir -v apps/web/public/images/products/sub", "gentle-ai-worker", surfaces},
+		{"mkdir bare", "mkdir", "gentle-ai-worker", surfaces},
+		{"mkdir flags only", "mkdir -p", "gentle-ai-worker", surfaces},
+		{"cp -r", "cp -r " + tmpDir + " apps/web/public/images/products/", "gentle-ai-worker", surfaces},
+		{"cp -R", "cp -R " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp -a", "cp -a " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp -s", "cp -s " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp -l", "cp -l " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp -L", "cp -L " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp -P", "cp -P " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp -H", "cp -H " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp -p", "cp -p " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp --recursive", "cp --recursive " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp --symbolic-link", "cp --symbolic-link " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp --link", "cp --link " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"cp --parents", "cp --parents " + tmpHero + " apps/web/public/images/products/", "gentle-ai-worker", surfaces},
+		{"cp -t", "cp -t apps/web/public/images/products " + tmpHero, "gentle-ai-worker", surfaces},
+		{"cp --target-directory", "cp --target-directory=apps/web/public/images/products " + tmpHero, "gentle-ai-worker", surfaces},
+		{"cp bare", "cp", "gentle-ai-worker", surfaces},
+		{"cp single arg", "cp " + tmpHero, "gentle-ai-worker", surfaces},
+		{"cp glob src", "cp " + tmpSrc + "/*.jpg apps/web/public/images/products/", "gentle-ai-worker", surfaces},
+		{"cp tilde src", "cp ~/x.jpg apps/web/public/images/products/x.jpg", "gentle-ai-worker", surfaces},
+		{"cp quoted tilde src", `cp "~/x.jpg" apps/web/public/images/products/x.jpg`, "gentle-ai-worker", surfaces},
+		{"cp dynamic src", "cp $(echo x) apps/web/public/images/products/x.jpg", "gentle-ai-worker", surfaces},
+		{"cp brace src", "cp " + tmpSrc + "/{a,b}.jpg apps/web/public/images/products/", "gentle-ai-worker", surfaces},
+		{"mkdir brace", "mkdir -p apps/web/public/images/{a,b}", "gentle-ai-worker", surfaces},
+		{"mkdir dynamic", "mkdir -p $TARGET_DIR", "gentle-ai-worker", surfaces},
+		{"cp /etc/passwd", "cp /etc/passwd apps/web/public/images/products/p", "gentle-ai-worker", surfaces},
+		{"cp ~/.ssh/id_rsa", "cp ~/.ssh/id_rsa apps/web/public/images/products/k", "gentle-ai-worker", surfaces},
+		{"cp fakeHome .ssh/id_rsa", "cp " + sshKey + " apps/web/public/images/products/k", "gentle-ai-worker", surfaces},
+		{"cp arbitrary HOME doc", "cp " + docSecret + " apps/web/public/images/products/doc.txt", "gentle-ai-worker", surfaces},
+		{"cp conversations db", "cp " + convDB + " apps/web/public/images/products/abc.db", "gentle-ai-worker", surfaces},
+		{"cp brain system_generated", "cp " + brainSysFile + " apps/web/public/images/products/t.jsonl", "gentle-ai-worker", surfaces},
+		{"cp brain symlink dir escape", "cp " + filepath.Join(brainEscapeDir, "id_rsa") + " apps/web/public/images/products/k", "gentle-ai-worker", surfaces},
+		{"cp brain symlink leaf", "cp " + brainLinkFile + " apps/web/public/images/products/link.jpg", "gentle-ai-worker", surfaces},
+		{"cp tmp .env", "cp " + tmpEnv + " apps/web/public/images/products/env", "gentle-ai-worker", surfaces},
+		{"cp repo .env", "cp " + filepath.Join(repo, ".env") + " apps/web/public/images/products/env", "gentle-ai-worker", surfaces},
+		{"cp repo secrets", "cp " + filepath.Join(secretsDir, "api.txt") + " apps/web/public/images/products/api.txt", "gentle-ai-worker", surfaces},
+		{"cp symlink leaf outside", "cp " + tmpLinkOutside + " apps/web/public/images/products/evil.jpg", "gentle-ai-worker", surfaces},
+		{"cp symlink leaf internal", "cp " + tmpLinkInternal + " apps/web/public/images/products/internal.jpg", "gentle-ai-worker", surfaces},
+		{"cp parent symlink escape", "cp " + filepath.Join(tmpLinkDirEscape, "passwd") + " apps/web/public/images/products/passwd", "gentle-ai-worker", surfaces},
+		{"cp directory source", "cp " + tmpDir + " apps/web/public/images/products/", "gentle-ai-worker", surfaces},
+		{"path-qualified ./cp", "./cp " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"path-qualified /bin/cp", "/bin/cp " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", surfaces},
+		{"path-qualified ./mkdir", "./mkdir -p apps/web/public/images/products", "gentle-ai-worker", surfaces},
+		{"path-qualified /bin/mkdir", "/bin/mkdir -p apps/web/public/images/products", "gentle-ai-worker", surfaces},
+		{"empty surfaces cp", "cp " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-worker", nil},
+		{"empty surfaces mkdir", "mkdir -p apps/web/public/images/products", "gentle-ai-worker", []string{}},
+		{"invalid surface dot", "mkdir -p apps/web/public/images/products", "gentle-ai-worker", []string{"."}},
+		{"unknown role", "cp " + tmpHero + " apps/web/public/images/products/hero.jpg", "other-role", surfaces},
+		{"explicit read-only role verify with readOnly=false", "cp " + tmpHero + " apps/web/public/images/products/hero.jpg", "gentle-ai-verify", surfaces},
+		{"explicit read-only role explore with readOnly=false", "mkdir -p apps/web/public/images/products", "gentle-ai-explore", surfaces},
+		{"explicit read-only role review with readOnly=false", "cp " + tmpHero + " apps/web/public/images/products/hero.jpg", "review-risk", surfaces},
+		{"explicit read-only role judge with readOnly=false", "mkdir -p apps/web/public/images/products", "jd-judge-a", surfaces},
+	}
+	for _, tc := range blockedWriter {
+		t.Run("blocked/"+tc.name, func(t *testing.T) {
+			if _, blocked := CheckChildShellMutationForRole(tc.cmd, repo, false, tc.surfaces, tc.role, repo); !blocked {
+				t.Errorf("expected blocked for role=%q cmd=%q", tc.role, tc.cmd)
+			}
+		})
+	}
+
+	readOnlyRoles := []string{"gentle-ai-verify", "gentle-ai-explore", "review-risk", "review-readability", "jd-judge-a", "jd-judge-b", "gentle-ai-worker", ""}
+	for _, role := range readOnlyRoles {
+		for _, cmd := range []string{
+			"mkdir -p apps/web/public/images/products",
+			"cp " + tmpHero + " apps/web/public/images/products/hero.jpg",
+		} {
+			t.Run("readonly/"+role+"/"+cmd, func(t *testing.T) {
+				if _, blocked := CheckChildShellMutationForRole(cmd, repo, true, surfaces, role, repo); !blocked {
+					t.Errorf("readOnly=true must ALWAYS block role=%q cmd=%q", role, cmd)
+				}
+			})
+		}
+	}
+
+	// Verify brain scratch helper independently of tempDescendant (fakeHome is under t.TempDir()).
+	if !isBrainScratchDescendant(brainScratchFile) {
+		t.Errorf("expected brain scratch file to pass isBrainScratchDescendant: %s", brainScratchFile)
+	}
+	if !isBrainScratchDescendant(brainUploadedFile) {
+		t.Errorf("expected brain .user_uploaded file to pass isBrainScratchDescendant: %s", brainUploadedFile)
+	}
+	for _, denied := range []string{brainScratch, brainSysFile, convDB, sshKey} {
+		if isBrainScratchDescendant(denied) {
+			t.Errorf("expected path to fail isBrainScratchDescendant: %s", denied)
+		}
 	}
 }

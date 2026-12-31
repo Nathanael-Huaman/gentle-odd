@@ -2199,7 +2199,7 @@ func CheckChildShellMutationForRole(command, repoRoot string, readOnly bool, all
 				blockReason = `Gentle ODD child safety: command "codegraph" must be invoked as a single standalone command (no pipes, chaining, or subshells).`
 				return false
 			}
-			if reason, blocked := checkChildCallExpr(n, readOnly, role, cwd, repoRoot); blocked {
+			if reason, blocked := checkChildCallExpr(n, readOnly, role, cwd, repoRoot, allowedSurfaces); blocked {
 				blockReason = reason
 				return false
 			}
@@ -2289,7 +2289,7 @@ func checkChildRedirect(r *syntax.Redirect) (string, bool) {
 	}
 }
 
-func checkChildCallExpr(call *syntax.CallExpr, readOnly bool, role, cwd, repoRoot string) (string, bool) {
+func checkChildCallExpr(call *syntax.CallExpr, readOnly bool, role, cwd, repoRoot string, allowedSurfaces []string) (string, bool) {
 	if len(call.Args) == 0 {
 		return "Gentle ODD child safety blocked bare variable assignment without command.", true
 	}
@@ -2364,9 +2364,334 @@ func checkChildCallExpr(call *syntax.CallExpr, readOnly bool, role, cwd, repoRoo
 			return `Gentle ODD child safety: command "codegraph" must be invoked by bare command name (path-qualified executables are blocked).`, true
 		}
 		return checkChildCodegraphCommand(args, cwd, repoRoot)
+	case "mkdir", "cp":
+		if !canUseWriterFileCmd(readOnly, role, allowedSurfaces) {
+			return fmt.Sprintf("Gentle ODD child safety blocked %q (only allowed for bounded writers with non-empty allowed surfaces).", head), true
+		}
+		if headWord.value != head {
+			return fmt.Sprintf("Gentle ODD child safety: command %q must be invoked by bare command name (path-qualified executables are blocked).", head), true
+		}
+		validSurfaces, err := ValidateSurfaces(allowedSurfaces)
+		if err != nil {
+			return fmt.Sprintf("Gentle ODD child safety blocked %q: invalid allowed edit surfaces: %v", head, err), true
+		}
+		if head == "mkdir" {
+			return checkChildMkdirCommand(args, cwd, repoRoot, validSurfaces)
+		}
+		return checkChildCpCommand(args, cwd, repoRoot, validSurfaces)
 	default:
 		return fmt.Sprintf("Gentle ODD child safety: command %q is not in the child run_command allowlist (use read_file/edit_file/write_file for file operations).", head), true
 	}
+}
+
+func isExplicitReadOnlyRole(role string) bool {
+	return role == "gentle-ai-verify" ||
+		role == "gentle-ai-explore" ||
+		strings.HasPrefix(role, "review-") ||
+		strings.HasPrefix(role, "jd-judge-")
+}
+
+func canUseWriterFileCmd(readOnly bool, role string, allowedSurfaces []string) bool {
+	if readOnly || len(allowedSurfaces) == 0 || isExplicitReadOnlyRole(role) {
+		return false
+	}
+	return role == "gentle-ai-worker" || role == "jd-fix-agent" || role == ""
+}
+
+func resolveChildRepoPath(rawVal, cwd, repoRoot string) (string, string, bool) {
+	trimRepo := strings.TrimSpace(repoRoot)
+	trimCwd := strings.TrimSpace(cwd)
+	if trimRepo == "" || !filepath.IsAbs(trimRepo) || trimCwd == "" || !filepath.IsAbs(trimCwd) {
+		return "", "", false
+	}
+	if os.PathSeparator == '/' && strings.ContainsRune(rawVal, '\\') {
+		return "", "", false
+	}
+	absRoot, err := filepath.Abs(trimRepo)
+	if err != nil {
+		return "", "", false
+	}
+	if eval, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = eval
+	}
+	var candidate string
+	if filepath.IsAbs(rawVal) {
+		candidate = filepath.Clean(rawVal)
+	} else {
+		if _, err := ResolveRepoRelative(absRoot, trimCwd); err != nil {
+			return "", "", false
+		}
+		resolvedCwd, err := resolveDeepestSymlink(trimCwd)
+		if err != nil {
+			return "", "", false
+		}
+		candidate = filepath.Join(resolvedCwd, filepath.FromSlash(rawVal))
+	}
+	rel, err := ResolveRepoRelative(absRoot, candidate)
+	if err != nil {
+		return "", "", false
+	}
+	return filepath.Join(absRoot, filepath.FromSlash(rel)), rel, true
+}
+
+func isSurfaceDirAncestor(pParts, rParts []string) bool {
+	if len(rParts) == 0 {
+		return len(pParts) > 0
+	}
+	if len(pParts) == 0 {
+		return false
+	}
+	if pParts[0] == "**" {
+		if isSurfaceDirAncestor(pParts[1:], rParts) {
+			return true
+		}
+		return isSurfaceDirAncestor(pParts, rParts[1:])
+	}
+	if !matchSegment(pParts[0], rParts[0]) {
+		return false
+	}
+	return isSurfaceDirAncestor(pParts[1:], rParts[1:])
+}
+
+func isDirAllowedForMkdir(repoRoot, absDir, relDir string, allowedSurfaces []string) bool {
+	normRel := path.Clean(strings.TrimPrefix(strings.ReplaceAll(relDir, `\`, "/"), "./"))
+	if normRel == "" || normRel == "." || normRel == ".." || strings.HasPrefix(normRel, "../") {
+		return false
+	}
+	if allowed, _, err := IsPathAllowed(repoRoot, absDir, allowedSurfaces); err == nil && allowed {
+		return true
+	}
+	if allowed, _, err := IsPathAllowed(repoRoot, filepath.Join(absDir, "__probe__"), allowedSurfaces); err == nil && allowed {
+		return true
+	}
+	rParts := strings.Split(normRel, "/")
+	for _, s := range allowedSurfaces {
+		sClean := strings.TrimSuffix(strings.TrimPrefix(strings.ReplaceAll(s, `\`, "/"), "./"), "/")
+		if sClean == "" || sClean == "." {
+			continue
+		}
+		if isSurfaceDirAncestor(strings.Split(sClean, "/"), rParts) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkChildMkdirCommand(args []parsedWord, cwd, repoRoot string, allowedSurfaces []string) (string, bool) {
+	if len(args) == 0 {
+		return "Gentle ODD child safety blocked bare mkdir invocation.", true
+	}
+	var targets []parsedWord
+	afterDash := false
+	for _, a := range args {
+		if a.hasDynamic || a.hasDollarQuote || a.hasGlob || a.hasTilde || a.hasBrace || strings.ContainsAny(a.raw, "{}") {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic or expandable mkdir argument %q.", a.raw), true
+		}
+		if !afterDash && a.value == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && strings.HasPrefix(a.value, "-") {
+			if a.value == "-p" || a.value == "--parents" {
+				continue
+			}
+			return fmt.Sprintf("Gentle ODD child safety blocked mkdir flag %q (only -p, --parents, and -- are permitted).", a.value), true
+		}
+		if !hasSafeLiteralChildPathSyntax(a, a.value) {
+			return fmt.Sprintf("Gentle ODD child safety blocked unsafe mkdir path %q.", a.raw), true
+		}
+		targets = append(targets, a)
+	}
+	if len(targets) == 0 {
+		return "Gentle ODD child safety requires at least one target directory for mkdir.", true
+	}
+	for _, t := range targets {
+		absDir, relDir, ok := resolveChildRepoPath(t.value, cwd, repoRoot)
+		if !ok || relDir == "." || relDir == "" {
+			return fmt.Sprintf("Gentle ODD child safety blocked mkdir target outside repository root or invalid: %q.", t.raw), true
+		}
+		if !isDirAllowedForMkdir(repoRoot, absDir, relDir, allowedSurfaces) {
+			return fmt.Sprintf("Gentle ODD child safety blocked mkdir target %q outside allowed edit surfaces.", relDir), true
+		}
+	}
+	return "", false
+}
+
+func isUnderAntigravityCLI(resolvedPath string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return false
+	}
+	agyBase := filepath.Join(home, ".gemini", "antigravity-cli")
+	if r, rerr := resolveDeepestSymlink(agyBase); rerr == nil {
+		agyBase = r
+	} else {
+		agyBase = filepath.Clean(agyBase)
+	}
+	if r, rerr := resolveDeepestSymlink(resolvedPath); rerr == nil {
+		resolvedPath = r
+	} else {
+		resolvedPath = filepath.Clean(resolvedPath)
+	}
+	return resolvedPath == agyBase || strictDescendant(agyBase, resolvedPath)
+}
+
+func isBrainScratchDescendant(resolvedPath string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return false
+	}
+	brainBase := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+	if r, rerr := resolveDeepestSymlink(brainBase); rerr == nil {
+		brainBase = r
+	} else {
+		brainBase = filepath.Clean(brainBase)
+	}
+	if r, rerr := resolveDeepestSymlink(resolvedPath); rerr == nil {
+		resolvedPath = r
+	} else {
+		resolvedPath = filepath.Clean(resolvedPath)
+	}
+	if !strictDescendant(brainBase, resolvedPath) {
+		return false
+	}
+	rel, err := filepath.Rel(brainBase, resolvedPath)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 3 {
+		return false
+	}
+	convID := parts[0]
+	if convID == "" || convID == "." || convID == ".." {
+		return false
+	}
+	return parts[1] == "scratch" || parts[1] == ".user_uploaded"
+}
+
+func isAllowedCpSource(srcWord parsedWord, cwd, repoRoot string) (string, bool) {
+	rawSrc := srcWord.value
+	if !hasSafeLiteralChildPathSyntax(srcWord, rawSrc) {
+		return "", false
+	}
+	if IsSensitivePath(rawSrc) {
+		return "", false
+	}
+	var candidate string
+	if filepath.IsAbs(rawSrc) {
+		candidate = filepath.Clean(rawSrc)
+	} else {
+		trimCwd := strings.TrimSpace(cwd)
+		if trimCwd == "" || !filepath.IsAbs(trimCwd) {
+			return "", false
+		}
+		resolvedCwd, err := resolveDeepestSymlink(trimCwd)
+		if err != nil {
+			return "", false
+		}
+		candidate = filepath.Join(resolvedCwd, filepath.FromSlash(rawSrc))
+	}
+	if IsSensitivePath(candidate) {
+		return "", false
+	}
+	if info, err := os.Lstat(candidate); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", false
+		}
+	} else if !os.IsNotExist(err) {
+		return "", false
+	}
+	resolvedSrc, err := resolveDeepestSymlink(candidate)
+	if err != nil {
+		return "", false
+	}
+	if IsSensitivePath(resolvedSrc) {
+		return "", false
+	}
+	if isUnderAntigravityCLI(resolvedSrc) {
+		return resolvedSrc, isBrainScratchDescendant(resolvedSrc)
+	}
+	if strings.TrimSpace(repoRoot) != "" && filepath.IsAbs(repoRoot) {
+		if rel, err := ResolveRepoRelative(repoRoot, resolvedSrc); err == nil && rel != "." && rel != "" {
+			return resolvedSrc, true
+		}
+	}
+	if tempDescendant(resolvedSrc) {
+		return resolvedSrc, true
+	}
+	return "", false
+}
+
+func checkChildCpCommand(args []parsedWord, cwd, repoRoot string, allowedSurfaces []string) (string, bool) {
+	if len(args) == 0 {
+		return "Gentle ODD child safety blocked bare cp invocation.", true
+	}
+	var pos []parsedWord
+	afterDash := false
+	for _, a := range args {
+		if a.hasDynamic || a.hasDollarQuote || a.hasGlob || a.hasTilde || a.hasBrace || strings.ContainsAny(a.raw, "{}") {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic or expandable cp argument %q.", a.raw), true
+		}
+		if !afterDash && a.value == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && strings.HasPrefix(a.value, "-") {
+			return fmt.Sprintf("Gentle ODD child safety blocked cp flag %q (only -- is permitted).", a.value), true
+		}
+		if !hasSafeLiteralChildPathSyntax(a, a.value) {
+			return fmt.Sprintf("Gentle ODD child safety blocked unsafe cp path %q.", a.raw), true
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) < 2 {
+		return "Gentle ODD child safety requires at least one source and one destination for cp.", true
+	}
+
+	sources := pos[:len(pos)-1]
+	destWord := pos[len(pos)-1]
+
+	absDest, relDest, ok := resolveChildRepoPath(destWord.value, cwd, repoRoot)
+	if !ok {
+		return fmt.Sprintf("Gentle ODD child safety blocked cp destination outside repository root: %q.", destWord.raw), true
+	}
+
+	destTrailingSlash := strings.HasSuffix(destWord.value, "/")
+	destStat, destStatErr := os.Stat(absDest)
+	destExistsDir := destStatErr == nil && destStat.IsDir()
+	destExistsNonDir := destStatErr == nil && !destStat.IsDir()
+	destIsDir := len(sources) > 1 || destTrailingSlash || destExistsDir
+
+	if destIsDir && destExistsNonDir {
+		return fmt.Sprintf("Gentle ODD child safety blocked cp directory destination pointing to existing non-directory: %q.", destWord.raw), true
+	}
+
+	for _, src := range sources {
+		if _, srcOK := isAllowedCpSource(src, cwd, repoRoot); !srcOK {
+			return fmt.Sprintf("Gentle ODD child safety blocked cp source %q (must be a non-sensitive regular file inside repo, temp, or brain scratch).", src.raw), true
+		}
+		if destIsDir {
+			base := filepath.Base(src.value)
+			if base == "" || base == "." || base == ".." || base == "/" || base == string(filepath.Separator) {
+				return fmt.Sprintf("Gentle ODD child safety blocked cp source with invalid basename: %q.", src.raw), true
+			}
+			targetPath := filepath.Join(absDest, base)
+			if allowed, _, err := IsPathAllowed(repoRoot, targetPath, allowedSurfaces); err != nil || !allowed {
+				return fmt.Sprintf("Gentle ODD child safety blocked cp destination %q outside allowed edit surfaces.", path.Join(relDest, base)), true
+			}
+		}
+	}
+
+	if !destIsDir {
+		if relDest == "." || relDest == "" {
+			return fmt.Sprintf("Gentle ODD child safety blocked cp destination %q (repository root).", destWord.raw), true
+		}
+		if allowed, _, err := IsPathAllowed(repoRoot, absDest, allowedSurfaces); err != nil || !allowed {
+			return fmt.Sprintf("Gentle ODD child safety blocked cp destination %q outside allowed edit surfaces.", relDest), true
+		}
+	}
+	return "", false
 }
 
 func isCodegraphCall(call *syntax.CallExpr) bool {
