@@ -5830,3 +5830,254 @@ func TestHeadlessExploreCodegraphGuidanceAndEvidenceBudgetCLI_S1_S4(t *testing.T
 		t.Errorf("symlinked .codegraph/ explore SessionStart must not enable CLI codegraph explore; got: %s", symMsg)
 	}
 }
+
+func TestActiveModelUpdatesMidSession(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	conv := "conv-model-switch"
+
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv, ModelName: "gemini-helium-xhigh"})
+	st, err := telemetry.LoadSessionState(repo, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "gemini-helium-xhigh" {
+		t.Fatalf("initial ActiveModel = %q, want %q", st.Session.ActiveModel, "gemini-helium-xhigh")
+	}
+
+	_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, ModelName: "gemini-4-neon-xhigh"}})
+	st, err = telemetry.LoadSessionState(repo, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "gemini-4-neon-xhigh" {
+		t.Fatalf("PreInvocation ActiveModel = %q, want %q", st.Session.ActiveModel, "gemini-4-neon-xhigh")
+	}
+
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv, ModelName: "claude-opus-5-5-high"})
+	st, err = telemetry.LoadSessionState(repo, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "claude-opus-5-5-high" {
+		t.Fatalf("SessionStart switch ActiveModel = %q, want %q", st.Session.ActiveModel, "claude-opus-5-5-high")
+	}
+
+	// Empty ModelName preserves existing ActiveModel.
+	_ = HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, ModelName: "   "}})
+	st, err = telemetry.LoadSessionState(repo, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session.ActiveModel != "claude-opus-5-5-high" {
+		t.Fatalf("empty ModelName clobbered ActiveModel to %q, want %q", st.Session.ActiveModel, "claude-opus-5-5-high")
+	}
+}
+
+func TestConcurrentJobsAndNativeAgentsMatchByCallID(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	conv := "conv-callid-concurrent"
+
+	// Two concurrent run_command jobs with distinct CallIDs; Job 1 finishes while Job 2 stays running.
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			ID:   "call-job-1",
+			Name: "run_command",
+			Args: map[string]any{"CommandLine": "go test ./pkg/a", "toolSummary": "Job 1"},
+		},
+	})
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			ID:   "call-job-2",
+			Name: "run_command",
+			Args: map[string]any{"CommandLine": "go test ./pkg/a", "toolSummary": "Job 2"},
+		},
+	})
+
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			ID:   "call-job-1",
+			Name: "run_command",
+			Args: map[string]any{"CommandLine": "go test ./pkg/a"},
+		},
+	})
+
+	st, err := telemetry.LoadSessionState(repo, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Jobs) != 2 {
+		t.Fatalf("expected 2 jobs, got %+v", st.Jobs)
+	}
+	if st.Jobs[0].CallID != "call-job-1" || st.Jobs[0].Status != "done" {
+		t.Fatalf("expected Job 1 (call-job-1) done, got %+v", st.Jobs[0])
+	}
+	if st.Jobs[1].CallID != "call-job-2" || st.Jobs[1].Status != "running" {
+		t.Fatalf("expected Job 2 (call-job-2) still running, got %+v", st.Jobs[1])
+	}
+
+	// Two concurrent native subagents with distinct CallIDs and identical role; Agent 1 finishes while Agent 2 stays running.
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			ID:   "call-agent-1",
+			Name: "invoke_subagent",
+			Args: map[string]any{"TypeName": "research", "Role": "Researcher 1", "Model": "flash"},
+		},
+	})
+	_ = HandlePreToolUse(PreToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			ID:   "call-agent-2",
+			Name: "invoke_subagent",
+			Args: map[string]any{"TypeName": "research", "Role": "Researcher 2", "Model": "flash"},
+		},
+	})
+
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			ID:   "call-agent-1",
+			Name: "invoke_subagent",
+			Args: map[string]any{"TypeName": "research", "Role": "Researcher 1"},
+		},
+	})
+
+	st, err = telemetry.LoadSessionState(repo, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 2 {
+		t.Fatalf("expected 2 agents, got %+v", st.Agents)
+	}
+	if st.Agents[0].CallID != "call-agent-1" || st.Agents[0].Status != "done" {
+		t.Fatalf("expected Agent 1 (call-agent-1) done, got %+v", st.Agents[0])
+	}
+	if st.Agents[1].CallID != "call-agent-2" || st.Agents[1].Status != "running" {
+		t.Fatalf("expected Agent 2 (call-agent-2) still running, got %+v", st.Agents[1])
+	}
+}
+
+func TestCommitSliceOverBudgetIncludesChronologicalSlicingHint(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initRepoWithCommit(t, "README.md")
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, string(out))
+		}
+	}
+	runGit("checkout", "-b", "feat/slice-hint")
+
+	var sb strings.Builder
+	sb.WriteString("package demo\n\n")
+	for i := 0; i < 420; i++ {
+		sb.WriteString("var v" + strconv.Itoa(i) + " = " + strconv.Itoa(i) + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(repo, "big.go"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "big.go")
+	runGit("commit", "-m", "over 400 lines")
+
+	conv := "conv-slice-hint"
+	_ = HandlePostToolUse(PostToolUseInput{
+		CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+		ToolCall: ToolCallPayload{
+			Name: "run_command",
+			Args: map[string]any{"CommandLine": `git commit -m "over 400 lines"`},
+		},
+	})
+
+	pre := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv}})
+	if len(pre.InjectSteps) != 1 || pre.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected commit-slice notice, got %+v", pre)
+	}
+	msg := pre.InjectSteps[0].SystemMessage.SystemMessage
+	for _, want := range []string{
+		"Commit slice:",
+		"Past the ~400-line slice:",
+		"chronologically",
+		"~400-line slices",
+		"lens_context_budget_exceeded",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("over-budget commit slice notice missing %q; got: %s", want, msg)
+		}
+	}
+}
+
+func TestCheckEngramHealthMCPFallback(t *testing.T) {
+	origProbe := checkEngramMCPProcess
+	origURL := engramDefaultHealthURL
+	t.Cleanup(func() {
+		checkEngramMCPProcess = origProbe
+		engramDefaultHealthURL = origURL
+	})
+	engramDefaultHealthURL = "http://127.0.0.1:1/health"
+
+	// 1. HTTP fails, GENTLE_ODD_ENGRAM_HEALTH_URL unset, MCP process running -> "mcp".
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
+	checkEngramMCPProcess = func() bool { return true }
+	if got := checkEngramHealth(); got != "mcp" {
+		t.Fatalf("expected %q when HTTP fails and MCP process runs, got %q", "mcp", got)
+	}
+
+	// 2. HTTP fails, GENTLE_ODD_ENGRAM_HEALTH_URL unset, MCP process not running -> "offline".
+	checkEngramMCPProcess = func() bool { return false }
+	if got := checkEngramHealth(); got != "offline" {
+		t.Fatalf("expected %q when HTTP fails and MCP process is absent, got %q", "offline", got)
+	}
+
+	// 3. GENTLE_ODD_ENGRAM_HEALTH_URL explicitly set to unreachable URL -> "offline" even if MCP runs.
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	checkEngramMCPProcess = func() bool { return true }
+	if got := checkEngramHealth(); got != "offline" {
+		t.Fatalf("expected %q when custom health URL is set and unreachable, got %q", "offline", got)
+	}
+
+	// 4. Safe process-line token matching mirrors sidebar probeEngram.
+	cases := []struct {
+		line string
+		want bool
+	}{
+		{"engram mcp --tools=agent", true},
+		{"/opt/homebrew/bin/engram mcp --tools=agent", true},
+		{"/Applications/My Tools/engram mcp", true},
+		{`C:\Tools\engram.exe mcp`, true},
+		{"engram serve", false},
+		{"engram mcpd", false},
+		{"grep engram mcp", false},
+		{`sh -c "engram mcp"`, false},
+		{"/bin/bash -c /usr/local/bin/engram mcp", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isEngramMCPProcessLine(tc.line); got != tc.want {
+			t.Errorf("isEngramMCPProcessLine(%q) = %v, want %v", tc.line, got, tc.want)
+		}
+	}
+}

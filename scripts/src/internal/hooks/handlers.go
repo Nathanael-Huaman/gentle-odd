@@ -2,12 +2,14 @@ package hooks
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -274,18 +276,41 @@ func applyCommonSnakeFallback(raw []byte, c *CommonInput) {
 	}
 }
 
+const (
+	engramMCPTimeout = 400 * time.Millisecond
+)
+
+var (
+	engramDefaultHealthURL = "http://127.0.0.1:7437/health"
+	checkEngramMCPProcess  = defaultCheckEngramMCPProcess
+
+	shellOrSearchWrappers = map[string]struct{}{
+		"sh": {}, "bash": {}, "zsh": {}, "dash": {}, "fish": {},
+		"grep": {}, "egrep": {}, "fgrep": {}, "rg": {}, "ag": {}, "ack": {},
+		"pgrep": {}, "ps": {}, "awk": {}, "sed": {},
+		"cmd": {}, "cmd.exe": {}, "powershell": {}, "powershell.exe": {}, "pwsh": {},
+	}
+)
+
 func checkEngramHealth() string {
-	url := strings.TrimSpace(os.Getenv("GENTLE_ODD_ENGRAM_HEALTH_URL"))
+	customURL := strings.TrimSpace(os.Getenv("GENTLE_ODD_ENGRAM_HEALTH_URL"))
+	url := customURL
 	if url == "" {
-		url = "http://127.0.0.1:7437/health"
+		url = engramDefaultHealthURL
 	}
 	client := &http.Client{Timeout: 500 * time.Millisecond}
 	resp, err := client.Get(url)
 	if err != nil {
+		if customURL == "" && checkEngramMCPProcess != nil && checkEngramMCPProcess() {
+			return "mcp"
+		}
 		return "offline"
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if customURL == "" && checkEngramMCPProcess != nil && checkEngramMCPProcess() {
+			return "mcp"
+		}
 		return fmt.Sprintf("http-%d", resp.StatusCode)
 	}
 	var body struct {
@@ -296,6 +321,96 @@ func checkEngramHealth() string {
 		return "ok v" + body.Version
 	}
 	return "ok"
+}
+
+func defaultCheckEngramMCPProcess() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), engramMCPTimeout)
+	defer cancel()
+	psBin := "ps"
+	if _, err := os.Stat("/bin/ps"); err == nil {
+		psBin = "/bin/ps"
+	}
+	cmd := exec.CommandContext(ctx, psBin, "-u", strconv.Itoa(os.Getuid()), "-o", "args=")
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return hasRunningEngramMCPProcess(string(out))
+}
+
+func hasRunningEngramMCPProcess(psOutput string) bool {
+	for _, line := range strings.Split(psOutput, "\n") {
+		if isEngramMCPProcessLine(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEngramMCPProcessLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) >= 2 && isEngramExecutablePath(fields[0]) && fields[1] == "mcp" {
+		return true
+	}
+	// Handle absolute POSIX or Windows paths containing spaces (e.g. "/Applications/My Tools/engram mcp").
+	if !strings.HasPrefix(trimmed, "/") && !isWindowsDrivePath(trimmed) {
+		return false
+	}
+	searchFrom := 0
+	for searchFrom < len(trimmed) {
+		rel := strings.Index(trimmed[searchFrom:], " mcp")
+		if rel < 0 {
+			break
+		}
+		idx := searchFrom + rel
+		afterIdx := idx + len(" mcp")
+		searchFrom = afterIdx
+		if afterIdx < len(trimmed) && trimmed[afterIdx] != ' ' && trimmed[afterIdx] != '\t' {
+			continue
+		}
+		exePart := trimmed[:idx]
+		if strings.ContainsAny(exePart, "|&;<>`$'\"") {
+			return false
+		}
+		hasWrapper := false
+		for _, tok := range strings.Fields(exePart) {
+			if isShellWrapperToken(tok) {
+				hasWrapper = true
+				break
+			}
+		}
+		if hasWrapper {
+			return false
+		}
+		if isEngramExecutablePath(exePart) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEngramExecutablePath(tok string) bool {
+	base := path.Base(strings.ReplaceAll(tok, "\\", "/"))
+	return base == "engram" || base == "engram.exe"
+}
+
+func isWindowsDrivePath(s string) bool {
+	if len(s) < 3 {
+		return false
+	}
+	c := s[0]
+	isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	return isAlpha && s[1] == ':' && (s[2] == '\\' || s[2] == '/')
+}
+
+func isShellWrapperToken(tok string) bool {
+	base := strings.ToLower(path.Base(strings.ReplaceAll(tok, "\\", "/")))
+	_, ok := shellOrSearchWrappers[base]
+	return ok
 }
 
 func findActiveODDTasks(cwd string) []string {
@@ -404,7 +519,7 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 		if sessionID != "" {
 			s.ConversationID = sessionID
 		}
-		if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
+		if strings.TrimSpace(in.ModelName) != "" {
 			s.ActiveModel = strings.TrimSpace(in.ModelName)
 		}
 	})
@@ -903,12 +1018,12 @@ func HandlePreToolUse(in PreToolUseInput) PreToolUseOutput {
 		if tool == "run_command" && out.Decision == "allow" {
 			cmdLine := extractCommandArg(in.ToolCall.Args)
 			if cmdLine != "" && !shouldSkipTelemetryJob(cmdLine) {
-				_, _ = telemetry.StartJobForSession(repoRoot, sessionID, extractJobLabel(in.ToolCall.Args, cmdLine), cmdLine)
+				_, _ = telemetry.StartJobWithCallIDForSession(repoRoot, sessionID, in.ToolCall.ID, extractJobLabel(in.ToolCall.Args, cmdLine), cmdLine)
 			}
 		}
 		if tool == "invoke_subagent" && out.Decision == "allow" {
 			roleName, modelName := extractNativeAgentParams(in.ToolCall.Args)
-			_, _ = telemetry.StartNativeAgentForSession(repoRoot, sessionID, roleName, modelName)
+			_, _ = telemetry.StartNativeAgentWithCallIDForSession(repoRoot, sessionID, in.ToolCall.ID, roleName, modelName)
 		}
 	}
 	return out
@@ -1394,11 +1509,11 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 		if tool == "run_command" {
 			cmdLine := extractCommandArg(in.ToolCall.Args)
 			if cmdLine != "" && !shouldSkipTelemetryJob(cmdLine) {
-				recordPostToolJob(repoRoot, sessionID, cmdLine, in.Error, extra)
+				recordPostToolJob(repoRoot, sessionID, in.ToolCall.ID, cmdLine, in.Error, extra)
 			}
 		}
 		if tool == "invoke_subagent" {
-			recordPostToolNativeAgent(repoRoot, sessionID, in.ToolCall.Args, in.Error, extra)
+			recordPostToolNativeAgent(repoRoot, sessionID, in.ToolCall.ID, in.ToolCall.Args, in.Error, extra)
 		}
 		_ = telemetry.SyncSessionTranscriptsForSession(repoRoot, sessionID)
 	}
@@ -1442,7 +1557,7 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 		if sessionID != "" {
 			s.ConversationID = sessionID
 		}
-		if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
+		if strings.TrimSpace(in.ModelName) != "" {
 			s.ActiveModel = strings.TrimSpace(in.ModelName)
 		}
 	})
@@ -1599,7 +1714,7 @@ func extractJobLabel(args map[string]any, cmdLine string) string {
 	return string(runes[:59]) + "…"
 }
 
-func recordPostToolJob(repoRoot, sessionID, cmdLine, errStr string, extra postToolUseExtra) {
+func recordPostToolJob(repoRoot, sessionID, callID, cmdLine, errStr string, extra postToolUseExtra) {
 	outText := extra.combinedText()
 	combined := strings.TrimSpace(outText + "\n" + errStr)
 	lower := strings.ToLower(combined)
@@ -1613,7 +1728,7 @@ func recordPostToolJob(repoRoot, sessionID, cmdLine, errStr string, extra postTo
 		if m := bgLogPathRe.FindStringSubmatch(combined); len(m) > 1 {
 			logPath = strings.TrimSpace(m[1])
 		}
-		_ = telemetry.FinishJobForSession(repoRoot, sessionID, "", cmdLine, "bg", nil, taskID, logPath)
+		_ = telemetry.FinishJobByCallIDForSession(repoRoot, sessionID, callID, cmdLine, "bg", nil, taskID, logPath)
 		return
 	}
 
@@ -1641,7 +1756,7 @@ func recordPostToolJob(repoRoot, sessionID, cmdLine, errStr string, extra postTo
 			code = 1
 		}
 	}
-	_ = telemetry.FinishJobForSession(repoRoot, sessionID, "", cmdLine, status, &code, "", "")
+	_ = telemetry.FinishJobByCallIDForSession(repoRoot, sessionID, callID, cmdLine, status, &code, "", "")
 }
 
 func extractStringArg(args map[string]any, keys ...string) string {
@@ -1706,7 +1821,7 @@ func extractNativeAgentParams(args map[string]any) (role, model string) {
 	return role, model
 }
 
-func recordPostToolNativeAgent(repoRoot, sessionID string, args map[string]any, errStr string, extra postToolUseExtra) {
+func recordPostToolNativeAgent(repoRoot, sessionID, callID string, args map[string]any, errStr string, extra postToolUseExtra) {
 	outText := extra.combinedText()
 	roleName, _ := extractNativeAgentParams(args)
 	hasErr := hasToolError(errStr, extra)
@@ -1723,7 +1838,7 @@ func recordPostToolNativeAgent(repoRoot, sessionID string, args map[string]any, 
 	if hasErr {
 		status = "failed"
 	}
-	_ = telemetry.FinishNativeAgentForSession(repoRoot, sessionID, roleName, status)
+	_ = telemetry.FinishNativeAgentByCallIDForSession(repoRoot, sessionID, callID, roleName, status)
 }
 
 const verifierReminderMessage = "ODD Verify check: rdd assess reported high_risk without an observed gentle-ai-verify run since the last change. Per ODD Trigger 3, run gentle-ai-verify in an isolated mktemp -d scratch copy (with --telemetry-cwd <repo>) before closing or acknowledging."
@@ -1786,7 +1901,8 @@ func handleCommitSliceNotice(st *SessionState, cmdLine, cwd, errStr string, extr
 	if idx := strings.Index(report, overBudgetMarker); idx >= 0 {
 		if !st.SliceOverBudgetWarned {
 			st.SliceOverBudgetWarned = true
-			st.PendingNotices = append(st.PendingNotices, report)
+			hint := fmt.Sprintf(" Freeze/review chronologically in ~%d-line slices before hitting lens_context_budget_exceeded.", gitutil.SliceLines)
+			st.PendingNotices = append(st.PendingNotices, report+hint)
 		} else {
 			concise := strings.TrimSpace(report[:idx])
 			if concise != "" {
