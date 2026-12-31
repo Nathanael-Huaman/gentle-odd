@@ -281,8 +281,9 @@ func hasCodegraphDir(cwd string) bool {
 	if trimmed == "" {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(trimmed, ".codegraph"))
-	return err == nil && info.IsDir()
+	expanded := expandHomePath(trimmed)
+	info, err := os.Lstat(filepath.Join(expanded, ".codegraph"))
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
 }
 
 // ChildHeadlessSettingsJSON returns an ephemeral `--settings` JSON payload for
@@ -331,8 +332,8 @@ func BuildAgyArgs(spec TaskSpec, model, effort string) []string {
 		args = append(args, "--json-schema", expandHomePath(spec.JSONSchema))
 	}
 	if ReadOnlyRoles[spec.Role] {
-		if spec.Role == "gentle-ai-explore" && hasCodegraphDir(spec.Cwd) {
-			args = append(args, "--mode", "auto", "--sandbox", "--settings", exploreCodegraphHeadlessSettingsJSON)
+		if settings := ChildHeadlessSettingsJSONForCwd(spec.Role, spec.Cwd); settings != "" {
+			args = append(args, "--mode", "auto", "--sandbox", "--settings", settings)
 		} else {
 			args = append(args, "--sandbox")
 		}
@@ -1409,7 +1410,11 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			return lastResult, ctxErr
 		}
 		attempted = append(attempted, model)
-		args := BuildAgyArgs(spec, model, resolved.Effort)
+		specForArgs := spec
+		if strings.TrimSpace(specForArgs.Cwd) == "" || cmdCwd != "" {
+			specForArgs.Cwd = cmdCwd
+		}
+		args := BuildAgyArgs(specForArgs, model, resolved.Effort)
 
 		runCtx, cancel := context.WithTimeout(ctx, timeout)
 		cmd := exec.CommandContext(runCtx, AgyBinary(), args...)

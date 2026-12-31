@@ -3341,6 +3341,7 @@ func TestChildCodegraphExploreAllowlist(t *testing.T) {
 
 	allowed := []string{
 		`codegraph explore "catalog seed"`,
+		`codegraph explore "auth*"`,
 		`codegraph explore --max-files 5 --no-color "auth"`,
 		`codegraph explore --max-files=3 -p . "cart"`,
 		`codegraph explore --path=apps/web -- "pricing"`,
@@ -3370,9 +3371,34 @@ func TestChildCodegraphExploreAllowlist(t *testing.T) {
 				t.Errorf("expected deny reason mentioning gentle-ai-explore for role %q, got: %s", role, reason)
 			}
 		})
+		t.Run("blocked/role-chained/"+role, func(t *testing.T) {
+			reason, blocked := CheckChildShellMutationForRole(`echo ok && codegraph explore "auth"`, repo, true, nil, role, repo)
+			if !blocked {
+				t.Errorf("role %q must block chained codegraph explore", role)
+			}
+			if !strings.Contains(reason, "gentle-ai-explore") {
+				t.Errorf("expected role-restriction deny reason mentioning gentle-ai-explore for chained cmd and role %q, got: %s", role, reason)
+			}
+		})
+	}
+
+	for _, writerRole := range []string{"gentle-ai-worker", "jd-fix-agent"} {
+		t.Run("blocked/writer-readOnly-false/"+writerRole, func(t *testing.T) {
+			reason, blocked := CheckChildShellMutationForRole(`codegraph explore "auth"`, repo, false, []string{"apps/**"}, writerRole, repo)
+			if !blocked {
+				t.Errorf("writer role %q with readOnly=false must block codegraph explore", writerRole)
+			}
+			if !strings.Contains(reason, "gentle-ai-explore") {
+				t.Errorf("expected role-restriction deny reason for writer role %q, got: %s", writerRole, reason)
+			}
+		})
 	}
 
 	blocked := []string{
+		// Path-qualified executables
+		`./codegraph explore "auth"`,
+		`/opt/homebrew/bin/codegraph explore "auth"`,
+		`/tmp/codegraph explore "auth"`,
 		// Mutating or non-explore subcommands
 		`codegraph`,
 		`codegraph index`,
@@ -3407,9 +3433,17 @@ func TestChildCodegraphExploreAllowlist(t *testing.T) {
 		`codegraph explore --max-files -1 auth`,
 		`codegraph explore --max-files abc auth`,
 		`codegraph explore --max-files=0 auth`,
+		`codegraph explore --max-files=00 auth`,
+		`codegraph explore --max-files=+5 auth`,
+		`codegraph explore --max-files=9999999999999999999999999999 auth`,
 		`codegraph explore --max-files= auth`,
 		`codegraph explore --max-files=1.5 auth`,
 		`codegraph explore --max-files=1* auth`,
+		// Unquoted globs, tildes, and braces in query arguments
+		`codegraph explore *`,
+		`codegraph explore *.go`,
+		`codegraph explore ~/repo`,
+		`codegraph explore {a,b}`,
 		// Escaping / invalid -p / --path
 		`codegraph explore -p`,
 		`codegraph explore --path`,
@@ -3444,12 +3478,39 @@ func TestChildCodegraphExploreAllowlist(t *testing.T) {
 		})
 	}
 
-	// Path outside repoRoot must also fail when cwd is a separate temp directory.
+	// Path-qualified head must return explicit bare-command-name denial for explorer.
+	for _, pqCmd := range []string{
+		`./codegraph explore "auth"`,
+		`/opt/homebrew/bin/codegraph explore "auth"`,
+		`/tmp/codegraph explore "auth"`,
+	} {
+		reason, isBlocked := CheckChildShellMutationForRole(pqCmd, repo, true, nil, "gentle-ai-explore", repo)
+		if !isBlocked {
+			t.Errorf("gentle-ai-explore should block %q", pqCmd)
+		}
+		if !strings.Contains(reason, "bare command name") {
+			t.Errorf("expected bare-command-name deny reason for %q, got: %s", pqCmd, reason)
+		}
+	}
+
+	// Path outside repoRoot must also fail when cwd is a separate temp directory, including bare explore without -p.
 	otherTemp := t.TempDir()
+	if _, isBlocked := CheckChildShellMutationForRole(`codegraph explore "auth"`, repo, true, nil, "gentle-ai-explore", otherTemp); !isBlocked {
+		t.Errorf("gentle-ai-explore should block bare explore when cwd %q is outside repoRoot %q", otherTemp, repo)
+	}
 	if _, isBlocked := CheckChildShellMutationForRole(`codegraph explore -p . "auth"`, repo, true, nil, "gentle-ai-explore", otherTemp); !isBlocked {
 		t.Errorf("gentle-ai-explore should block -p . when cwd %q is outside repoRoot %q", otherTemp, repo)
 	}
 	if _, isBlocked := CheckChildShellMutationForRole(`codegraph explore -p `+otherTemp+` "auth"`, repo, true, nil, "gentle-ai-explore", otherTemp); !isBlocked {
 		t.Errorf("gentle-ai-explore should block absolute -p outside repoRoot %q", repo)
+	}
+
+	// In-repo subdirectory cwd is allowed for bare explore, and valid absolute -p <repoRoot>/apps/web is allowed even from out-of-repo cwd.
+	inRepoSub := filepath.Join(repo, "apps", "web")
+	if reason, isBlocked := CheckChildShellMutationForRole(`codegraph explore "auth"`, repo, true, nil, "gentle-ai-explore", inRepoSub); isBlocked {
+		t.Errorf("gentle-ai-explore should allow bare explore from in-repo subdir %q, blocked: %s", inRepoSub, reason)
+	}
+	if reason, isBlocked := CheckChildShellMutationForRole(`codegraph explore -p `+inRepoSub+` "auth"`, repo, true, nil, "gentle-ai-explore", otherTemp); isBlocked {
+		t.Errorf("gentle-ai-explore should allow valid absolute in-repo -p %q, blocked: %s", inRepoSub, reason)
 	}
 }

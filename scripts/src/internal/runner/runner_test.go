@@ -860,6 +860,12 @@ func TestBuildAgyArgsExploreCodegraphSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	symlinkTarget := t.TempDir()
+	repoWithCodegraphSymlink := t.TempDir()
+	if err := os.Symlink(symlinkTarget, filepath.Join(repoWithCodegraphSymlink, ".codegraph")); err != nil {
+		t.Fatal(err)
+	}
+
 	// gentle-ai-explore WITH .codegraph/ dir gets narrow --mode auto --sandbox --settings allowing ONLY command(codegraph).
 	args := BuildAgyArgs(TaskSpec{Role: "gentle-ai-explore", Cwd: repoWithCodegraph, Prompt: "map symbols"}, "gemini-4-carbon-low", "low")
 	if !slices.Contains(args, "--sandbox") {
@@ -893,13 +899,14 @@ func TestBuildAgyArgsExploreCodegraphSettings(t *testing.T) {
 		t.Errorf("ChildHeadlessSettingsJSON(gentle-ai-explore) = %q, want empty", got)
 	}
 
-	// gentle-ai-explore WITHOUT .codegraph/, with .codegraph as regular file, or empty Cwd stays strictly --sandbox only.
+	// gentle-ai-explore WITHOUT .codegraph/, with .codegraph as regular file, symlink, or empty Cwd stays strictly --sandbox only.
 	for _, tc := range []struct {
 		name string
 		cwd  string
 	}{
 		{"missing .codegraph dir", repoWithoutCodegraph},
 		{".codegraph is a file", repoWithCodegraphFile},
+		{".codegraph is a symlink to dir", repoWithCodegraphSymlink},
 		{"empty cwd", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -934,6 +941,94 @@ func TestBuildAgyArgsExploreCodegraphSettings(t *testing.T) {
 			}
 		})
 	}
+
+	// WriterRoles, gentle-ai-verify, and unknown/empty roles retain existing ChildHeadlessSettingsJSON behavior when .codegraph exists.
+	for _, role := range []string{"gentle-ai-worker", "jd-fix-agent", "gentle-ai-verify"} {
+		want := ChildHeadlessSettingsJSON(role)
+		if want == "" {
+			t.Fatalf("expected non-empty settings for %q", role)
+		}
+		if got := ChildHeadlessSettingsJSONForCwd(role, repoWithCodegraph); got != want {
+			t.Errorf("ChildHeadlessSettingsJSONForCwd(%q, repoWithCodegraph) mismatch", role)
+		}
+	}
+	for _, role := range []string{"unknown-role", ""} {
+		if got := ChildHeadlessSettingsJSONForCwd(role, repoWithCodegraph); got != "" {
+			t.Errorf("ChildHeadlessSettingsJSONForCwd(%q, repoWithCodegraph) = %q, want empty", role, got)
+		}
+	}
+
+	// RunTask normalizes empty spec.Cwd (process cwd) and ~/... spec.Cwd before BuildAgyArgs.
+	stubDir := t.TempDir()
+	argsFile := filepath.Join(stubDir, "argv.txt")
+	stub := filepath.Join(stubDir, "agy-argv.sh")
+	script := "#!/bin/sh\n" +
+		": > " + shellSingleQuoteRunnerTest(argsFile) + "\n" +
+		"for a in \"$@\"; do printf '%s\\n' \"$a\" >> " + shellSingleQuoteRunnerTest(argsFile) + "; done\n" +
+		"printf '{\"status\":\"SUCCESS\",\"response\":\"ok\"}\\n'\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	assertExploreCodegraphArgv := func(t *testing.T, label string) {
+		t.Helper()
+		b, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("%s: read argv: %v", label, err)
+		}
+		argv := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+		mIdx := slices.Index(argv, "--mode")
+		if mIdx < 0 || mIdx+1 >= len(argv) || argv[mIdx+1] != "auto" {
+			t.Fatalf("%s: expected --mode auto in argv: %v", label, argv)
+		}
+		if !slices.Contains(argv, "--sandbox") {
+			t.Fatalf("%s: expected --sandbox in argv: %v", label, argv)
+		}
+		sIdx := slices.Index(argv, "--settings")
+		if sIdx < 0 || sIdx+1 >= len(argv) || argv[sIdx+1] != exploreCodegraphHeadlessSettingsJSON {
+			t.Fatalf("%s: expected --settings %s in argv: %v", label, exploreCodegraphHeadlessSettingsJSON, argv)
+		}
+	}
+
+	t.Run("RunTask empty spec.Cwd with process cwd .codegraph", func(t *testing.T) {
+		origWd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(repoWithCodegraph); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWd) })
+
+		if _, err := RunTask(context.Background(), TaskSpec{
+			ID:     "exp-empty-cwd",
+			Role:   "gentle-ai-explore",
+			Cwd:    "",
+			Prompt: "map symbols",
+		}); err != nil {
+			t.Fatalf("RunTask empty cwd failed: %v", err)
+		}
+		assertExploreCodegraphArgv(t, "empty cwd")
+	})
+
+	t.Run("RunTask tilde spec.Cwd with .codegraph under HOME", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		tildeRepo := filepath.Join(fakeHome, "proj")
+		if err := os.MkdirAll(filepath.Join(tildeRepo, ".codegraph"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunTask(context.Background(), TaskSpec{
+			ID:     "exp-tilde-cwd",
+			Role:   "gentle-ai-explore",
+			Cwd:    "~/proj",
+			Prompt: "map symbols",
+		}); err != nil {
+			t.Fatalf("RunTask tilde cwd failed: %v", err)
+		}
+		assertExploreCodegraphArgv(t, "tilde cwd")
+	})
 }
 
 func TestRunTaskDeniedActionsEmptyResponseFailsWithoutFallback(t *testing.T) {
