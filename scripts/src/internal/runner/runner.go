@@ -274,6 +274,17 @@ var childHeadlessSettingsJSON = func() string {
 	return string(b)
 }()
 
+const exploreCodegraphHeadlessSettingsJSON = `{"permissions":{"allow":["command(codegraph)"]}}`
+
+func hasCodegraphDir(cwd string) bool {
+	trimmed := strings.TrimSpace(cwd)
+	if trimmed == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(trimmed, ".codegraph"))
+	return err == nil && info.IsDir()
+}
+
 // ChildHeadlessSettingsJSON returns an ephemeral `--settings` JSON payload for
 // headless writer and verifier roles, pre-allowing only the exact command heads
 // permitted by `guard/destructive.go` so `--mode auto` does not silently
@@ -289,6 +300,18 @@ func ChildHeadlessSettingsJSON(role string) string {
 		return childHeadlessSettingsJSON
 	}
 	return ""
+}
+
+// ChildHeadlessSettingsJSONForCwd returns the ephemeral `--settings` JSON
+// payload for a role in the given working directory. For `gentle-ai-explore`
+// when `cwd` contains a `.codegraph` directory, it returns a narrow allowlist
+// permitting only `command(codegraph)` so read-only `codegraph explore` can
+// execute under `--mode auto --sandbox`. All other read-only roles return "".
+func ChildHeadlessSettingsJSONForCwd(role, cwd string) string {
+	if role == "gentle-ai-explore" && hasCodegraphDir(cwd) {
+		return exploreCodegraphHeadlessSettingsJSON
+	}
+	return ChildHeadlessSettingsJSON(role)
 }
 
 // BuildAgyArgs constructs the exact `agy -p` command-line arguments for a role.
@@ -308,7 +331,11 @@ func BuildAgyArgs(spec TaskSpec, model, effort string) []string {
 		args = append(args, "--json-schema", expandHomePath(spec.JSONSchema))
 	}
 	if ReadOnlyRoles[spec.Role] {
-		args = append(args, "--sandbox")
+		if spec.Role == "gentle-ai-explore" && hasCodegraphDir(spec.Cwd) {
+			args = append(args, "--mode", "auto", "--sandbox", "--settings", exploreCodegraphHeadlessSettingsJSON)
+		} else {
+			args = append(args, "--sandbox")
+		}
 	} else if WriterRoles[spec.Role] || spec.Role == "gentle-ai-verify" {
 		args = append(args, "--mode", "auto", "--sandbox", "--settings", ChildHeadlessSettingsJSON(spec.Role))
 	}

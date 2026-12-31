@@ -2195,6 +2195,10 @@ func CheckChildShellMutationForRole(command, repoRoot string, readOnly bool, all
 				return false
 			}
 		case *syntax.CallExpr:
+			if isCodegraphCall(n) && (len(file.Stmts) != 1 || file.Stmts[0].Negated || file.Stmts[0].Cmd != n) {
+				blockReason = `Gentle ODD child safety: command "codegraph" must be invoked as a single standalone command (no pipes, chaining, or subshells).`
+				return false
+			}
 			if reason, blocked := checkChildCallExpr(n, readOnly, role, cwd, repoRoot); blocked {
 				blockReason = reason
 				return false
@@ -2352,9 +2356,139 @@ func checkChildCallExpr(call *syntax.CallExpr, readOnly bool, role, cwd, repoRoo
 		return checkChildTscCommand(args, cwd, cwd, repoRoot)
 	case "agy":
 		return checkChildAgyCommand(args)
+	case "codegraph":
+		if role != "gentle-ai-explore" {
+			return `Gentle ODD child safety: command "codegraph" is only allowed for read-only role "gentle-ai-explore".`, true
+		}
+		return checkChildCodegraphCommand(args, cwd, repoRoot)
 	default:
 		return fmt.Sprintf("Gentle ODD child safety: command %q is not in the child run_command allowlist (use read_file/edit_file/write_file for file operations).", head), true
 	}
+}
+
+func isCodegraphCall(call *syntax.CallExpr) bool {
+	if call == nil || len(call.Args) == 0 {
+		return false
+	}
+	headWord := parseWord(call.Args[0])
+	if headWord.value == "" {
+		return false
+	}
+	return filepath.Base(strings.ReplaceAll(headWord.value, `\`, "/")) == "codegraph"
+}
+
+func isPositiveDecimalInt(w parsedWord, val string) bool {
+	if w.hasDynamic || w.hasDollarQuote || w.hasGlob || w.hasTilde || w.hasBrace || val == "" {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] < '0' || val[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(val)
+	return err == nil && n > 0
+}
+
+func isCodegraphPathInRepo(pathWord parsedWord, rawVal, cwd, repoRoot string) bool {
+	if !hasSafeLiteralChildPathSyntax(pathWord, rawVal) {
+		return false
+	}
+	trimRepo := strings.TrimSpace(repoRoot)
+	trimCwd := strings.TrimSpace(cwd)
+	if trimRepo == "" || !filepath.IsAbs(trimRepo) || trimCwd == "" || !filepath.IsAbs(trimCwd) {
+		return false
+	}
+	if filepath.IsAbs(rawVal) {
+		_, err := ResolveRepoRelative(trimRepo, rawVal)
+		return err == nil
+	}
+	if _, err := ResolveRepoRelative(trimRepo, trimCwd); err != nil {
+		return false
+	}
+	resolvedCwd, err := resolveDeepestSymlink(trimCwd)
+	if err != nil {
+		return false
+	}
+	_, err = ResolveRepoRelative(trimRepo, filepath.Join(resolvedCwd, filepath.FromSlash(rawVal)))
+	return err == nil
+}
+
+func checkChildCodegraphCommand(args []parsedWord, cwd, repoRoot string) (string, bool) {
+	if len(args) == 0 {
+		return `Gentle ODD child safety: only read-only "codegraph explore" is allowed.`, true
+	}
+	sub := args[0]
+	if sub.hasDynamic || sub.hasDollarQuote || sub.hasGlob || sub.hasTilde || sub.value != "explore" {
+		return fmt.Sprintf(`Gentle ODD child safety: disallowed codegraph subcommand %q (only read-only "codegraph explore" is allowed).`, sub.raw), true
+	}
+	rest := args[1:]
+	for _, a := range rest {
+		if a.hasDynamic || a.hasDollarQuote {
+			return fmt.Sprintf("Gentle ODD child safety blocked dynamic codegraph argument %q.", a.raw), true
+		}
+	}
+
+	sawHelp := false
+	hasQuery := false
+	afterDash := false
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		v := a.value
+		if !afterDash && v == "--" {
+			afterDash = true
+			continue
+		}
+		if afterDash || !strings.HasPrefix(v, "-") || v == "-" {
+			if strings.TrimSpace(v) != "" {
+				hasQuery = true
+			}
+			continue
+		}
+		switch {
+		case v == "--color" || v == "--no-color":
+			continue
+		case v == "-h" || v == "--help":
+			sawHelp = true
+			continue
+		case v == "--max-files":
+			if i+1 >= len(rest) {
+				return "Gentle ODD child safety blocked incomplete codegraph --max-files flag.", true
+			}
+			if !isPositiveDecimalInt(rest[i+1], rest[i+1].value) {
+				return fmt.Sprintf("Gentle ODD child safety blocked invalid codegraph --max-files value %q (expected positive integer).", rest[i+1].raw), true
+			}
+			i++
+			continue
+		case strings.HasPrefix(v, "--max-files="):
+			val := strings.TrimPrefix(v, "--max-files=")
+			if !isPositiveDecimalInt(a, val) {
+				return fmt.Sprintf("Gentle ODD child safety blocked invalid codegraph --max-files value %q (expected positive integer).", val), true
+			}
+			continue
+		case v == "-p" || v == "--path":
+			if i+1 >= len(rest) {
+				return fmt.Sprintf("Gentle ODD child safety blocked incomplete codegraph %s flag.", v), true
+			}
+			if !isCodegraphPathInRepo(rest[i+1], rest[i+1].value, cwd, repoRoot) {
+				return fmt.Sprintf("Gentle ODD child safety blocked invalid or outside-repo codegraph %s path %q.", v, rest[i+1].raw), true
+			}
+			i++
+			continue
+		case strings.HasPrefix(v, "--path="):
+			val := strings.TrimPrefix(v, "--path=")
+			if !isCodegraphPathInRepo(a, val, cwd, repoRoot) {
+				return fmt.Sprintf("Gentle ODD child safety blocked invalid or outside-repo codegraph --path value %q.", val), true
+			}
+			continue
+		default:
+			return fmt.Sprintf("Gentle ODD child safety blocked non-allowlisted codegraph explore flag %q.", v), true
+		}
+	}
+	if !sawHelp && !hasQuery {
+		return "Gentle ODD child safety requires at least one non-empty query argument for codegraph explore (or --help).", true
+	}
+	return "", false
 }
 
 func checkChildRgCommand(args []parsedWord) (string, bool) {

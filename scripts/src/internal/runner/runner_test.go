@@ -844,6 +844,98 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 	}
 }
 
+func TestBuildAgyArgsExploreCodegraphSettings(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	clearRunnerChildAndOutputEnv(t)
+
+	repoWithCodegraph := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repoWithCodegraph, ".codegraph"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	repoWithoutCodegraph := t.TempDir()
+
+	repoWithCodegraphFile := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoWithCodegraphFile, ".codegraph"), []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// gentle-ai-explore WITH .codegraph/ dir gets narrow --mode auto --sandbox --settings allowing ONLY command(codegraph).
+	args := BuildAgyArgs(TaskSpec{Role: "gentle-ai-explore", Cwd: repoWithCodegraph, Prompt: "map symbols"}, "gemini-4-carbon-low", "low")
+	if !slices.Contains(args, "--sandbox") {
+		t.Fatalf("expected --sandbox in args: %v", args)
+	}
+	modeIdx := slices.Index(args, "--mode")
+	if modeIdx < 0 || modeIdx+1 >= len(args) || args[modeIdx+1] != "auto" {
+		t.Fatalf("expected --mode auto for gentle-ai-explore with .codegraph/: %v", args)
+	}
+	settingsIdx := slices.Index(args, "--settings")
+	if settingsIdx < 0 || settingsIdx+1 >= len(args) {
+		t.Fatalf("expected --settings for gentle-ai-explore with .codegraph/: %v", args)
+	}
+	var parsed struct {
+		Permissions struct {
+			Allow []string `json:"allow"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(args[settingsIdx+1]), &parsed); err != nil {
+		t.Fatalf("invalid --settings JSON %q: %v", args[settingsIdx+1], err)
+	}
+	if !slices.Equal(parsed.Permissions.Allow, []string{"command(codegraph)"}) {
+		t.Fatalf("explore .codegraph settings allow = %v, want [command(codegraph)]", parsed.Permissions.Allow)
+	}
+	if ChildHeadlessSettingsJSONForCwd("gentle-ai-explore", repoWithCodegraph) != args[settingsIdx+1] {
+		t.Errorf("ChildHeadlessSettingsJSONForCwd mismatch for gentle-ai-explore with .codegraph/")
+	}
+
+	// Existing ChildHeadlessSettingsJSON contract remains empty for gentle-ai-explore.
+	if got := ChildHeadlessSettingsJSON("gentle-ai-explore"); got != "" {
+		t.Errorf("ChildHeadlessSettingsJSON(gentle-ai-explore) = %q, want empty", got)
+	}
+
+	// gentle-ai-explore WITHOUT .codegraph/, with .codegraph as regular file, or empty Cwd stays strictly --sandbox only.
+	for _, tc := range []struct {
+		name string
+		cwd  string
+	}{
+		{"missing .codegraph dir", repoWithoutCodegraph},
+		{".codegraph is a file", repoWithCodegraphFile},
+		{"empty cwd", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			roArgs := BuildAgyArgs(TaskSpec{Role: "gentle-ai-explore", Cwd: tc.cwd, Prompt: "map"}, "gemini-4-carbon-low", "low")
+			if !slices.Contains(roArgs, "--sandbox") {
+				t.Errorf("expected --sandbox: %v", roArgs)
+			}
+			if slices.Contains(roArgs, "--mode") || slices.Contains(roArgs, "--settings") {
+				t.Errorf("gentle-ai-explore (%s) must omit --mode and --settings: %v", tc.name, roArgs)
+			}
+			if got := ChildHeadlessSettingsJSONForCwd("gentle-ai-explore", tc.cwd); got != "" {
+				t.Errorf("ChildHeadlessSettingsJSONForCwd (%s) = %q, want empty", tc.name, got)
+			}
+		})
+	}
+
+	// Other read-only roles remain strictly --sandbox only even WITH .codegraph/ dir.
+	for role := range ReadOnlyRoles {
+		if role == "gentle-ai-explore" {
+			continue
+		}
+		t.Run("other-readonly/"+role, func(t *testing.T) {
+			roArgs := BuildAgyArgs(TaskSpec{Role: role, Cwd: repoWithCodegraph, Prompt: "audit"}, "claude-opus-5-5-medium", "medium")
+			if !slices.Contains(roArgs, "--sandbox") {
+				t.Errorf("role %s must include --sandbox: %v", role, roArgs)
+			}
+			if slices.Contains(roArgs, "--mode") || slices.Contains(roArgs, "--settings") {
+				t.Errorf("role %s must omit --mode and --settings even with .codegraph/: %v", role, roArgs)
+			}
+			if got := ChildHeadlessSettingsJSONForCwd(role, repoWithCodegraph); got != "" {
+				t.Errorf("ChildHeadlessSettingsJSONForCwd(%q) = %q, want empty", role, got)
+			}
+		})
+	}
+}
+
 func TestRunTaskDeniedActionsEmptyResponseFailsWithoutFallback(t *testing.T) {
 	dir := organicWorkspace(t, "")
 	t.Setenv(EnvChild, "")

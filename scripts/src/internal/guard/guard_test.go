@@ -3328,3 +3328,128 @@ func TestChildGoAndGitDashCContainment_S1_2(t *testing.T) {
 		}
 	}
 }
+
+func TestChildCodegraphExploreAllowlist(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "apps", "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "escape-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []string{
+		`codegraph explore "catalog seed"`,
+		`codegraph explore --max-files 5 --no-color "auth"`,
+		`codegraph explore --max-files=3 -p . "cart"`,
+		`codegraph explore --path=apps/web -- "pricing"`,
+		`codegraph explore --path apps/web --color "pricing"`,
+		`codegraph explore --help`,
+		`codegraph explore -h`,
+		`codegraph explore -- "--not-a-flag"`,
+		`NO_COLOR=1 codegraph explore "auth"`,
+		`codegraph explore "auth" 2>&1`,
+	}
+	for _, cmd := range allowed {
+		t.Run("allowed/explore/"+cmd, func(t *testing.T) {
+			if reason, blocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-explore", repo); blocked {
+				t.Errorf("gentle-ai-explore should allow %q, blocked: %s", cmd, reason)
+			}
+		})
+	}
+
+	nonExplorerRoles := []string{"gentle-ai-worker", "gentle-ai-verify", "review-risk", "jd-judge-a", ""}
+	for _, role := range nonExplorerRoles {
+		t.Run("blocked/role/"+role, func(t *testing.T) {
+			reason, blocked := CheckChildShellMutationForRole(`codegraph explore "auth"`, repo, true, nil, role, repo)
+			if !blocked {
+				t.Errorf("role %q must block codegraph explore", role)
+			}
+			if !strings.Contains(reason, "gentle-ai-explore") {
+				t.Errorf("expected deny reason mentioning gentle-ai-explore for role %q, got: %s", role, reason)
+			}
+		})
+	}
+
+	blocked := []string{
+		// Mutating or non-explore subcommands
+		`codegraph`,
+		`codegraph index`,
+		`codegraph init`,
+		`codegraph uninit`,
+		`codegraph sync`,
+		`codegraph unlock`,
+		`codegraph daemon`,
+		`codegraph daemons`,
+		`codegraph install`,
+		`codegraph uninstall`,
+		`codegraph telemetry`,
+		`codegraph upgrade`,
+		`codegraph status`,
+		`codegraph query foo`,
+		`codegraph --color explore "foo"`,
+		// Missing / blank query
+		`codegraph explore`,
+		`codegraph explore ""`,
+		`codegraph explore "   "`,
+		`codegraph explore --path=apps/web`,
+		// Unknown / malformed flags
+		`codegraph explore --evil foo`,
+		`codegraph explore -x foo`,
+		`codegraph explore --color=always foo`,
+		`codegraph explore --no-color=true foo`,
+		`codegraph explore -pfoo foo`,
+		`codegraph explore -p=apps/web foo`,
+		// Invalid --max-files
+		`codegraph explore --max-files`,
+		`codegraph explore --max-files 0 auth`,
+		`codegraph explore --max-files -1 auth`,
+		`codegraph explore --max-files abc auth`,
+		`codegraph explore --max-files=0 auth`,
+		`codegraph explore --max-files= auth`,
+		`codegraph explore --max-files=1.5 auth`,
+		`codegraph explore --max-files=1* auth`,
+		// Escaping / invalid -p / --path
+		`codegraph explore -p`,
+		`codegraph explore --path`,
+		`codegraph explore --path= auth`,
+		`codegraph explore --path /etc auth`,
+		`codegraph explore -p ../outside auth`,
+		`codegraph explore --path=apps/../../outside auth`,
+		`codegraph explore -p escape-link auth`,
+		`codegraph explore -p ~/repo auth`,
+		`codegraph explore -p apps/* auth`,
+		// Dynamic / dollar-quote args
+		`codegraph explore "$(id)"`,
+		`codegraph explore "$FOO"`,
+		"codegraph explore $'foo\\nbar'",
+		"codegraph explore \"`id`\"",
+		`codegraph explore -- "$(id)"`,
+		// Redirects, pipes, chaining, subshells
+		`codegraph explore foo > out.txt`,
+		`codegraph explore foo | head`,
+		`codegraph explore foo && echo ok`,
+		`echo ok && codegraph explore foo`,
+		`codegraph explore foo; echo ok`,
+		`(codegraph explore foo)`,
+		`echo "$(codegraph explore foo)"`,
+		`! codegraph explore foo`,
+	}
+	for _, cmd := range blocked {
+		t.Run("blocked/explore/"+cmd, func(t *testing.T) {
+			if _, isBlocked := CheckChildShellMutationForRole(cmd, repo, true, nil, "gentle-ai-explore", repo); !isBlocked {
+				t.Errorf("gentle-ai-explore should block %q", cmd)
+			}
+		})
+	}
+
+	// Path outside repoRoot must also fail when cwd is a separate temp directory.
+	otherTemp := t.TempDir()
+	if _, isBlocked := CheckChildShellMutationForRole(`codegraph explore -p . "auth"`, repo, true, nil, "gentle-ai-explore", otherTemp); !isBlocked {
+		t.Errorf("gentle-ai-explore should block -p . when cwd %q is outside repoRoot %q", otherTemp, repo)
+	}
+	if _, isBlocked := CheckChildShellMutationForRole(`codegraph explore -p `+otherTemp+` "auth"`, repo, true, nil, "gentle-ai-explore", otherTemp); !isBlocked {
+		t.Errorf("gentle-ai-explore should block absolute -p outside repoRoot %q", repo)
+	}
+}
