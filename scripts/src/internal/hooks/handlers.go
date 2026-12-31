@@ -340,13 +340,32 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 		childLines = append(childLines, "MCP BOUNDARY: MCP tools (gentle_design*, mem_*, codegraph_*) are unavailable and auto-denied in headless mode — do NOT call MCP tools; report any needed MCP actions back to the coordinator in your handoff.")
 		cwd := resolveWorkingDir(in)
 		if hasCodegraphIndex(cwd) {
-			childLines = append(childLines, "CODEGRAPH: .codegraph/ index detected, but codegraph_explore is unavailable in headless mode (auto-denied). Inspect files directly with read_file; NEVER call codegraph_explore or run codegraph index.")
+			if role == "gentle-ai-explore" {
+				childLines = append(childLines, `CODEGRAPH: .codegraph/ index detected. MCP codegraph_explore is unavailable in headless mode (auto-denied), so use read-only shell CLI 'codegraph explore "<query>"' (single command, no pipes/chaining) alongside read_file; NEVER call MCP codegraph_explore or mutating codegraph subcommands (index/init/sync/uninit/unlock).`)
+			} else {
+				childLines = append(childLines, "CODEGRAPH: .codegraph/ index detected, but codegraph_explore is unavailable in headless mode (auto-denied). Inspect files directly with read_file; NEVER call codegraph_explore or run codegraph index.")
+			}
 		} else {
 			childLines = append(childLines, "CODEGRAPH: This repository has NO .codegraph/ directory. Do NOT call codegraph_explore or codegraph CLI; inspect files directly with read_file.")
 		}
 		return InjectStepsOutput{
 			InjectSteps: []InjectedStep{
 				{SystemMessage: &SystemMessageBody{SystemMessage: strings.Join(childLines, "\n")}},
+			},
+		}
+	}
+	if nativeChild, nativeSurfaces := detectNativeChild(in); nativeChild {
+		nativeLines := []string{
+			"Gentle ODD bounded native child active | depth=1. You are NOT the coordinator. NEVER run gentle-odd CLI commands or spawn nested subagents.",
+		}
+		if len(nativeSurfaces) > 0 {
+			if rawJSON, err := json.Marshal(nativeSurfaces); err == nil {
+				nativeLines = append(nativeLines, "Allowed edit surfaces (enforced at runtime): "+string(rawJSON))
+			}
+		}
+		return InjectStepsOutput{
+			InjectSteps: []InjectedStep{
+				{SystemMessage: &SystemMessageBody{SystemMessage: strings.Join(nativeLines, "\n")}},
 			},
 		}
 	}
@@ -904,6 +923,28 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 			Reason:   "Gentle ODD child safety: child agents cannot invoke nested subagents.",
 		}
 	}
+	if tool == "invoke_subagent" && !anyChild {
+		if typeName := extractInvokeSubagentTypeName(in.ToolCall.Args); typeName != "" {
+			if resolved, err := profiles.ResolveRole(cwd, typeName, "", ""); err == nil && strings.TrimSpace(resolved.Model) != "" {
+				modelDesc := strings.TrimSpace(resolved.Model)
+				if effort := strings.TrimSpace(resolved.Effort); effort != "" {
+					modelDesc += " (effort=" + effort + ")"
+				}
+				var reason string
+				if runner.WriterRoles[resolved.Role] {
+					cmd := fmt.Sprintf("gentle-odd agent run --role %s --cwd <repo> --surface <glob> --prompt-file <scratch-file>", resolved.Role)
+					reason = fmt.Sprintf("Gentle ODD dispatch guard: native invoke_subagent is blocked for managed role %q because active profile %q configures model %s. Use %s.", resolved.Role, resolved.Profile, modelDesc, cmd)
+				} else {
+					cmd := fmt.Sprintf("gentle-odd agent run --role %s --cwd <repo> --prompt-file <scratch-file>", resolved.Role)
+					reason = fmt.Sprintf("Gentle ODD dispatch guard: native invoke_subagent is blocked for managed role %q because active profile %q configures model %s. Use %s (or gentle-odd agent run-parallel --spec <tasks.json> for parallel dispatch).", resolved.Role, resolved.Profile, modelDesc, cmd)
+				}
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   reason,
+				}
+			}
+		}
+	}
 
 	// 1. Shell commands: destructive guard, sensitive path guard, and strict child command allowlist
 	if tool == "run_command" {
@@ -1122,7 +1163,7 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 			rel, err := guard.ResolveRepoRelative(cwd, targetPath)
 			// Only gate files inside the active repository (allow artifacts/TMPDIR outside repo)
 			if err == nil && rel != "" && !isODDTaskFile(cwd, targetPath) {
-				reason := fmt.Sprintf("Gentle ODD full-delegation mode: parent cannot directly edit %q. Delegate to a bounded gentle-ai-worker with explicit Allowed edit surfaces (via gentle-odd agent run --role gentle-ai-worker --surface ... or invoke_subagent).", rel)
+				reason := fmt.Sprintf("Gentle ODD full-delegation mode: parent cannot directly edit %q. Delegate to a bounded gentle-ai-worker with explicit Allowed edit surfaces (via gentle-odd agent run --role gentle-ai-worker --surface ...).", rel)
 				if mode.Source != "repo" {
 					reason += " For small single-file or creative repos without automated tests, ask the user before switching to repo-scoped organic mode."
 				}
@@ -1349,7 +1390,7 @@ func handlePostToolUseWithExtra(in PostToolUseInput, extra postToolUseExtra) map
 
 // HandlePreInvocation injects queued commit-slice reports and evidence-budget warnings once per trigger.
 func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
-	if isChildProcess() {
+	if isAnyChild(in.CommonInput) {
 		return InjectStepsOutput{}
 	}
 	sessionID := resolveHookSessionID(in.CommonInput)
@@ -1365,7 +1406,7 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 	}
 
 	if st.DiscoveryCalls > EvidenceBudgetMaxCalls && !st.BudgetWarned && !st.MutatedFiles {
-		msgs = append(msgs, fmt.Sprintf("ODD Mapping trigger (Evidence budget): %d inline discovery calls reached (>%d). If more discovery is needed, delegate one read-only gentle-ai-explore returning <=2k tokens with path:line evidence; if already understood, proceed to decide or implement.", st.DiscoveryCalls, EvidenceBudgetMaxCalls))
+		msgs = append(msgs, fmt.Sprintf("ODD Mapping trigger (Evidence budget): %d inline discovery calls reached (>%d). If more discovery is needed, run `gentle-odd agent run --role gentle-ai-explore --cwd <repo> --prompt-file <scratch-file>` returning <=2k tokens with path:line evidence; if already understood, proceed to decide or implement.", st.DiscoveryCalls, EvidenceBudgetMaxCalls))
 		st.BudgetWarned = true
 		changed = true
 	}
@@ -1374,22 +1415,20 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 		_ = saveSessionState(sessionID, st)
 	}
 
-	if !isAnyChild(in.CommonInput) {
-		cwd := resolveWorkingDir(in.CommonInput)
-		repoRoot := resolveTelemetryRepoRoot(cwd)
-		bindHookScope(repoRoot, sessionID)
-		_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
-			s.State = "working"
-			s.DiscoveryCalls = st.DiscoveryCalls
-			if sessionID != "" {
-				s.ConversationID = sessionID
-			}
-			if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
-				s.ActiveModel = strings.TrimSpace(in.ModelName)
-			}
-		})
-		_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
-	}
+	cwd := resolveWorkingDir(in.CommonInput)
+	repoRoot := resolveTelemetryRepoRoot(cwd)
+	bindHookScope(repoRoot, sessionID)
+	_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
+		s.State = "working"
+		s.DiscoveryCalls = st.DiscoveryCalls
+		if sessionID != "" {
+			s.ConversationID = sessionID
+		}
+		if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
+			s.ActiveModel = strings.TrimSpace(in.ModelName)
+		}
+	})
+	_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
 
 	if len(msgs) == 0 {
 		return InjectStepsOutput{}
@@ -1596,6 +1635,10 @@ func extractStringArg(args map[string]any, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func extractInvokeSubagentTypeName(args map[string]any) string {
+	return strings.ToLower(extractStringArg(args, "TypeName", "typeName", "type_name"))
 }
 
 func extractNativeAgentParams(args map[string]any) (role, model string) {

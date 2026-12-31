@@ -2316,12 +2316,36 @@ func TestHandleStopNonIdlePreservesWorkingAndRunningJobs(t *testing.T) {
 	}
 }
 
+func pinInheritProfileForRoles(t *testing.T, repo string, roles ...string) {
+	t.Helper()
+	pf, _, err := profiles.LoadProfiles()
+	if err != nil {
+		t.Fatalf("LoadProfiles: %v", err)
+	}
+	if pf.Profiles == nil {
+		pf.Profiles = map[string]map[string]profiles.RoleRouting{}
+	}
+	roleMap := make(map[string]profiles.RoleRouting, len(roles))
+	for _, role := range roles {
+		roleMap[role] = profiles.RoleRouting{Model: ""}
+	}
+	pf.Profiles["inherit-test"] = roleMap
+	pf.Active = "inherit-test"
+	if err := profiles.SaveProfiles(pf); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+	if err := profiles.SetRepoPin(repo, "inherit-test"); err != nil {
+		t.Fatalf("SetRepoPin: %v", err)
+	}
+}
+
 func TestInvokeSubagentTelemetryLifecycle(t *testing.T) {
 	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
 	clearChildEnv(t)
 
 	repo := initHookRepo(t)
+	pinInheritProfileForRoles(t, repo, "gentle-ai-worker")
 	conv := "conv-native-subagent"
 
 	// Seed a runner-launched running agent to confirm Stop preserves it.
@@ -2489,6 +2513,7 @@ func TestHooksPersistTranscriptAndSyncNativeSubagentUsage(t *testing.T) {
 	clearChildEnv(t)
 
 	repo := initHookRepo(t)
+	pinInheritProfileForRoles(t, repo, "gentle-ai-explore")
 	parentID := "aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee"
 	subID := "bbbb2222-cccc-dddd-eeee-ffffffffffff"
 	nowTS := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second).Format(time.RFC3339)
@@ -3378,6 +3403,7 @@ func TestPerSessionHookIsolationAndConcurrentStop(t *testing.T) {
 	clearChildEnv(t)
 
 	repo := initHookRepo(t)
+	pinInheritProfileForRoles(t, repo, "gentle-ai-explore")
 	convA := "conv-A-session-1111"
 	convB := "conv-B-session-2222"
 
@@ -3712,6 +3738,7 @@ func TestPostToolUseInvokeSubagentAttachesConversationPerSession(t *testing.T) {
 	clearChildEnv(t)
 
 	repo := initHookRepo(t)
+	pinInheritProfileForRoles(t, repo, "gentle-ai-explore")
 	convA := "conv-subattach-aaaa1111"
 	convB := "conv-subattach-bbbb2222"
 	subA := "aaaaaaaa-1111-4111-8111-111111111111"
@@ -3953,6 +3980,7 @@ func TestErroredInvokeSubagentDoesNotAttachUUID_RISK003(t *testing.T) {
 	clearChildEnv(t)
 
 	repo := initHookRepo(t)
+	pinInheritProfileForRoles(t, repo, "gentle-ai-explore")
 	conv := "conv-risk003-1111"
 	bogusUUID := "dddddddd-4444-4444-8444-444444444444"
 
@@ -5200,7 +5228,7 @@ func TestFullDelegationOrganicOverrideHints(t *testing.T) {
 
 	const wantSessionBase = "FULL DELEGATION MODE ACTIVE: parent MUST NOT edit repository files directly (only odd/tasks/*.md). Delegate every authorized edit to a bounded gentle-ai-worker with explicit Allowed edit surfaces."
 	const wantHint = "gentle-odd profile mode set organic --scope repo"
-	const wantDenyPrefix = `Gentle ODD full-delegation mode: parent cannot directly edit "src/app.go". Delegate to a bounded gentle-ai-worker with explicit Allowed edit surfaces (via gentle-odd agent run --role gentle-ai-worker --surface ... or invoke_subagent).`
+	const wantDenyPrefix = `Gentle ODD full-delegation mode: parent cannot directly edit "src/app.go". Delegate to a bounded gentle-ai-worker with explicit Allowed edit surfaces (via gentle-odd agent run --role gentle-ai-worker --surface ...).`
 	const wantSwitchReminder = "For small single-file or creative repos without automated tests, ask the user before switching to repo-scoped organic mode."
 
 	// (a) HandleSessionStart in a git repo under profile-scoped full-delegation includes the repo-scoped organic override hint.
@@ -5282,5 +5310,339 @@ func TestFullDelegationOrganicOverrideHints(t *testing.T) {
 	}
 	if strings.Contains(denyRepo.Reason, "profile mode set") || strings.Contains(denyRepo.Reason, "ask the user") || strings.Contains(denyRepo.Reason, "without automated tests") {
 		t.Errorf("repo denial must NOT include switch reminder when Source==repo; got: %s", denyRepo.Reason)
+	}
+}
+
+func TestManagedInvokeSubagentGuard_S2(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	pf := profiles.DefaultProfiles()
+	pf.Active = "custom"
+	pf.Profiles["custom"] = map[string]profiles.RoleRouting{
+		"gentle-ai-explore": {Model: "gemini-4-carbon-low", Effort: "low"},
+		"gentle-ai-worker":  {Model: "gemini-4-neon-high", Effort: "high"},
+		"gentle-ai-verify":  {Model: "claude-sonnet-5-5-high", Effort: "high"},
+		"review-risk":       {Model: "claude-opus-5-5-medium", Effort: "medium"},
+		"jd-judge-a":        {Model: "gemini-4-neon-high", Effort: ""},
+		"jd-fix-agent":      {Model: "claude-sonnet-5-5-high", Effort: "high"},
+		// Explicit (inherit) entry for review-readability
+		"review-readability": {Model: ""},
+	}
+	if err := profiles.SaveProfiles(pf); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Managed roles with configured models are DENIED for parent coordinator,
+	// with exact replacement command, active profile/model(/effort), and zero native-agent telemetry.
+	deniedCases := []struct {
+		name       string
+		typeKey    string
+		typeVal    string
+		wantRole   string
+		wantModel  string
+		wantEffort string
+		wantWriter bool
+	}{
+		{name: "explore_exact", typeKey: "TypeName", typeVal: "gentle-ai-explore", wantRole: "gentle-ai-explore", wantModel: "gemini-4-carbon-low", wantEffort: "low"},
+		{name: "explore_trimmed_ci", typeKey: "typeName", typeVal: " Gentle-AI-Explore ", wantRole: "gentle-ai-explore", wantModel: "gemini-4-carbon-low", wantEffort: "low"},
+		{name: "worker", typeKey: "TypeName", typeVal: "gentle-ai-worker", wantRole: "gentle-ai-worker", wantModel: "gemini-4-neon-high", wantEffort: "high", wantWriter: true},
+		{name: "verify", typeKey: "type_name", typeVal: "gentle-ai-verify", wantRole: "gentle-ai-verify", wantModel: "claude-sonnet-5-5-high", wantEffort: "high"},
+		{name: "review_risk", typeKey: "TypeName", typeVal: "review-risk", wantRole: "review-risk", wantModel: "claude-opus-5-5-medium", wantEffort: "medium"},
+		{name: "jd_judge_a_no_effort", typeKey: "TypeName", typeVal: "jd-judge-a", wantRole: "jd-judge-a", wantModel: "gemini-4-neon-high", wantEffort: ""},
+		{name: "jd_fix_agent", typeKey: "TypeName", typeVal: "jd-fix-agent", wantRole: "jd-fix-agent", wantModel: "claude-sonnet-5-5-high", wantEffort: "high", wantWriter: true},
+	}
+
+	for _, tc := range deniedCases {
+		t.Run("deny_"+tc.name, func(t *testing.T) {
+			conv := "conv-s2-deny-" + tc.name
+			out := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+				ToolCall: ToolCallPayload{
+					Name: "invoke_subagent",
+					Args: map[string]any{tc.typeKey: tc.typeVal, "Role": "Friendly Title"},
+				},
+			})
+			if out.Decision != "deny" {
+				t.Fatalf("expected deny for %s=%q, got %+v", tc.typeKey, tc.typeVal, out)
+			}
+			for _, want := range []string{
+				tc.wantRole,
+				"custom",
+				tc.wantModel,
+				"gentle-odd agent run --role " + tc.wantRole,
+				"--cwd <repo>",
+				"--prompt-file <scratch-file>",
+			} {
+				if !strings.Contains(out.Reason, want) {
+					t.Errorf("denial reason missing %q; got: %s", want, out.Reason)
+				}
+			}
+			if tc.wantEffort != "" && !strings.Contains(out.Reason, tc.wantEffort) {
+				t.Errorf("denial reason missing effort %q; got: %s", tc.wantEffort, out.Reason)
+			}
+			if tc.wantWriter {
+				if !strings.Contains(out.Reason, "--surface <glob>") {
+					t.Errorf("writer denial reason missing --surface <glob>; got: %s", out.Reason)
+				}
+			} else {
+				if strings.Contains(out.Reason, "--surface") {
+					t.Errorf("non-writer denial reason must not require --surface; got: %s", out.Reason)
+				}
+				if !strings.Contains(out.Reason, "gentle-odd agent run-parallel --spec <tasks.json>") {
+					t.Errorf("non-writer denial reason missing run-parallel hint; got: %s", out.Reason)
+				}
+			}
+
+			// Verify NO native-agent telemetry entry was recorded on denied invoke_subagent.
+			st, err := telemetry.LoadSessionState(repo, conv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(st.Agents) != 0 {
+				t.Fatalf("denied invoke_subagent recorded native agent telemetry: %+v", st.Agents)
+			}
+		})
+	}
+
+	// 2. Managed role with explicit empty Model ("inherit") is ALLOWED.
+	t.Run("allow_inherit_model", func(t *testing.T) {
+		conv := "conv-s2-allow-inherit"
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: conv},
+			ToolCall: ToolCallPayload{
+				Name: "invoke_subagent",
+				Args: map[string]any{"TypeName": "review-readability", "Role": "Readability Reviewer"},
+			},
+		})
+		if out.Decision != "allow" {
+			t.Fatalf("expected allow for inherit role review-readability, got %+v", out)
+		}
+		st, err := telemetry.LoadSessionState(repo, conv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.Agents) != 1 || st.Agents[0].Role != "review-readability" {
+			t.Fatalf("expected native agent telemetry for allowed inherit role, got %+v", st.Agents)
+		}
+	})
+
+	// 3. Unmanaged native roles (research, image-generator, self) and free-form Role titles are ALLOWED.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "research", args: map[string]any{"TypeName": "research", "Role": "Codebase Researcher"}},
+		{name: "image_generator", args: map[string]any{"TypeName": "image-generator", "Role": "Hero Artist"}},
+		{name: "self", args: map[string]any{"TypeName": "self", "Role": "Helper"}},
+		{name: "research_with_managed_role_title", args: map[string]any{"TypeName": "research", "Role": "gentle-ai-explore helper"}},
+		{name: "missing_typename_with_managed_role_title", args: map[string]any{"Role": "gentle-ai-worker"}},
+	} {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			out := HandlePreToolUse(PreToolUseInput{
+				CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-s2-allow-" + tc.name},
+				ToolCall:    ToolCallPayload{Name: "invoke_subagent", Args: tc.args},
+			})
+			if out.Decision != "allow" {
+				t.Fatalf("expected allow for %s (%v), got %+v", tc.name, tc.args, out)
+			}
+		})
+	}
+
+	// 4. Child (headless & native) invoke_subagent of managed role still gets child nested-subagent denial FIRST.
+	const wantChildReason = "Gentle ODD child safety: child agents cannot invoke nested subagents."
+	t.Run("child_headless_precedence", func(t *testing.T) {
+		t.Setenv(runner.EnvChild, "1")
+		t.Setenv(runner.EnvRole, "gentle-ai-worker")
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo},
+			ToolCall: ToolCallPayload{
+				Name: "invoke_subagent",
+				Args: map[string]any{"TypeName": "gentle-ai-explore"},
+			},
+		})
+		if out.Decision != "deny" || out.Reason != wantChildReason {
+			t.Fatalf("headless child got %+v, want deny with %q", out, wantChildReason)
+		}
+	})
+
+	clearChildEnv(t)
+	childTranscript := filepath.Join(t.TempDir(), "native-child-s2.jsonl")
+	childLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=parent-1 content=Explore\n"}` + "\n"
+	if err := os.WriteFile(childTranscript, []byte(childLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("child_native_precedence", func(t *testing.T) {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, TranscriptPath: childTranscript},
+			ToolCall: ToolCallPayload{
+				Name: "invoke_subagent",
+				Args: map[string]any{"TypeName": "gentle-ai-worker"},
+			},
+		})
+		if out.Decision != "deny" || out.Reason != wantChildReason {
+			t.Fatalf("native child got %+v, want deny with %q", out, wantChildReason)
+		}
+	})
+}
+
+func TestNativeChildSessionStartAndPreInvocationHardening_S3(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	if err := profiles.RunCLI([]string{"mode", "set", profiles.ModeFullDelegation, "--scope", "repo", "--cwd", repo}); err != nil {
+		t.Fatal(err)
+	}
+
+	parentConv := "conv-s3-parent"
+	childConv := "conv-s3-child"
+
+	// Seed parent session state and telemetry.
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: parentConv})
+
+	// 1. Native child detected via ANTIGRAVITY_ROOT_CONVERSATION_ID != ConversationID
+	t.Run("session_start_root_env_child", func(t *testing.T) {
+		t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", parentConv)
+		out := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: childConv})
+		if len(out.InjectSteps) != 1 || out.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("expected 1 bounded native-child SystemMessage, got %+v", out)
+		}
+		msg := out.InjectSteps[0].SystemMessage.SystemMessage
+		if !strings.Contains(msg, "Gentle ODD bounded native child active | depth=1. You are NOT the coordinator. NEVER run gentle-odd CLI commands or spawn nested subagents.") {
+			t.Errorf("missing bounded native-child header: %s", msg)
+		}
+		for _, forbid := range []string{"FULL DELEGATION MODE ACTIVE", "Orchestrator mode:", "Engram:", "Allowed edit surfaces"} {
+			if strings.Contains(msg, forbid) {
+				t.Errorf("native child SessionStart must not contain %q; got: %s", forbid, msg)
+			}
+		}
+		if _, err := os.Stat(telemetry.SessionStatePath(repo, childConv)); !os.IsNotExist(err) {
+			t.Fatalf("native child SessionStart created telemetry file %s", telemetry.SessionStatePath(repo, childConv))
+		}
+	})
+
+	// 2. Native child detected via transcript [Message] sender=... with Allowed edit surfaces
+	t.Run("session_start_transcript_child_with_surfaces", func(t *testing.T) {
+		clearChildEnv(t)
+		tp := filepath.Join(t.TempDir(), "native-surfaces.jsonl")
+		lines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+			`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=parent-1 content=Do T1\n\n## Allowed edit surfaces\n- src/auth/**\n- src/auth_test.go\n"}` + "\n"
+		if err := os.WriteFile(tp, []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		txConv := "conv-s3-tx-child"
+		out := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: txConv, TranscriptPath: tp})
+		if len(out.InjectSteps) != 1 || out.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("expected 1 bounded native-child SystemMessage, got %+v", out)
+		}
+		msg := out.InjectSteps[0].SystemMessage.SystemMessage
+		if !strings.Contains(msg, "Gentle ODD bounded native child active | depth=1.") {
+			t.Errorf("missing bounded native-child header: %s", msg)
+		}
+		if !strings.Contains(msg, `Allowed edit surfaces (enforced at runtime): ["src/auth/**","src/auth_test.go"]`) {
+			t.Errorf("missing JSON Allowed edit surfaces line; got: %s", msg)
+		}
+		for _, forbid := range []string{"FULL DELEGATION MODE ACTIVE", "Orchestrator mode:", "Engram:"} {
+			if strings.Contains(msg, forbid) {
+				t.Errorf("native child SessionStart must not contain %q; got: %s", forbid, msg)
+			}
+		}
+		if _, err := os.Stat(telemetry.SessionStatePath(repo, txConv)); !os.IsNotExist(err) {
+			t.Fatalf("transcript native child SessionStart created telemetry file %s", telemetry.SessionStatePath(repo, txConv))
+		}
+	})
+
+	// 3. HandlePreInvocation for native child returns empty InjectSteps even when
+	// pending notices exist and DiscoveryCalls > EvidenceBudgetMaxCalls, and does not mutate telemetry.
+	t.Run("pre_invocation_native_child_empty", func(t *testing.T) {
+		clearChildEnv(t)
+		nativeConv := "conv-s3-preinv-child"
+		st := loadSessionState(nativeConv)
+		st.DiscoveryCalls = EvidenceBudgetMaxCalls + 2
+		st.PendingNotices = []string{"stale parent notice"}
+		if err := saveSessionState(nativeConv, st); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", parentConv)
+		out := HandlePreInvocation(PreInvocationInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: nativeConv, LastUserInput: "work"},
+		})
+		if len(out.InjectSteps) != 0 {
+			t.Fatalf("expected empty InjectSteps for native child PreInvocation, got %+v", out)
+		}
+		if _, err := os.Stat(telemetry.SessionStatePath(repo, nativeConv)); !os.IsNotExist(err) {
+			t.Fatalf("native child PreInvocation created telemetry file %s", telemetry.SessionStatePath(repo, nativeConv))
+		}
+		after := loadSessionState(nativeConv)
+		if len(after.PendingNotices) != 1 || after.BudgetWarned {
+			t.Fatalf("native child PreInvocation mutated session notices/budget state: %+v", after)
+		}
+	})
+}
+
+func TestHeadlessExploreCodegraphGuidanceAndEvidenceBudgetCLI_S1_S4(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo, ".codegraph"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		wantExplore = `CODEGRAPH: .codegraph/ index detected. MCP codegraph_explore is unavailable in headless mode (auto-denied), so use read-only shell CLI 'codegraph explore "<query>"' (single command, no pipes/chaining) alongside read_file; NEVER call MCP codegraph_explore or mutating codegraph subcommands (index/init/sync/uninit/unlock).`
+		wantOther   = "CODEGRAPH: .codegraph/ index detected, but codegraph_explore is unavailable in headless mode (auto-denied). Inspect files directly with read_file; NEVER call codegraph_explore or run codegraph index."
+	)
+
+	// 1. Headless gentle-ai-explore with .codegraph/ gets CLI codegraph explore guidance.
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-explore")
+	expOut := HandleSessionStart(CommonInput{Cwd: repo})
+	if len(expOut.InjectSteps) != 1 || expOut.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("unexpected explore SessionStart output: %+v", expOut)
+	}
+	if !strings.Contains(expOut.InjectSteps[0].SystemMessage.SystemMessage, wantExplore) {
+		t.Errorf("explore SessionStart missing expected CODEGRAPH CLI guidance:\ngot:  %s\nwant: %s", expOut.InjectSteps[0].SystemMessage.SystemMessage, wantExplore)
+	}
+
+	// 2. Headless gentle-ai-worker (and other non-explore roles) preserve exact existing notice.
+	for _, role := range []string{"gentle-ai-worker", "gentle-ai-verify", "review-risk"} {
+		t.Setenv(runner.EnvRole, role)
+		out := HandleSessionStart(CommonInput{Cwd: repo})
+		if len(out.InjectSteps) != 1 || out.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("unexpected %s SessionStart output: %+v", role, out)
+		}
+		if !strings.Contains(out.InjectSteps[0].SystemMessage.SystemMessage, wantOther) {
+			t.Errorf("%s SessionStart changed CODEGRAPH line:\ngot:  %s\nwant: %s", role, out.InjectSteps[0].SystemMessage.SystemMessage, wantOther)
+		}
+	}
+
+	// 3. Parent evidence-budget notice includes exact gentle-odd agent run --role gentle-ai-explore command.
+	clearChildEnv(t)
+	conv := "conv-s1-budget-cli"
+	for i := 0; i < EvidenceBudgetMaxCalls+1; i++ {
+		_ = HandlePostToolUse(PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: conv, Cwd: repo, LastUserInput: "map codebase"},
+			ToolCall:    ToolCallPayload{Name: "read_file"},
+		})
+	}
+	pre := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{ConversationID: conv, Cwd: repo, LastUserInput: "map codebase"}})
+	if len(pre.InjectSteps) != 1 || pre.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected evidence-budget notice, got %+v", pre)
+	}
+	budgetMsg := pre.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(budgetMsg, "gentle-odd agent run --role gentle-ai-explore --cwd <repo> --prompt-file <scratch-file>") {
+		t.Errorf("evidence-budget notice missing CLI explore command; got: %s", budgetMsg)
 	}
 }
