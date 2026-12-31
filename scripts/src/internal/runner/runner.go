@@ -242,23 +242,7 @@ func currentDepth() int {
 	return 0
 }
 
-var childHeadlessSettingsJSON = func() string {
-	// Strictly matched to the child run_command allowlist in guard/destructive.go
-	// (pureReadOnlyChildCmds + checked dev/test/inspection heads).
-	tools := []string{
-		// Pure read-only (guard.pureReadOnlyChildCmds)
-		"ls", "pwd", "which", "type", "wc", "head", "tail", "cat", "nl",
-		"grep", "egrep", "fgrep", "diff", "cmp", "comm", "cut", "tr",
-		"basename", "dirname", "realpath", "readlink", "echo", "true", "false",
-		"uname", "id", "whoami", "date", "printenv", "shasum", "sha256sum",
-		"md5", "md5sum", "cksum",
-		// Checked dev/test/inspection heads (guard.checkChildCallExpr)
-		"rg", "sort", "find", "sed", "codesign", "git", "go", "node",
-		"npm", "pnpm", "yarn", "bun", "cargo", "pytest", "jest", "vitest",
-		"mocha", "rspec", "phpunit", "tsc", "agy",
-		// Writer-only surface-bounded asset commands (guard.checkChildCallExpr; denied for gentle-ai-verify and read-only roles)
-		"mkdir", "cp",
-	}
+func marshalHeadlessSettingsJSON(tools []string) string {
 	allow := make([]string, len(tools))
 	for i, tool := range tools {
 		allow[i] = "command(" + tool + ")"
@@ -274,7 +258,26 @@ var childHeadlessSettingsJSON = func() string {
 		return ""
 	}
 	return string(b)
-}()
+}
+
+var (
+	// Strictly matched to the child run_command allowlist in guard/destructive.go
+	// (pureReadOnlyChildCmds + checked dev/test/inspection heads).
+	baseChildHeadlessTools = []string{
+		// Pure read-only (guard.pureReadOnlyChildCmds)
+		"ls", "pwd", "which", "type", "wc", "head", "tail", "cat", "nl",
+		"grep", "egrep", "fgrep", "diff", "cmp", "comm", "cut", "tr",
+		"basename", "dirname", "realpath", "readlink", "echo", "true", "false",
+		"uname", "id", "whoami", "date", "printenv", "shasum", "sha256sum",
+		"md5", "md5sum", "cksum",
+		// Checked dev/test/inspection heads (guard.checkChildCallExpr)
+		"rg", "sort", "find", "sed", "codesign", "git", "go", "node",
+		"npm", "pnpm", "yarn", "bun", "cargo", "pytest", "jest", "vitest",
+		"mocha", "rspec", "phpunit", "tsc", "agy",
+	}
+	verifierHeadlessSettingsJSON = marshalHeadlessSettingsJSON(baseChildHeadlessTools)
+	writerHeadlessSettingsJSON   = marshalHeadlessSettingsJSON(append(append([]string(nil), baseChildHeadlessTools...), "mkdir", "cp"))
+)
 
 const exploreCodegraphHeadlessSettingsJSON = `{"permissions":{"allow":["command(codegraph)"]}}`
 
@@ -299,8 +302,11 @@ func hasCodegraphDir(cwd string) bool {
 // `Allowed edit surfaces`, read-only repo protection on `gentle-ai-verify`,
 // destructive command blocking, and forbidding `git commit` / `git push`).
 func ChildHeadlessSettingsJSON(role string) string {
-	if WriterRoles[role] || role == "gentle-ai-verify" {
-		return childHeadlessSettingsJSON
+	if WriterRoles[role] {
+		return writerHeadlessSettingsJSON
+	}
+	if role == "gentle-ai-verify" {
+		return verifierHeadlessSettingsJSON
 	}
 	return ""
 }
@@ -1208,6 +1214,8 @@ func prepareVerifierScratch(ctx context.Context, origCwd string, spec TaskSpec) 
 	return scratchDir, top, cleanup, nil
 }
 
+var afterRetryAttemptUsageHook func()
+
 // RunTask executes a single bounded child agent with fallback chain support.
 func RunTask(ctx context.Context, spec TaskSpec) (RunResult, error) {
 	return runTask(ctx, spec, false)
@@ -1392,20 +1400,25 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		_ = telemetry.BindScope(scopeID, telemetryRoot, envSessionID)
 	}
 	agentRunID, _ := telemetry.StartAgentForSession(telemetryRoot, sessionID, spec.Role, resolved.Model, resolved.Effort)
-	recordRetryAttemptUsage := func(model, rawOutput string) {
+	var lastAttemptUsageRecorded bool
+	recordRetryAttemptUsage := func(model, rawOutput string) bool {
 		u, ok := telemetry.ParseAgyUsageJSON([]byte(rawOutput))
 		if !ok {
-			return
+			return false
 		}
 		if u.InputTokens > 0 || u.OutputTokens > 0 || u.ThinkingTokens > 0 || u.CacheReadTokens > 0 || u.TotalTokens > 0 {
 			_ = telemetry.RecordModelUsageForSession(telemetryRoot, sessionID, model, u)
+			return true
 		}
+		return false
 	}
 	finishTelemetry := func(res RunResult, rawOutput string, runErr error) {
-		usage, hasUsage := telemetry.ParseAgyUsageJSON([]byte(rawOutput))
 		var usagePtr *telemetry.TokenUsage
-		if hasUsage {
-			usagePtr = &usage
+		if !lastAttemptUsageRecorded {
+			usage, hasUsage := telemetry.ParseAgyUsageJSON([]byte(rawOutput))
+			if hasUsage {
+				usagePtr = &usage
+			}
 		}
 		status := "done"
 		if runErr != nil || res.ExitCode != 0 {
@@ -1436,6 +1449,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			finishTelemetry(lastResult, lastRawOutput, ctxErr)
 			return lastResult, ctxErr
 		}
+		lastAttemptUsageRecorded = false
 		attempted = append(attempted, model)
 		specForArgs := spec
 		if strings.TrimSpace(specForArgs.Cwd) == "" || cmdCwd != "" {
@@ -1459,6 +1473,13 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 				_ = telemetry.SetAgentPIDForSession(telemetryRoot, sessionID, agentRunID, cmd.Process.Pid)
 			}
 			runErr = cmd.Wait()
+			// Replace the reaped child PID with the live runner PID before any inter-attempt
+			// telemetry write so Prune -> reconcileDeadAgents does not prematurely mark a
+			// retrying agent as "error". (telemetry.SetAgentPIDForSession rejects pid <= 0,
+			// and os.Getpid() also lets reconciliation detect a SIGKILLed runner between attempts.)
+			if cmd.Process != nil && agentRunID != "" {
+				_ = telemetry.SetAgentPIDForSession(telemetryRoot, sessionID, agentRunID, os.Getpid())
+			}
 		}
 		elapsed := time.Since(start).Milliseconds()
 		cancel()
@@ -1491,7 +1512,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			ScratchDir:     scratchDir,
 		}
 		parsed := parseAgyOutput(rawOutput)
-		cleanupChildConversation(spec, parsed)
+		cleanupChildConversationWithProtected(spec, parsed, sessionID)
 		if len(parsed.DeniedActions) > 0 {
 			res.DeniedActions = parsed.DeniedActions
 		}
@@ -1514,7 +1535,11 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 					if isQuotaCooldownError(rawOutput, res.Stderr) {
 						quotaFailedModels = append(quotaFailedModels, model)
 					}
-					recordRetryAttemptUsage(model, rawOutput)
+					lastAttemptUsageRecorded = recordRetryAttemptUsage(model, rawOutput)
+					lastRawOutput = ""
+					if afterRetryAttemptUsageHook != nil {
+						afterRetryAttemptUsageHook()
+					}
 					continue
 				}
 				finishTelemetry(res, rawOutput, failErr)
@@ -1532,7 +1557,11 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			if isQuotaCooldownError(res.Stderr, rawOutput, errMsg) {
 				quotaFailedModels = append(quotaFailedModels, model)
 			}
-			recordRetryAttemptUsage(model, rawOutput)
+			lastAttemptUsageRecorded = recordRetryAttemptUsage(model, rawOutput)
+			lastRawOutput = ""
+			if afterRetryAttemptUsageHook != nil {
+				afterRetryAttemptUsageHook()
+			}
 			continue
 		}
 		finishTelemetry(res, rawOutput, runErr)
@@ -1572,6 +1601,10 @@ func isSafeConversationID(convID string) bool {
 }
 
 func cleanupChildConversation(spec TaskSpec, parsed agyOutputEnvelope) {
+	cleanupChildConversationWithProtected(spec, parsed)
+}
+
+func cleanupChildConversationWithProtected(spec TaskSpec, parsed agyOutputEnvelope, protectedConvIDs ...string) {
 	if spec.KeepSession || strings.TrimSpace(os.Getenv(EnvKeepChildSessions)) == "1" {
 		return
 	}
@@ -1584,6 +1617,11 @@ func cleanupChildConversation(spec TaskSpec, parsed agyOutputEnvelope) {
 	}
 	if rootID := strings.TrimSpace(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID")); rootID != "" && convID == rootID {
 		return
+	}
+	for _, protected := range protectedConvIDs {
+		if id := strings.TrimSpace(protected); id != "" && convID == id {
+			return
+		}
 	}
 	cleanCtx, cancel := context.WithTimeout(context.Background(), childSessionCleanupTimeout)
 	defer cancel()

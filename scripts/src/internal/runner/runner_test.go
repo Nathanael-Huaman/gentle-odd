@@ -751,7 +751,7 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 		}
 	}
 
-	expectedTools := []string{
+	baseTools := []string{
 		// Pure read-only (guard.pureReadOnlyChildCmds)
 		"ls", "pwd", "which", "type", "wc", "head", "tail", "cat", "nl",
 		"grep", "egrep", "fgrep", "diff", "cmp", "comm", "cut", "tr",
@@ -762,9 +762,8 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 		"rg", "sort", "find", "sed", "codesign", "git", "go", "node",
 		"npm", "pnpm", "yarn", "bun", "cargo", "pytest", "jest", "vitest",
 		"mocha", "rspec", "phpunit", "tsc", "agy",
-		// Writer-only surface-bounded asset commands (guard.checkChildCallExpr)
-		"mkdir", "cp",
 	}
+	writerTools := append(append([]string(nil), baseTools...), "mkdir", "cp")
 
 	deniedOrRemoved := []string{
 		"sh", "bash", "env", "timeout", "gentle-odd", "gentle-ai",
@@ -811,6 +810,10 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 			t.Fatalf("ChildHeadlessSettingsJSON(%q) invalid JSON: %v\n%s", role, err, raw)
 		}
+		expectedTools := baseTools
+		if WriterRoles[role] {
+			expectedTools = writerTools
+		}
 		if len(parsed.Permissions.Allow) != len(expectedTools) {
 			t.Errorf("role %s allow list length = %d, want %d: %v", role, len(parsed.Permissions.Allow), len(expectedTools), parsed.Permissions.Allow)
 		}
@@ -822,6 +825,13 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 			want := "command(" + tool + ")"
 			if !allowSet[want] {
 				t.Errorf("role %s missing %q in allow list", role, want)
+			}
+		}
+		if role == "gentle-ai-verify" {
+			for _, forbidden := range []string{"command(mkdir)", "command(cp)"} {
+				if allowSet[forbidden] {
+					t.Errorf("role %s must NOT include writer-only %q in allow list", role, forbidden)
+				}
 			}
 		}
 		for _, denied := range deniedOrRemoved {
@@ -838,10 +848,10 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 			if head == "true" || head == "false" || head == "pwd" || head == "ls" {
 				cmd = head
 			}
-			reason, blocked := guard.CheckChildShellMutationForRole(cmd, guardRepo, false, []string{"src/**"}, "gentle-ai-worker", guardRepo)
+			reason, blocked := guard.CheckChildShellMutationForRole(cmd, guardRepo, false, []string{"src/**"}, role, guardRepo)
 			if blocked {
 				if strings.Contains(reason, "blocked disallowed shell/wrapper") || strings.Contains(reason, "is not in the child run_command allowlist") {
-					t.Errorf("entry %q blocked as disallowed/unallowlisted head by guard (%q): %s", entry, cmd, reason)
+					t.Errorf("role %s entry %q blocked as disallowed/unallowlisted head by guard (%q): %s", role, entry, cmd, reason)
 				}
 			}
 
@@ -849,8 +859,8 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 			if override, ok := validCmdOverride[head]; ok {
 				validCmd = override
 			}
-			if reason, blocked := guard.CheckChildShellMutationForRole(validCmd, guardRepo, false, []string{"src/**"}, "gentle-ai-worker", guardRepo); blocked {
-				t.Errorf("valid command %q for entry %q unexpectedly blocked by guard: %s", validCmd, entry, reason)
+			if reason, blocked := guard.CheckChildShellMutationForRole(validCmd, guardRepo, false, []string{"src/**"}, role, guardRepo); blocked {
+				t.Errorf("role %s valid command %q for entry %q unexpectedly blocked by guard: %s", role, validCmd, entry, reason)
 			}
 		}
 	}
@@ -6221,6 +6231,231 @@ printf '{"status":"SUCCESS","response":"ok","usage":{"input_tokens":100,"output_
 			t.Fatalf("expected successful fallback model entry, got %+v", m)
 		}
 	})
+}
+
+func TestRunnerFallbackRetryCancelledBeforeNextAttemptNoDoubleCount(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+
+	sessionID := "conv-retry-cancel-nodbl"
+	t.Setenv(telemetry.EnvAntigravityConversationID, sessionID)
+
+	stubDir := t.TempDir()
+	callsFile := filepath.Join(stubDir, "calls.txt")
+	stub := filepath.Join(stubDir, "agy-retry-cancel.sh")
+	script := `#!/bin/sh
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '%s\n' "$MODEL" >> "` + callsFile + `"
+printf '{"status":"ERROR","response":"","usage":{"input_tokens":111,"output_tokens":22,"thinking_tokens":5,"cache_read_tokens":10,"total_tokens":148}}\n'
+echo "429 resource_exhausted quota exceeded" >&2
+exit 1
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	afterRetryAttemptUsageHook = func() {
+		cancel()
+	}
+	t.Cleanup(func() {
+		afterRetryAttemptUsageHook = nil
+	})
+
+	_, err := RunTask(ctx, TaskSpec{
+		ID:     "exp-retry-cancel",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Prompt: "scan",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	callsBytes, rErr := os.ReadFile(callsFile)
+	if rErr != nil {
+		t.Fatal(rErr)
+	}
+	if calls := strings.Fields(string(callsBytes)); len(calls) != 1 || calls[0] != "gemini-4-carbon-low" {
+		t.Fatalf("expected only attempt 1 before cancellation, got calls=%v", calls)
+	}
+
+	st, err := telemetry.LoadSessionState(dir, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].Status != "failed" || st.Agents[0].EndedAt == nil {
+		t.Fatalf("expected 1 failed agent entry with EndedAt set, got %+v", st.Agents)
+	}
+	m := st.Models["gemini-4-carbon-low"]
+	if m.Runs != 1 {
+		t.Errorf("model Runs = %d, want 1 (must not double count on cancel before fallback)", m.Runs)
+	}
+	if m.Usage.InputTokens != 111 || m.Usage.OutputTokens != 22 || m.Usage.ThinkingTokens != 5 || m.Usage.CacheReadTokens != 10 || m.Usage.TotalTokens != 148 {
+		t.Errorf("model Usage = %+v, want exact single-attempt {Input:111 Output:22 Thinking:5 CacheRead:10 Total:148}", m.Usage)
+	}
+}
+
+func TestRunnerFallbackRetryKeepsAgentRunningNotDeadPIDError(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+
+	sessionID := "conv-retry-live-agent"
+	t.Setenv(telemetry.EnvAntigravityConversationID, sessionID)
+
+	stubDir := t.TempDir()
+	attempt2Started := filepath.Join(stubDir, "attempt2-started")
+	releaseFile := filepath.Join(stubDir, "release")
+	stub := filepath.Join(stubDir, "agy-retry-live.sh")
+	script := `#!/bin/sh
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+if [ "$MODEL" = "gemini-4-carbon-low" ]; then
+  printf '{"status":"ERROR","response":"","usage":{"input_tokens":50,"output_tokens":10,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":60}}\n'
+  echo "429 quota exceeded" >&2
+  exit 1
+fi
+touch "` + attempt2Started + `"
+i=0
+while [ ! -f "` + releaseFile + `" ] && [ $i -lt 200 ]; do
+  sleep 0.02
+  i=$((i + 1))
+done
+printf '{"status":"SUCCESS","response":"ok-fallback","usage":{"input_tokens":200,"output_tokens":40,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":240}}\n'
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := RunTask(context.Background(), TaskSpec{
+			ID:     "exp-retry-live",
+			Role:   "gentle-ai-explore",
+			Cwd:    dir,
+			Prompt: "scan",
+		})
+		doneCh <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(attempt2Started); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(attempt2Started); err != nil {
+		t.Fatalf("attempt 2 never started: %v", err)
+	}
+
+	stMid, err := telemetry.LoadSessionState(dir, sessionID)
+	_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+	if err != nil {
+		t.Fatalf("LoadSessionState during attempt 2 failed: %v", err)
+	}
+	if runErr := <-doneCh; runErr != nil {
+		t.Fatalf("RunTask failed: %v", runErr)
+	}
+	if len(stMid.Agents) != 1 {
+		t.Fatalf("expected 1 agent entry during attempt 2, got %+v", stMid.Agents)
+	}
+	if stMid.Agents[0].Status != "running" {
+		t.Errorf("agent Status during attempt 2 = %q, want %q", stMid.Agents[0].Status, "running")
+	}
+	if stMid.Agents[0].EndedAt != nil {
+		t.Errorf("agent EndedAt during attempt 2 = %v, want nil", stMid.Agents[0].EndedAt)
+	}
+}
+
+func TestCleanupChildConversationProtectsScopeResolvedParent(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+	t.Setenv(EnvKeepChildSessions, "")
+
+	const parentConvID = "conv-scope-parent-12345"
+	const scopeID = "scope-protect-parent-1"
+	if err := telemetry.InitScope(scopeID, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := telemetry.BindScope(scopeID, dir, parentConvID); err != nil {
+		t.Fatal(err)
+	}
+	// ANTIGRAVITY_CONVERSATION_ID and ANTIGRAVITY_ROOT_CONVERSATION_ID stay unset.
+	t.Setenv(telemetry.EnvSessionScope, scopeID)
+
+	stubDir := t.TempDir()
+	rootDir := filepath.Join(stubDir, "antigravity-cli")
+	brainDir := filepath.Join(rootDir, "brain")
+	convDir := filepath.Join(rootDir, "conversations")
+	parentBrain := filepath.Join(brainDir, parentConvID)
+	if err := os.MkdirAll(parentBrain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	parentNote := filepath.Join(parentBrain, "note.txt")
+	if err := os.WriteFile(parentNote, []byte("keep-parent"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parentDB := filepath.Join(convDir, parentConvID+".db")
+	if err := os.WriteFile(parentDB, []byte("parent-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_BRAIN_DIR", brainDir)
+	t.Setenv(EnvConversationsDir, convDir)
+
+	cleanedFile := filepath.Join(stubDir, "cleaned.txt")
+	stub := filepath.Join(stubDir, "agy-scope-protect.sh")
+	script := `#!/bin/sh
+if [ "$1" = "conversations" ] && [ "$2" = "clean" ] && [ "$3" = "-y" ]; then
+  printf '%s\n' "$4" >> "` + cleanedFile + `"
+  rm -f "` + convDir + `/$4.db" "` + convDir + `/$4.pb"
+  exit 0
+fi
+printf '{"conversation_id":"` + parentConvID + `","status":"SUCCESS","response":"ok"}\n'
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	if _, err := RunTask(context.Background(), TaskSpec{
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Prompt: "scan",
+	}); err != nil {
+		t.Fatalf("RunTask failed: %v", err)
+	}
+
+	if b, err := os.ReadFile(cleanedFile); err == nil && strings.TrimSpace(string(b)) != "" {
+		t.Errorf("agy conversations clean must NOT be invoked for scope-resolved parent %q, got cleaned=%q", parentConvID, string(b))
+	}
+	if _, err := os.Lstat(parentDB); err != nil {
+		t.Errorf("scope-resolved parent DB (%s) was deleted or missing: %v", parentDB, err)
+	}
+	if _, err := os.Lstat(parentNote); err != nil {
+		t.Errorf("scope-resolved parent brain note (%s) was deleted or missing: %v", parentNote, err)
+	}
 }
 
 
