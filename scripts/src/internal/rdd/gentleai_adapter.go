@@ -2542,6 +2542,7 @@ func gentleAIAcknowledge(bin, cwd, lineageID string) (*Receipt, error) {
 	if err != nil {
 		return nil, err
 	}
+	updated.StaleHeadWarning = staleHeadWarningForReceipt(cwd, updated)
 	return updated, nil
 }
 

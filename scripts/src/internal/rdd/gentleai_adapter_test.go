@@ -2511,3 +2511,138 @@ esac
 		}
 	}
 }
+
+func TestGentleAIAcknowledgeStaleHeadWarning(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	ResetProbeCache()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+	headCmd1 := exec.Command("git", "rev-parse", "HEAD")
+	headCmd1.Dir = repo
+	head1Bytes, err := headCmd1.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head1 := strings.TrimSpace(string(head1Bytes))
+
+	binDir := t.TempDir()
+	mockBin := filepath.Join(binDir, "gentle-ai")
+	script := `#!/bin/sh
+set -eu
+verb="${2:-}"
+case "$verb" in
+  capabilities)
+    printf '%s\n' '{"package":{"name":"gentle-ai","version":"5.2.0"},"operations":["review.assess","review.start","review.ack"],"features":{"mandatory":[{"name":"compact_v2_authority","supported":true}]}}'
+    ;;
+  mode)
+    printf '{"status":{"effective":"on","source":"default"}}\n'
+    ;;
+  acknowledge-approved)
+    printf '{"action":"acknowledged","authority":"burned"}\n'
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", mockBin)
+
+	// 1. Matching HEAD -> no stale warning.
+	sessMatch := &gentleAISession{
+		LineageID:           "review-aaaaaaaaaaaaaaaa",
+		TargetIdentity:      "target-1",
+		Status:              "approved",
+		HeadSHA:             head1,
+		CreatedAt:           "2026-12-31T10:00:00Z",
+		Lenses:              []string{"review-risk"},
+		RecordedLenses:      map[string]LensResult{},
+		AckTarget:           "target-1",
+		AckExpectedRevision: "rev-1",
+		AckToken:            "tok-1",
+	}
+	if _, err := saveGentleAISession(repo, sessMatch); err != nil {
+		t.Fatal(err)
+	}
+	ackedMatch, err := gentleAIAcknowledge(mockBin, repo, sessMatch.LineageID)
+	if err != nil {
+		t.Fatalf("gentleAIAcknowledge matching HEAD failed: %v", err)
+	}
+	if ackedMatch.StaleHeadWarning != "" {
+		t.Fatalf("expected empty StaleHeadWarning when HEAD == HeadSHA, got %q", ackedMatch.StaleHeadWarning)
+	}
+
+	// 2. Advance HEAD after freeze -> StaleHeadWarning names both short SHAs (direct + RunCLI JSON + pretty).
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\nfunc v2() {}\n"), 0o644)
+	gitExec(t, repo, "add", "app.go")
+	gitExec(t, repo, "commit", "-m", "feat: unreviewed commit")
+	headCmd2 := exec.Command("git", "rev-parse", "HEAD")
+	headCmd2.Dir = repo
+	head2Bytes, err := headCmd2.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head2 := strings.TrimSpace(string(head2Bytes))
+
+	sessDrift := &gentleAISession{
+		LineageID:           "review-bbbbbbbbbbbbbbbb",
+		TargetIdentity:      "target-2",
+		Status:              "approved",
+		HeadSHA:             head1,
+		CreatedAt:           "2026-12-31T10:01:00Z",
+		Lenses:              []string{"review-risk"},
+		RecordedLenses:      map[string]LensResult{},
+		AckTarget:           "target-2",
+		AckExpectedRevision: "rev-2",
+		AckToken:            "tok-2",
+	}
+	if _, err := saveGentleAISession(repo, sessDrift); err != nil {
+		t.Fatal(err)
+	}
+	ackedDrift := runCLIJSON[Receipt](t, "ack", "--cwd", repo, "--lineage", sessDrift.LineageID, "--json")
+	if ackedDrift.Status != "acknowledged" {
+		t.Fatalf("expected acknowledged status, got %+v", ackedDrift)
+	}
+	if !strings.Contains(ackedDrift.StaleHeadWarning, shortRef(head2)) || !strings.Contains(ackedDrift.StaleHeadWarning, shortRef(head1)) {
+		t.Fatalf("expected StaleHeadWarning to name %s and %s, got %q", shortRef(head2), shortRef(head1), ackedDrift.StaleHeadWarning)
+	}
+
+	// FastStatus must report "stale" (not "acknowledged") when gentle-ai session HeadSHA lags HEAD.
+	if got := FastStatus(repo); got != "stale" {
+		t.Fatalf("FastStatus on drifted gentle-ai acknowledged session = %q, want stale", got)
+	}
+
+	// Pretty output of ack must surface Warning row.
+	t.Setenv("NO_COLOR", "1")
+	sessPretty := &gentleAISession{
+		LineageID:           "review-cccccccccccccccc",
+		TargetIdentity:      "target-3",
+		Status:              "approved",
+		HeadSHA:             head1,
+		CreatedAt:           "2026-12-31T10:02:00Z",
+		Lenses:              []string{"review-risk"},
+		RecordedLenses:      map[string]LensResult{},
+		AckTarget:           "target-3",
+		AckExpectedRevision: "rev-3",
+		AckToken:            "tok-3",
+	}
+	if _, err := saveGentleAISession(repo, sessPretty); err != nil {
+		t.Fatal(err)
+	}
+	prettyOut, err := captureStdoutRDD(t, func() error {
+		return RunCLI([]string{"ack", "--cwd", repo, "--lineage", sessPretty.LineageID, "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("RunCLI ack --pretty failed: %v", err)
+	}
+	if !strings.Contains(prettyOut, "Warning") || !strings.Contains(prettyOut, shortRef(head2)) || !strings.Contains(prettyOut, shortRef(head1)) {
+		t.Fatalf("expected pretty ack output to contain Warning and both short SHAs, got:\n%s", prettyOut)
+	}
+}

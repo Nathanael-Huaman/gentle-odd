@@ -1,6 +1,7 @@
 package rdd
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -85,6 +86,7 @@ type Receipt struct {
 	LensesReason     string                `json:"lenses_reason"`
 	RecordedLenses   map[string]LensResult `json:"recorded_lenses"`
 	AcknowledgedAt   string                `json:"acknowledged_at,omitempty"`
+	StaleHeadWarning string                `json:"stale_head_warning,omitempty"`
 	Forecast         *Forecast             `json:"forecast,omitempty"`
 	StopReason       string                `json:"stop_reason,omitempty"`
 	StopContinuation *StopContinuation     `json:"stop_continuation,omitempty"`
@@ -387,6 +389,9 @@ func extractLensPayloadObject(raw []byte) ([]byte, error) {
 		if trailing, ok := resolveTrailingValidLensCandidate(candidates); ok {
 			return trailing, nil
 		}
+		if canonical, ok := resolveTrailingCanonicalEnvelopeCandidate(candidates); ok {
+			return canonical, nil
+		}
 		return nil, fmt.Errorf("ambiguous multi-object lens payload: found %d lens JSON objects (expected exactly 1)", len(candidates))
 	}
 }
@@ -651,6 +656,78 @@ func resolveTrailingValidLensCandidate(candidates [][]byte) ([]byte, bool) {
 	for _, v := range vals[:last] {
 		if !isUnlabelledEmptyDraftStub(v) {
 			return nil, false
+		}
+	}
+	return candidates[last], true
+}
+
+// resolveTrailingCanonicalEnvelopeCandidate accepts candidates[last] only when:
+//  1. candidates[last] decodes as a complete canonical review_result envelope with a non-empty lens name.
+//  2. Every leading candidate is a JSON object lacking both review_result and inspection keys,
+//     with optional findings/evidence fields typed as arrays (or null).
+//  3. No leading candidate declares a different non-empty lens (case-insensitive trim) than candidates[last].
+//  4. No leading draft declares non-empty findings when the trailing canonical envelope is clean (0 findings),
+//     preventing silent dropping of draft findings.
+func resolveTrailingCanonicalEnvelopeCandidate(candidates [][]byte) ([]byte, bool) {
+	if len(candidates) < 2 {
+		return nil, false
+	}
+	vals := make([]any, len(candidates))
+	for i, c := range candidates {
+		v, ok := decodeLensCandidateValue(c)
+		if !ok {
+			return nil, false
+		}
+		vals[i] = v
+	}
+	last := len(vals) - 1
+	lastLR, ok := extractSingleLensResultValue(vals[last])
+	if !ok || !isCompleteLensMap(lastLR) {
+		return nil, false
+	}
+	lastLensRaw, ok := lastLR["lens"].(string)
+	if !ok {
+		return nil, false
+	}
+	lastLens := strings.TrimSpace(lastLensRaw)
+	if lastLens == "" {
+		return nil, false
+	}
+	lastFindings, _ := lastLR["findings"].([]any)
+
+	for _, v := range vals[:last] {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if _, hasRR := m["review_result"]; hasRR {
+			return nil, false
+		}
+		if _, hasInsp := m["inspection"]; hasInsp {
+			return nil, false
+		}
+		if rawLens, hasLens := m["lens"]; hasLens && rawLens != nil {
+			lensStr, ok := rawLens.(string)
+			if !ok {
+				return nil, false
+			}
+			if trimmed := strings.TrimSpace(lensStr); trimmed != "" && !strings.EqualFold(trimmed, lastLens) {
+				return nil, false
+			}
+		}
+		if rawFindings, hasFindings := m["findings"]; hasFindings && rawFindings != nil {
+			draftFindings, ok := rawFindings.([]any)
+			if !ok {
+				return nil, false
+			}
+			if len(draftFindings) > 0 && len(lastFindings) == 0 {
+				return nil, false
+			}
+		}
+		if rawEv, hasEv := m["evidence"]; hasEv && rawEv != nil {
+			if _, ok := rawEv.([]any); !ok {
+				return nil, false
+			}
 		}
 	}
 	return candidates[last], true
@@ -1085,7 +1162,24 @@ func Acknowledge(cwd, lineageID string) (*Receipt, error) {
 			return nil, fmt.Errorf("save reviewed boundary: %w", sErr)
 		}
 	}
+	rec.StaleHeadWarning = staleHeadWarningForReceipt(cwd, rec)
 	return rec, nil
+}
+
+func staleHeadWarningForReceipt(cwd string, rec *Receipt) string {
+	if rec == nil || strings.TrimSpace(rec.HeadSHA) == "" {
+		return ""
+	}
+	curHead, err := gitutil.RunGit(cwd, "rev-parse", "HEAD")
+	if err != nil {
+		return ""
+	}
+	curHead = strings.TrimSpace(curHead)
+	recHead := strings.TrimSpace(rec.HeadSHA)
+	if curHead == "" || strings.EqualFold(curHead, recHead) {
+		return ""
+	}
+	return fmt.Sprintf("HEAD (%s) has advanced past acknowledged receipt head (%s); newer commits remain unreviewed — run rdd assess before delivery.", shortRef(curHead), shortRef(recHead))
 }
 
 // ForecastStep mirrors one gentle-ai review-status forecast step
@@ -1454,12 +1548,143 @@ func resolveFastGentleAIMode(bin, cwd string, allowSubprocess bool) string {
 	return "on"
 }
 
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isDigit := c >= '0' && c <= '9'
+		isLower := c >= 'a' && c <= 'f'
+		isUpper := c >= 'A' && c <= 'F'
+		if !isDigit && !isLower && !isUpper {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeGitRefPath(ref string) bool {
+	if !strings.HasPrefix(ref, "refs/") || strings.HasSuffix(ref, "/") || strings.ContainsAny(ref, "\\\x00\r\n") {
+		return false
+	}
+	for _, seg := range strings.Split(ref, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func readLooseGitRefSHA(dir, ref string) string {
+	if dir == "" || !isSafeGitRefPath(ref) {
+		return ""
+	}
+	data, err := readBoundedRegularFile(filepath.Join(dir, filepath.FromSlash(ref)), 4096)
+	if err != nil {
+		return ""
+	}
+	sha := strings.TrimSpace(string(data))
+	if isHexSHA(sha) {
+		return strings.ToLower(sha)
+	}
+	return ""
+}
+
+func readPackedGitRefSHA(commonDir, ref string) string {
+	if commonDir == "" || !isSafeGitRefPath(ref) {
+		return ""
+	}
+	p := filepath.Join(commonDir, "packed-refs")
+	linfo, err := os.Lstat(p)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if finfo, err := f.Stat(); err != nil || !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return ""
+	}
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 4096), 64*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+			continue
+		}
+		sha, name, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if name == ref && isHexSHA(sha) {
+			return strings.ToLower(sha)
+		}
+	}
+	return ""
+}
+
+func readGitHeadSHA(cwd string) string {
+	if paths, ok := gitutil.ResolveRepoPaths(cwd); ok && paths.GitDir != "" {
+		if raw, err := readBoundedRegularFile(filepath.Join(paths.GitDir, "HEAD"), 4096); err == nil {
+			head := strings.TrimSpace(string(raw))
+			if isHexSHA(head) {
+				return strings.ToLower(head)
+			}
+			if strings.HasPrefix(head, "ref: ") {
+				ref := strings.TrimSpace(strings.TrimPrefix(head, "ref: "))
+				if sha := readLooseGitRefSHA(paths.GitDir, ref); sha != "" {
+					return sha
+				}
+				if paths.CommonDir != "" && paths.CommonDir != paths.GitDir {
+					if sha := readLooseGitRefSHA(paths.CommonDir, ref); sha != "" {
+						return sha
+					}
+				}
+				if sha := readPackedGitRefSHA(paths.CommonDir, ref); sha != "" {
+					return sha
+				}
+			}
+		}
+	}
+	curHead, err := gitutil.RunGit(cwd, "rev-parse", "HEAD")
+	if err != nil {
+		return ""
+	}
+	curHead = strings.TrimSpace(curHead)
+	if isHexSHA(curHead) {
+		return strings.ToLower(curHead)
+	}
+	return ""
+}
+
+func applyHeadDriftStatus(cwd, status, headSHA string) string {
+	status = sanitizeFastStatus(status)
+	if status != "acknowledged" && status != "approved" {
+		return status
+	}
+	recHead := strings.TrimSpace(headSHA)
+	if recHead == "" {
+		return status
+	}
+	curHead := readGitHeadSHA(cwd)
+	if curHead == "" {
+		return status
+	}
+	if !strings.EqualFold(curHead, recHead) {
+		return "stale"
+	}
+	return status
+}
+
 func latestGentleAISessionStatus(cwd string) string {
 	sessions := loadAllGentleAISessions(cwd)
 	if len(sessions) == 0 {
 		return ""
 	}
-	return sanitizeFastStatus(sessions[0].Status)
+	return applyHeadDriftStatus(cwd, sessions[0].Status, sessions[0].HeadSHA)
 }
 
 func fastGentleAIStatus(cwd, bin string, allowSubprocess bool) string {
@@ -1497,7 +1722,7 @@ func FastStatus(cwd string) string {
 			return "off"
 		}
 		if all := loadAllReceipts(cwd); len(all) > 0 {
-			if st := sanitizeFastStatus(all[0].Status); st != "" {
+			if st := applyHeadDriftStatus(cwd, all[0].Status, all[0].HeadSHA); st != "" {
 				return st
 			}
 		}
@@ -2256,6 +2481,9 @@ func printRDDReceipt(action string, rec *Receipt) {
 	}
 	if len(rec.RecordedLenses) > 0 {
 		sec2 = append(sec2, cliout.Row{Label: "Findings", Value: formatFindingSummary(rec, color)})
+	}
+	if warn := cliout.SanitizeText(rec.StaleHeadWarning); warn != "" {
+		sec2 = append(sec2, cliout.Row{Label: "Warning", Value: cliout.Style(warn, cliout.Amber, color)})
 	}
 	sections := [][]cliout.Row{sec1, sec2}
 	extra := appendForecastRows(nil, rec.Forecast, rec.CostForecast, rec.StopReason, rec.StopContinuation, rec.StopDetail, rec.PendingSlots, color)

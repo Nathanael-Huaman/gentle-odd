@@ -1512,6 +1512,10 @@ func TestValidateCompactV2ExtractionAndNormalizationS3(t *testing.T) {
 				name: "unwrapped clean payload omitting lens defaults to expectedLens",
 				raw:  []byte(`{"findings":[],"evidence":["Inspected internal/rdd/engine.go:248-287"]}`),
 			},
+			{
+				name: "2-line NDJSON with unwrapped draft and trailing canonical compact-v2 object (S2)",
+				raw:  []byte(`{"lens":"review-reliability","findings":[],"evidence":["a"]}` + "\n" + validCompact),
+			},
 		}
 
 		for _, tc := range cases {
@@ -1563,11 +1567,6 @@ func TestValidateCompactV2ExtractionAndNormalizationS3(t *testing.T) {
 			{
 				name:    "ambiguous 2-line NDJSON with empty severity on line 1 and valid line 2",
 				raw:     []byte(`{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[{"id":"R3-001","lens":"review-reliability","location":"engine.go:1","severity":"","claim":"c","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["engine.go:1"]}],"evidence":["a"]}]}}` + "\n" + validCompact),
-				wantErr: "ambiguous multi-object lens payload",
-			},
-			{
-				name:    "ambiguous 2-line NDJSON with unwrapped object and compact-v2 object",
-				raw:     []byte(`{"lens":"review-reliability","findings":[],"evidence":["a"]}` + "\n" + validCompact),
 				wantErr: "ambiguous multi-object lens payload",
 			},
 			{
@@ -1648,6 +1647,10 @@ func TestValidateCompactV2DuplicateIdenticalVsConflictingMultiObject(t *testing.
 				name: "duplicated identical unwrapped objects",
 				raw:  []byte(unwrappedClean + "\n" + unwrappedClean),
 			},
+			{
+				name: "fenced unwrapped draft + trailing canonical wrapped review_result with updated evidence (S2)",
+				raw:  []byte("```json\n" + unwrappedClean + "\n```\n" + `{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Inspected other.go:1"]}]}}`),
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1684,10 +1687,6 @@ func TestValidateCompactV2DuplicateIdenticalVsConflictingMultiObject(t *testing.
 			{
 				name: "fenced unwrapped with finding + wrapped clean review_result",
 				raw:  []byte("```json\n" + unwrappedFinding + "\n```\n" + wrappedClean),
-			},
-			{
-				name: "fenced unwrapped + wrapped with different evidence",
-				raw:  []byte("```json\n" + unwrappedClean + "\n```\n" + otherWrappedEvidence),
 			},
 			{
 				name: "fenced unwrapped + wrapped with different lens",
@@ -1807,6 +1806,11 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 				raw:          []byte(`{"review_result":{}}` + "\n" + `{"review_result":null}` + "\n" + `{"review_result":{"lens_results":null}}` + "\n" + `{"review_result":{"lens_results":[{"lens":null,"findings":[]}]}}` + "\n" + validWrapped),
 				wantFindings: 1,
 			},
+			{
+				name:         "bare non-empty evidence draft before valid canonical wrapped report (S2)",
+				raw:          []byte(`{"findings":[],"evidence":["Inspected auth.go:10"]}` + "\n" + validWrapped),
+				wantFindings: 1,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1911,10 +1915,6 @@ func TestExtractLensPayloadTrailingValidAfterDraftStub(t *testing.T) {
 			{
 				name: "incomplete trailing object with missing evidence after bare stub",
 				raw:  []byte(`{"findings":[]}` + "\n" + `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[]}]}}`),
-			},
-			{
-				name: "bare non-empty evidence slice before valid wrapped report",
-				raw:  []byte(`{"findings":[],"evidence":["Inspected auth.go:10"]}` + "\n" + validWrapped),
 			},
 			{
 				name: "bare non-slice string evidence before valid wrapped report",
@@ -2732,4 +2732,273 @@ func TestProbeGentleAIMemoryCacheInvalidatedWhenBinaryRemoved_R3001(t *testing.T
 	if pMiss2.Available {
 		t.Fatalf("expected full ProbeGentleAI for missing binary to return Available=false, got %+v", pMiss2)
 	}
+}
+
+func TestValidateCompactV2TrailingCanonicalEnvelopeS2(t *testing.T) {
+	draftFinding := `{"id":"R3-001","lens":"review-reliability","location":"internal/rdd/engine.go:380","severity":"WARNING","claim":"Draft claim","evidence_class":"inferential","causal_disposition":"introduced","proof_refs":["internal/rdd/engine.go:380"]}`
+	refinedFinding := `{"id":"R3-001","lens":"review-reliability","location":"internal/rdd/engine.go:382","severity":"WARNING","claim":"Refined claim with exact line","evidence_class":"deterministic","causal_disposition":"introduced","proof_refs":["internal/rdd/engine.go:382"]}`
+	wrappedRefined := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[` + refinedFinding + `],"evidence":["Inspected internal/rdd/engine.go:370-395"]}]}}`
+	wrappedClean := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["Inspected internal/rdd/engine.go:370-395"]}]}}`
+
+	t.Run("accepts leading unwrapped draft before trailing canonical envelope", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			raw          []byte
+			wantFindings int
+			wantClaim    string
+			wantEvidence string
+		}{
+			{
+				name:         "draft with findings followed by canonical envelope with refined findings and evidence",
+				raw:          []byte(`{"lens":"review-reliability","findings":[` + draftFinding + `]}` + "\n" + wrappedRefined),
+				wantFindings: 1,
+				wantClaim:    "Refined claim with exact line",
+				wantEvidence: "Inspected internal/rdd/engine.go:370-395",
+			},
+			{
+				name:         "draft clean with old evidence followed by canonical envelope with updated evidence",
+				raw:          []byte(`{"lens":"review-reliability","findings":[],"evidence":["draft note"]}` + "\n" + wrappedClean),
+				wantFindings: 0,
+				wantEvidence: "Inspected internal/rdd/engine.go:370-395",
+			},
+			{
+				name:         "draft omitting lens followed by canonical envelope",
+				raw:          []byte(`{"findings":[` + draftFinding + `]}` + "\n" + wrappedRefined),
+				wantFindings: 1,
+				wantClaim:    "Refined claim with exact line",
+				wantEvidence: "Inspected internal/rdd/engine.go:370-395",
+			},
+			{
+				name:         "draft with case-insensitive padded matching lens followed by canonical envelope",
+				raw:          []byte(`{"lens":"  REVIEW-RELIABILITY  ","findings":[]}` + "\n" + wrappedClean),
+				wantFindings: 0,
+				wantEvidence: "Inspected internal/rdd/engine.go:370-395",
+			},
+			{
+				name:         "multiple leading drafts of same lens followed by canonical envelope",
+				raw:          []byte(`{"findings":[]}` + "\n" + `{"lens":"review-reliability","findings":[` + draftFinding + `]}` + "\n" + wrappedRefined),
+				wantFindings: 1,
+				wantClaim:    "Refined claim with exact line",
+				wantEvidence: "Inspected internal/rdd/engine.go:370-395",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				lr, err := ValidateCompactV2("review-reliability", tc.raw)
+				if err != nil {
+					t.Fatalf("expected trailing canonical envelope to be accepted, got %v", err)
+				}
+				if lr.Lens != "review-reliability" {
+					t.Fatalf("lens = %q, want review-reliability", lr.Lens)
+				}
+				if len(lr.Findings) != tc.wantFindings {
+					t.Fatalf("findings len = %d, want %d", len(lr.Findings), tc.wantFindings)
+				}
+				if tc.wantClaim != "" && lr.Findings[0].Claim != tc.wantClaim {
+					t.Fatalf("claim = %q, want %q", lr.Findings[0].Claim, tc.wantClaim)
+				}
+				if len(lr.Evidence) == 0 || lr.Evidence[0] != tc.wantEvidence {
+					t.Fatalf("evidence = %v, want %q", lr.Evidence, tc.wantEvidence)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects ambiguous or conflicting payloads fail-closed", func(t *testing.T) {
+		otherWrapped := `{"review_result":{"lens_results":[{"lens":"review-reliability","findings":[],"evidence":["other evidence"]}]}}`
+		inspectionLeading := `{"inspection":{"paths":["internal/rdd/engine.go"],"status":"completed"},"findings":[]}`
+		cases := []struct {
+			name string
+			raw  []byte
+		}{
+			{
+				name: "two distinct canonical review_result envelopes",
+				raw:  []byte(otherWrapped + "\n" + wrappedRefined),
+			},
+			{
+				name: "leading inspection object before canonical envelope",
+				raw:  []byte(inspectionLeading + "\n" + wrappedRefined),
+			},
+			{
+				name: "leading unwrapped draft naming different lens",
+				raw:  []byte(`{"lens":"review-risk","findings":[]}` + "\n" + wrappedRefined),
+			},
+			{
+				name: "leading unwrapped draft with non-string lens",
+				raw:  []byte(`{"lens":123,"findings":[]}` + "\n" + wrappedRefined),
+			},
+			{
+				name: "leading unwrapped draft with finding before clean canonical envelope",
+				raw:  []byte(`{"lens":"review-reliability","findings":[` + draftFinding + `]}` + "\n" + wrappedClean),
+			},
+			{
+				name: "two distinct unwrapped objects without trailing canonical envelope",
+				raw:  []byte(`{"lens":"review-reliability","findings":[` + draftFinding + `]}` + "\n" + `{"lens":"review-reliability","findings":[` + refinedFinding + `],"evidence":["ev"]}`),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ValidateCompactV2("review-reliability", tc.raw)
+				if err == nil || !strings.Contains(err.Error(), "ambiguous multi-object lens payload") {
+					t.Fatalf("expected ambiguous multi-object lens payload error, got %v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestAcknowledgeStaleHeadWarningNative(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	rec, err := Freeze(repo, "", true, []string{"review-risk"}, "stale warning native")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanJSON := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Checked app.go:1"]}]}}`)
+	if _, err := RecordLens(repo, rec.LineageID, "review-risk", cleanJSON); err != nil {
+		t.Fatal(err)
+	}
+	acked, err := Acknowledge(repo, rec.LineageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acked.StaleHeadWarning != "" {
+		t.Fatalf("expected empty StaleHeadWarning when HEAD == receipt.HeadSHA, got %q", acked.StaleHeadWarning)
+	}
+
+	// Verify pretty output includes Warning when StaleHeadWarning is set.
+	t.Setenv("NO_COLOR", "1")
+	warnCopy := *acked
+	warnCopy.StaleHeadWarning = "HEAD (123456789abc) has advanced past acknowledged receipt head (deadbeefcafe); newer commits remain unreviewed — run rdd assess before delivery."
+	prettyOut, err := captureStdoutRDD(t, func() error {
+		printRDDReceipt("Ack", &warnCopy)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prettyOut, "Warning") || !strings.Contains(prettyOut, "123456789abc") || !strings.Contains(prettyOut, "deadbeefcafe") {
+		t.Fatalf("expected printRDDReceipt to display stale head warning, got:\n%s", prettyOut)
+	}
+
+	// Advance HEAD with a new commit and verify staleHeadWarningForReceipt flags both short SHAs.
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\nfunc v2() {}\n"), 0o644)
+	gitExec(t, repo, "add", "app.go")
+	gitExec(t, repo, "commit", "-m", "feat: v2")
+	newHeadCmd := exec.Command("git", "rev-parse", "HEAD")
+	newHeadCmd.Dir = repo
+	newHeadBytes, err := newHeadCmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newHead := strings.TrimSpace(string(newHeadBytes))
+
+	warn := staleHeadWarningForReceipt(repo, acked)
+	if !strings.Contains(warn, shortRef(newHead)) || !strings.Contains(warn, shortRef(acked.HeadSHA)) {
+		t.Fatalf("staleHeadWarningForReceipt = %q, want both %s and %s", warn, shortRef(newHead), shortRef(acked.HeadSHA))
+	}
+}
+
+func TestFastStatusDetectsHeadDrift(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	ResetProbeCache()
+
+	repo := t.TempDir()
+	gitExec(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644)
+	gitExec(t, repo, "add", ".")
+	gitExec(t, repo, "commit", "-m", "chore: init")
+
+	rec, err := Freeze(repo, "", true, []string{"review-risk"}, "drift check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanJSON := []byte(`{"review_result":{"lens_results":[{"lens":"review-risk","findings":[],"evidence":["Checked app.go:1"]}]}}`)
+	if _, err := RecordLens(repo, rec.LineageID, "review-risk", cleanJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Acknowledge(repo, rec.LineageID); err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := os.Getenv("PATH")
+	withEmptyPATH := func(fn func()) {
+		t.Setenv("PATH", "")
+		fn()
+		t.Setenv("PATH", origPath)
+	}
+
+	// Same HEAD -> acknowledged (zero subprocesses).
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "acknowledged" {
+			t.Fatalf("FastStatus on matching HEAD = %q, want acknowledged", got)
+		}
+	})
+
+	// Advance HEAD (loose ref) -> stale (zero subprocesses).
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\nfunc v2() {}\n"), 0o644)
+	gitExec(t, repo, "add", "app.go")
+	gitExec(t, repo, "commit", "-m", "feat: v2")
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "stale" {
+			t.Fatalf("FastStatus after new commit (loose ref) = %q, want stale", got)
+		}
+	})
+
+	// Packed refs -> still detects drift (zero subprocesses).
+	gitExec(t, repo, "pack-refs", "--all")
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "stale" {
+			t.Fatalf("FastStatus after pack-refs = %q, want stale", got)
+		}
+	})
+
+	// Detached HEAD matching vs drifted.
+	gitExec(t, repo, "checkout", "--detach", rec.HeadSHA)
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "acknowledged" {
+			t.Fatalf("FastStatus on detached matching HEAD = %q, want acknowledged", got)
+		}
+	})
+	gitExec(t, repo, "checkout", "--detach", "main")
+	withEmptyPATH(func() {
+		if got := FastStatus(repo); got != "stale" {
+			t.Fatalf("FastStatus on detached drifted HEAD = %q, want stale", got)
+		}
+	})
+
+	// Linked worktree drifted HEAD.
+	wtDir := filepath.Join(t.TempDir(), "wt-drift")
+	gitExec(t, repo, "worktree", "add", wtDir, "main")
+	wtRec, err := Freeze(wtDir, "", true, []string{"review-risk"}, "wt drift")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecordLens(wtDir, wtRec.LineageID, "review-risk", cleanJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Acknowledge(wtDir, wtRec.LineageID); err != nil {
+		t.Fatal(err)
+	}
+	withEmptyPATH(func() {
+		if got := FastStatus(wtDir); got != "acknowledged" {
+			t.Fatalf("FastStatus on worktree matching HEAD = %q, want acknowledged", got)
+		}
+	})
+	_ = os.WriteFile(filepath.Join(wtDir, "wt.go"), []byte("package main\n"), 0o644)
+	gitExec(t, wtDir, "add", "wt.go")
+	gitExec(t, wtDir, "commit", "-m", "feat: wt commit")
+	withEmptyPATH(func() {
+		if got := FastStatus(wtDir); got != "stale" {
+			t.Fatalf("FastStatus on worktree drifted HEAD = %q, want stale", got)
+		}
+	})
 }
