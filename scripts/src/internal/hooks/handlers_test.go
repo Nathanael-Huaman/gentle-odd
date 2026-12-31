@@ -5382,8 +5382,8 @@ func TestManagedInvokeSubagentGuard_S2(t *testing.T) {
 					t.Errorf("denial reason missing %q; got: %s", want, out.Reason)
 				}
 			}
-			if tc.wantEffort != "" && !strings.Contains(out.Reason, tc.wantEffort) {
-				t.Errorf("denial reason missing effort %q; got: %s", tc.wantEffort, out.Reason)
+			if tc.wantEffort != "" && !strings.Contains(out.Reason, "(effort="+tc.wantEffort+")") {
+				t.Errorf("denial reason missing effort %q; got: %s", "(effort="+tc.wantEffort+")", out.Reason)
 			}
 			if tc.wantWriter {
 				if !strings.Contains(out.Reason, "--surface <glob>") {
@@ -5477,7 +5477,7 @@ func TestManagedInvokeSubagentGuard_S2(t *testing.T) {
 	if err := os.WriteFile(childTranscript, []byte(childLines), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("child_native_precedence", func(t *testing.T) {
+		t.Run("child_native_precedence", func(t *testing.T) {
 		out := HandlePreToolUse(PreToolUseInput{
 			CommonInput: CommonInput{Cwd: repo, TranscriptPath: childTranscript},
 			ToolCall: ToolCallPayload{
@@ -5487,6 +5487,72 @@ func TestManagedInvokeSubagentGuard_S2(t *testing.T) {
 		})
 		if out.Decision != "deny" || out.Reason != wantChildReason {
 			t.Fatalf("native child got %+v, want deny with %q", out, wantChildReason)
+		}
+	})
+
+	// 5. Conflicting TypeName/typeName/type_name aliases fail closed; identical normalized aliases stay allowed.
+	t.Run("deny_conflicting_typename_aliases", func(t *testing.T) {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-s2-conflict"},
+			ToolCall: ToolCallPayload{
+				Name: "invoke_subagent",
+				Args: map[string]any{"TypeName": "research", "type_name": "gentle-ai-explore"},
+			},
+		})
+		if out.Decision != "deny" {
+			t.Fatalf("expected deny for conflicting TypeName aliases, got %+v", out)
+		}
+		if !strings.Contains(out.Reason, "conflicting TypeName/typeName/type_name") {
+			t.Errorf("unexpected conflict denial reason: %s", out.Reason)
+		}
+	})
+
+	t.Run("allow_identical_typename_aliases", func(t *testing.T) {
+		out := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-s2-same-aliases"},
+			ToolCall: ToolCallPayload{
+				Name: "invoke_subagent",
+				Args: map[string]any{"TypeName": "research", "type_name": " RESEARCH "},
+			},
+		})
+		if out.Decision != "allow" {
+			t.Fatalf("expected allow for identical normalized TypeName aliases, got %+v", out)
+		}
+	})
+
+	// 6. Corrupt/unreadable active profiles.json fails closed for known managed roles, allows unmanaged roles.
+	t.Run("profile_error_fail_closed_for_managed_roles", func(t *testing.T) {
+		corruptState := t.TempDir()
+		t.Setenv("GENTLE_ODD_STATE_DIR", corruptState)
+		if err := os.WriteFile(filepath.Join(corruptState, "profiles.json"), []byte("{not valid json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		managedOut := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-s2-corrupt-managed"},
+			ToolCall: ToolCallPayload{
+				Name: "invoke_subagent",
+				Args: map[string]any{"TypeName": "gentle-ai-explore"},
+			},
+		})
+		if managedOut.Decision != "deny" {
+			t.Fatalf("expected fail-closed deny for managed role on corrupt profiles.json, got %+v", managedOut)
+		}
+		for _, want := range []string{"gentle-ai-explore", "gentle-odd agent run --role gentle-ai-explore", "profiles.json"} {
+			if !strings.Contains(managedOut.Reason, want) {
+				t.Errorf("corrupt profile denial missing %q; got: %s", want, managedOut.Reason)
+			}
+		}
+
+		unmanagedOut := HandlePreToolUse(PreToolUseInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: "conv-s2-corrupt-research"},
+			ToolCall: ToolCallPayload{
+				Name: "invoke_subagent",
+				Args: map[string]any{"TypeName": "research"},
+			},
+		})
+		if unmanagedOut.Decision != "allow" {
+			t.Fatalf("expected allow for unmanaged research role on corrupt profiles.json, got %+v", unmanagedOut)
 		}
 	})
 }
@@ -5588,6 +5654,90 @@ func TestNativeChildSessionStartAndPreInvocationHardening_S3(t *testing.T) {
 			t.Fatalf("native child PreInvocation mutated session notices/budget state: %+v", after)
 		}
 	})
+
+	// 4. Parent with ANTIGRAVITY_ROOT_CONVERSATION_ID == ANTIGRAVITY_CONVERSATION_ID and empty JSON ConversationID
+	// must NOT be classified as a native child in HandleSessionStart or HandlePreInvocation.
+	t.Run("env_matching_root_is_parent_with_empty_json_conv", func(t *testing.T) {
+		clearChildEnv(t)
+		envParent := "conv-s3-env-parent"
+		st := loadSessionState(envParent)
+		st.DiscoveryCalls = EvidenceBudgetMaxCalls + 2
+		if err := saveSessionState(envParent, st); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", envParent)
+		t.Setenv(telemetry.EnvAntigravityConversationID, envParent)
+
+		ss := HandleSessionStart(CommonInput{Cwd: repo})
+		if len(ss.InjectSteps) != 1 || ss.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("expected 1 parent SessionStart message, got %+v", ss)
+		}
+		ssMsg := ss.InjectSteps[0].SystemMessage.SystemMessage
+		if !strings.Contains(ssMsg, "FULL DELEGATION MODE ACTIVE") {
+			t.Errorf("parent SessionStart misclassified as child; got: %s", ssMsg)
+		}
+		if strings.Contains(ssMsg, "bounded native child active") {
+			t.Errorf("parent SessionStart must not emit native-child notice; got: %s", ssMsg)
+		}
+
+		pre := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, LastUserInput: "work"}})
+		if len(pre.InjectSteps) != 1 || pre.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("expected parent PreInvocation notice when env IDs match, got %+v", pre)
+		}
+		if !strings.Contains(pre.InjectSteps[0].SystemMessage.SystemMessage, "ODD Mapping trigger") {
+			t.Errorf("expected ODD Mapping trigger for parent PreInvocation, got: %s", pre.InjectSteps[0].SystemMessage.SystemMessage)
+		}
+	})
+
+	// 5. Native child detected via ANTIGRAVITY_ROOT_CONVERSATION_ID != ANTIGRAVITY_CONVERSATION_ID
+	// when JSON ConversationID is empty (resolveHookSessionID path).
+	t.Run("env_mismatch_with_empty_json_conv_is_child", func(t *testing.T) {
+		clearChildEnv(t)
+		t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", parentConv)
+		t.Setenv(telemetry.EnvAntigravityConversationID, "conv-s3-env-child-only")
+
+		ss := HandleSessionStart(CommonInput{Cwd: repo})
+		if len(ss.InjectSteps) != 1 || ss.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("expected 1 native-child SessionStart message, got %+v", ss)
+		}
+		if !strings.Contains(ss.InjectSteps[0].SystemMessage.SystemMessage, "Gentle ODD bounded native child active | depth=1.") {
+			t.Fatalf("expected bounded native-child notice when env IDs differ with empty JSON ConversationID; got: %s", ss.InjectSteps[0].SystemMessage.SystemMessage)
+		}
+
+		pre := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, LastUserInput: "work"}})
+		if len(pre.InjectSteps) != 0 {
+			t.Fatalf("expected empty InjectSteps for native child PreInvocation with env IDs mismatch, got %+v", pre)
+		}
+	})
+
+	// 6. Native child HandlePreInvocation detected via transcript [Message] sender=<parent>
+	// without ANTIGRAVITY_ROOT_CONVERSATION_ID returns empty InjectSteps.
+	t.Run("pre_invocation_transcript_native_child_empty", func(t *testing.T) {
+		clearChildEnv(t)
+		txConv := "conv-s3-tx-preinv-child"
+		st := loadSessionState(txConv)
+		st.DiscoveryCalls = EvidenceBudgetMaxCalls + 2
+		st.PendingNotices = []string{"stale notice"}
+		if err := saveSessionState(txConv, st); err != nil {
+			t.Fatal(err)
+		}
+		tp := filepath.Join(t.TempDir(), "native-preinv.jsonl")
+		lines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+			`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=parent-1 content=Explore\n"}` + "\n"
+		if err := os.WriteFile(tp, []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := HandlePreInvocation(PreInvocationInput{
+			CommonInput: CommonInput{Cwd: repo, ConversationID: txConv, TranscriptPath: tp, LastUserInput: "explore"},
+		})
+		if len(out.InjectSteps) != 0 {
+			t.Fatalf("expected empty InjectSteps for transcript native child PreInvocation, got %+v", out)
+		}
+		if _, err := os.Stat(telemetry.SessionStatePath(repo, txConv)); !os.IsNotExist(err) {
+			t.Fatalf("transcript native child PreInvocation created telemetry file %s", telemetry.SessionStatePath(repo, txConv))
+		}
+	})
 }
 
 func TestHeadlessExploreCodegraphGuidanceAndEvidenceBudgetCLI_S1_S4(t *testing.T) {
@@ -5644,5 +5794,39 @@ func TestHeadlessExploreCodegraphGuidanceAndEvidenceBudgetCLI_S1_S4(t *testing.T
 	budgetMsg := pre.InjectSteps[0].SystemMessage.SystemMessage
 	if !strings.Contains(budgetMsg, "gentle-odd agent run --role gentle-ai-explore --cwd <repo> --prompt-file <scratch-file>") {
 		t.Errorf("evidence-budget notice missing CLI explore command; got: %s", budgetMsg)
+	}
+
+	// 4. Symlinked .codegraph/ directory and missing .codegraph/ both emit the NO .codegraph/ notice for gentle-ai-explore.
+	const wantNoCodegraph = "CODEGRAPH: This repository has NO .codegraph/ directory. Do NOT call codegraph_explore or codegraph CLI; inspect files directly with read_file."
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-explore")
+
+	noCG := initHookRepo(t)
+	noCGOut := HandleSessionStart(CommonInput{Cwd: noCG})
+	if len(noCGOut.InjectSteps) != 1 || noCGOut.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("unexpected missing-.codegraph explore SessionStart output: %+v", noCGOut)
+	}
+	if !strings.Contains(noCGOut.InjectSteps[0].SystemMessage.SystemMessage, wantNoCodegraph) {
+		t.Errorf("missing .codegraph/ explore SessionStart wrong notice:\ngot:  %s\nwant: %s", noCGOut.InjectSteps[0].SystemMessage.SystemMessage, wantNoCodegraph)
+	}
+
+	targetCG := filepath.Join(t.TempDir(), "real-codegraph")
+	if err := os.MkdirAll(targetCG, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symRepo := initHookRepo(t)
+	if err := os.Symlink(targetCG, filepath.Join(symRepo, ".codegraph")); err != nil {
+		t.Fatal(err)
+	}
+	symOut := HandleSessionStart(CommonInput{Cwd: symRepo})
+	if len(symOut.InjectSteps) != 1 || symOut.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("unexpected symlink-.codegraph explore SessionStart output: %+v", symOut)
+	}
+	symMsg := symOut.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(symMsg, wantNoCodegraph) {
+		t.Errorf("symlinked .codegraph/ explore SessionStart must emit NO .codegraph/ notice:\ngot:  %s\nwant: %s", symMsg, wantNoCodegraph)
+	}
+	if strings.Contains(symMsg, `codegraph explore "<query>"`) {
+		t.Errorf("symlinked .codegraph/ explore SessionStart must not enable CLI codegraph explore; got: %s", symMsg)
 	}
 }

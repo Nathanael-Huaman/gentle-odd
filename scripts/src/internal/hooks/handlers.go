@@ -314,13 +314,13 @@ func findActiveODDTasks(cwd string) []string {
 	return files
 }
 
-// hasCodegraphIndex reports whether cwd contains a .codegraph directory.
+// hasCodegraphIndex reports whether cwd contains a non-symlink .codegraph directory.
 func hasCodegraphIndex(cwd string) bool {
 	if strings.TrimSpace(cwd) == "" {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(cwd, ".codegraph"))
-	return err == nil && info.IsDir()
+	info, err := os.Lstat(filepath.Join(cwd, ".codegraph"))
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
 }
 
 // HandleSessionStart injects a compact ODD/mode/RDD/Engram status block on parent session startup,
@@ -396,21 +396,19 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 		}
 	}
 
-	if !isAnyChild(in) {
-		repoRoot := resolveTelemetryRepoRoot(cwd)
-		sessionID := resolveHookSessionID(in)
-		bindHookScope(repoRoot, sessionID)
-		_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
-			s.State = "idle"
-			if sessionID != "" {
-				s.ConversationID = sessionID
-			}
-			if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
-				s.ActiveModel = strings.TrimSpace(in.ModelName)
-			}
-		})
-		_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
-	}
+	repoRoot := resolveTelemetryRepoRoot(cwd)
+	sessionID := resolveHookSessionID(in)
+	bindHookScope(repoRoot, sessionID)
+	_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
+		s.State = "idle"
+		if sessionID != "" {
+			s.ConversationID = sessionID
+		}
+		if s.ActiveModel == "" && strings.TrimSpace(in.ModelName) != "" {
+			s.ActiveModel = strings.TrimSpace(in.ModelName)
+		}
+	})
+	_ = telemetry.RecordSessionTranscriptForSession(repoRoot, sessionID, sessionID, in.TranscriptPath)
 
 	return InjectStepsOutput{
 		InjectSteps: []InjectedStep{
@@ -924,18 +922,38 @@ func handlePreToolUseCore(in PreToolUseInput, tool, cwd string, child bool, role
 		}
 	}
 	if tool == "invoke_subagent" && !anyChild {
-		if typeName := extractInvokeSubagentTypeName(in.ToolCall.Args); typeName != "" {
-			if resolved, err := profiles.ResolveRole(cwd, typeName, "", ""); err == nil && strings.TrimSpace(resolved.Model) != "" {
+		typeName, conflict := extractInvokeSubagentTypeName(in.ToolCall.Args)
+		if conflict {
+			return PreToolUseOutput{
+				Decision: "deny",
+				Reason:   "Gentle ODD dispatch guard: conflicting TypeName/typeName/type_name arguments in invoke_subagent.",
+			}
+		}
+		if isManagedODDRole(typeName) {
+			resolved, err := profiles.ResolveRole(cwd, typeName, "", "")
+			if err != nil {
+				cmd := managedRoleDispatchCmd(typeName)
+				var reason string
+				if runner.WriterRoles[typeName] {
+					reason = fmt.Sprintf("Gentle ODD dispatch guard: native invoke_subagent is blocked for managed role %q because active profile resolution failed (%v). Use %s.", typeName, err, cmd)
+				} else {
+					reason = fmt.Sprintf("Gentle ODD dispatch guard: native invoke_subagent is blocked for managed role %q because active profile resolution failed (%v). Use %s (or gentle-odd agent run-parallel --spec <tasks.json> for parallel dispatch).", typeName, err, cmd)
+				}
+				return PreToolUseOutput{
+					Decision: "deny",
+					Reason:   reason,
+				}
+			}
+			if strings.TrimSpace(resolved.Model) != "" {
 				modelDesc := strings.TrimSpace(resolved.Model)
 				if effort := strings.TrimSpace(resolved.Effort); effort != "" {
 					modelDesc += " (effort=" + effort + ")"
 				}
+				cmd := managedRoleDispatchCmd(resolved.Role)
 				var reason string
 				if runner.WriterRoles[resolved.Role] {
-					cmd := fmt.Sprintf("gentle-odd agent run --role %s --cwd <repo> --surface <glob> --prompt-file <scratch-file>", resolved.Role)
 					reason = fmt.Sprintf("Gentle ODD dispatch guard: native invoke_subagent is blocked for managed role %q because active profile %q configures model %s. Use %s.", resolved.Role, resolved.Profile, modelDesc, cmd)
 				} else {
-					cmd := fmt.Sprintf("gentle-odd agent run --role %s --cwd <repo> --prompt-file <scratch-file>", resolved.Role)
 					reason = fmt.Sprintf("Gentle ODD dispatch guard: native invoke_subagent is blocked for managed role %q because active profile %q configures model %s. Use %s (or gentle-odd agent run-parallel --spec <tasks.json> for parallel dispatch).", resolved.Role, resolved.Profile, modelDesc, cmd)
 				}
 				return PreToolUseOutput{
@@ -1532,8 +1550,8 @@ func detectNativeChild(in CommonInput) (bool, []string) {
 		}
 	}
 	rootID := strings.TrimSpace(os.Getenv(envAntigravityRootConversationID))
-	convID := strings.TrimSpace(in.ConversationID)
-	if rootID != "" && convID != "" && convID != rootID {
+	sessionID := resolveHookSessionID(in)
+	if rootID != "" && sessionID != "" && sessionID != rootID {
 		return true, nil
 	}
 	return false, nil
@@ -1637,8 +1655,43 @@ func extractStringArg(args map[string]any, keys ...string) string {
 	return ""
 }
 
-func extractInvokeSubagentTypeName(args map[string]any) string {
-	return strings.ToLower(extractStringArg(args, "TypeName", "typeName", "type_name"))
+func extractInvokeSubagentTypeName(args map[string]any) (string, bool) {
+	resolved := ""
+	for _, key := range []string{"TypeName", "typeName", "type_name"} {
+		v, ok := args[key]
+		if !ok {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok {
+			continue
+		}
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if norm == "" {
+			continue
+		}
+		if resolved != "" && resolved != norm {
+			return "", true
+		}
+		resolved = norm
+	}
+	return resolved, false
+}
+
+func isManagedODDRole(role string) bool {
+	for _, valid := range profiles.ValidRoles {
+		if valid == role {
+			return true
+		}
+	}
+	return false
+}
+
+func managedRoleDispatchCmd(role string) string {
+	if runner.WriterRoles[role] {
+		return fmt.Sprintf("gentle-odd agent run --role %s --cwd <repo> --surface <glob> --prompt-file <scratch-file>", role)
+	}
+	return fmt.Sprintf("gentle-odd agent run --role %s --cwd <repo> --prompt-file <scratch-file>", role)
 }
 
 func extractNativeAgentParams(args map[string]any) (role, model string) {
