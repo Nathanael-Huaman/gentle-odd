@@ -256,6 +256,8 @@ var childHeadlessSettingsJSON = func() string {
 		"rg", "sort", "find", "sed", "codesign", "git", "go", "node",
 		"npm", "pnpm", "yarn", "bun", "cargo", "pytest", "jest", "vitest",
 		"mocha", "rspec", "phpunit", "tsc", "agy",
+		// Writer-only surface-bounded asset commands (guard.checkChildCallExpr; denied for gentle-ai-verify and read-only roles)
+		"mkdir", "cp",
 	}
 	allow := make([]string, len(tools))
 	for i, tool := range tools {
@@ -1125,17 +1127,26 @@ func shellSingleQuote(s string) string {
 }
 
 func prependVerifierScratchContext(prompt, scratchDir, origRepoRoot string) string {
+	return prependVerifierScratchContextWithCleanup(prompt, scratchDir, origRepoRoot, false)
+}
+
+func prependVerifierScratchContextWithCleanup(prompt, scratchDir, origRepoRoot string, keepScratch bool) string {
 	if strings.TrimSpace(scratchDir) == "" || strings.TrimSpace(origRepoRoot) == "" {
 		return prompt
 	}
 	quotedScratch := shellSingleQuote(scratchDir)
 	quotedRepoRoot := shellSingleQuote(origRepoRoot)
+	cleanupLine := "- Scratch cleanup: `gentle-odd` automatically deletes this scratch directory on exit (do NOT run `rm -rf`); report `scratch_dir: <path> (auto-cleaned on exit)` rather than `(parent to remove)`."
+	if keepScratch {
+		cleanupLine = "- Scratch cleanup: `--keep-scratch` is active, so this scratch directory persists after exit; report `scratch_dir: <path> (parent to remove)` so the parent removes it."
+	}
 	notice := fmt.Sprintf(
 		"## Runner-Provisioned Verifier Scratch Context\n"+
 			"- Isolated scratch cwd: %s (exported from `git archive HEAD` — no `.git` dir; repo `node_modules` and untracked `vendor` dirs are symlink-bridged; package-manager caches point to a disposable temp dir).\n"+
+			"%s\n"+
 			"- Original repository root (`GENTLE_ODD_REPO_ROOT`): %s — use read-only `git -C %s diff|show|log|status` (pass the literal repository path directly rather than a `$...` shell variable, as the child guard blocks variable expansion in `-C`) instead of running `git status` inside scratch.\n"+
 			"- For Go monorepos where `go.mod` is in `<subdir>`, run `go -C <subdir> test ./...` and `go -C <subdir> vet ./...` (`-C` before the subcommand; no `cd` or synthetic `go.work` needed).",
-		quotedScratch, quotedRepoRoot, quotedRepoRoot,
+		quotedScratch, cleanupLine, quotedRepoRoot, quotedRepoRoot,
 	)
 	if strings.TrimSpace(prompt) == "" {
 		return notice
@@ -1313,7 +1324,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		cmdCwd = scratchDir
 		spec.Cwd = scratchDir
 		if origRepoRoot != "" {
-			spec.Prompt = prependVerifierScratchContext(spec.Prompt, scratchDir, origRepoRoot)
+			spec.Prompt = prependVerifierScratchContextWithCleanup(spec.Prompt, scratchDir, origRepoRoot, spec.KeepScratch)
 		}
 	}
 
@@ -1369,11 +1380,27 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 	childEnv = append(childEnv, cacheEnv...)
 
 	telemetryRoot := resolveTelemetryRepoRoot(cmdCwd, spec.TelemetryCwd, repoRootEnv)
-	sessionID := telemetry.ActiveSessionIDFromEnv()
-	if scopeID := telemetry.ActiveScopeIDFromEnv(); scopeID != "" && sessionID != "" {
-		_ = telemetry.BindScope(scopeID, telemetryRoot, sessionID)
+	envSessionID := telemetry.ActiveSessionIDFromEnv()
+	sessionID := envSessionID
+	scopeID := telemetry.ActiveScopeIDFromEnv()
+	if sessionID == "" && scopeID != "" {
+		if convID, ok := telemetry.ResolveScopeConversation(scopeID, telemetryRoot); ok && convID != "" {
+			sessionID = convID
+		}
+	}
+	if scopeID != "" && envSessionID != "" {
+		_ = telemetry.BindScope(scopeID, telemetryRoot, envSessionID)
 	}
 	agentRunID, _ := telemetry.StartAgentForSession(telemetryRoot, sessionID, spec.Role, resolved.Model, resolved.Effort)
+	recordRetryAttemptUsage := func(model, rawOutput string) {
+		u, ok := telemetry.ParseAgyUsageJSON([]byte(rawOutput))
+		if !ok {
+			return
+		}
+		if u.InputTokens > 0 || u.OutputTokens > 0 || u.ThinkingTokens > 0 || u.CacheReadTokens > 0 || u.TotalTokens > 0 {
+			_ = telemetry.RecordModelUsageForSession(telemetryRoot, sessionID, model, u)
+		}
+	}
 	finishTelemetry := func(res RunResult, rawOutput string, runErr error) {
 		usage, hasUsage := telemetry.ParseAgyUsageJSON([]byte(rawOutput))
 		var usagePtr *telemetry.TokenUsage
@@ -1426,7 +1453,13 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 		cmd.Stderr = &stderr
 
 		start := time.Now()
-		runErr := cmd.Run()
+		runErr := cmd.Start()
+		if runErr == nil {
+			if cmd.Process != nil && agentRunID != "" {
+				_ = telemetry.SetAgentPIDForSession(telemetryRoot, sessionID, agentRunID, cmd.Process.Pid)
+			}
+			runErr = cmd.Wait()
+		}
 		elapsed := time.Since(start).Milliseconds()
 		cancel()
 
@@ -1481,6 +1514,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 					if isQuotaCooldownError(rawOutput, res.Stderr) {
 						quotaFailedModels = append(quotaFailedModels, model)
 					}
+					recordRetryAttemptUsage(model, rawOutput)
 					continue
 				}
 				finishTelemetry(res, rawOutput, failErr)
@@ -1498,6 +1532,7 @@ func runTask(ctx context.Context, spec TaskSpec, parallelBatch bool) (RunResult,
 			if isQuotaCooldownError(res.Stderr, rawOutput, errMsg) {
 				quotaFailedModels = append(quotaFailedModels, model)
 			}
+			recordRetryAttemptUsage(model, rawOutput)
 			continue
 		}
 		finishTelemetry(res, rawOutput, runErr)

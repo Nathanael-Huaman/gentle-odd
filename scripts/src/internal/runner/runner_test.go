@@ -762,11 +762,13 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 		"rg", "sort", "find", "sed", "codesign", "git", "go", "node",
 		"npm", "pnpm", "yarn", "bun", "cargo", "pytest", "jest", "vitest",
 		"mocha", "rspec", "phpunit", "tsc", "agy",
+		// Writer-only surface-bounded asset commands (guard.checkChildCallExpr)
+		"mkdir", "cp",
 	}
 
 	deniedOrRemoved := []string{
 		"sh", "bash", "env", "timeout", "gentle-odd", "gentle-ai",
-		"rm", "mv", "cp", "chmod", "python", "python3", "mktemp", "mkdir",
+		"rm", "mv", "chmod", "python", "python3", "mktemp",
 		"touch", "make", "cmake", "pip", "uv", "npx", "rustc", "mvn",
 		"gradle", "dotnet", "ruby", "bundle", "php", "composer", "swift",
 		"zig", "awk", "uniq", "jq", "printf", "test",
@@ -781,6 +783,16 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 		"codesign": "codesign --verify bin",
 		"go":       "go version",
 		"tsc":      "tsc --noEmit",
+		"mkdir":    "mkdir -p src/newdir",
+		"cp":       "cp src/a.txt src/b.txt",
+	}
+
+	guardRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(guardRepo, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(guardRepo, "src", "a.txt"), []byte("asset"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, role := range []string{"gentle-ai-worker", "jd-fix-agent", "gentle-ai-verify"} {
@@ -826,7 +838,7 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 			if head == "true" || head == "false" || head == "pwd" || head == "ls" {
 				cmd = head
 			}
-			reason, blocked := guard.CheckChildShellMutationForRole(cmd, "/repo", false, []string{"src/**"}, "gentle-ai-worker", "/tmp")
+			reason, blocked := guard.CheckChildShellMutationForRole(cmd, guardRepo, false, []string{"src/**"}, "gentle-ai-worker", guardRepo)
 			if blocked {
 				if strings.Contains(reason, "blocked disallowed shell/wrapper") || strings.Contains(reason, "is not in the child run_command allowlist") {
 					t.Errorf("entry %q blocked as disallowed/unallowlisted head by guard (%q): %s", entry, cmd, reason)
@@ -837,9 +849,19 @@ func TestChildHeadlessSettingsJSON(t *testing.T) {
 			if override, ok := validCmdOverride[head]; ok {
 				validCmd = override
 			}
-			if reason, blocked := guard.CheckChildShellMutationForRole(validCmd, "/repo", false, []string{"src/**"}, "gentle-ai-worker", "/tmp"); blocked {
+			if reason, blocked := guard.CheckChildShellMutationForRole(validCmd, guardRepo, false, []string{"src/**"}, "gentle-ai-worker", guardRepo); blocked {
 				t.Errorf("valid command %q for entry %q unexpectedly blocked by guard: %s", validCmd, entry, reason)
 			}
+		}
+	}
+
+	// Guard defense-in-depth: mkdir/cp remain blocked for gentle-ai-verify and read-only roles.
+	for _, cmd := range []string{"mkdir -p src/newdir", "cp src/a.txt src/b.txt"} {
+		if _, blocked := guard.CheckChildShellMutationForRole(cmd, guardRepo, false, []string{"src/**"}, "gentle-ai-verify", guardRepo); !blocked {
+			t.Errorf("guard must block %q for gentle-ai-verify", cmd)
+		}
+		if _, blocked := guard.CheckChildShellMutationForRole(cmd, guardRepo, true, nil, "gentle-ai-explore", guardRepo); !blocked {
+			t.Errorf("guard must block %q for gentle-ai-explore", cmd)
 		}
 	}
 }
@@ -889,6 +911,9 @@ func TestBuildAgyArgsExploreCodegraphSettings(t *testing.T) {
 	}
 	if !slices.Equal(parsed.Permissions.Allow, []string{"command(codegraph)"}) {
 		t.Fatalf("explore .codegraph settings allow = %v, want [command(codegraph)]", parsed.Permissions.Allow)
+	}
+	if strings.Contains(exploreCodegraphHeadlessSettingsJSON, "command(mkdir)") || strings.Contains(exploreCodegraphHeadlessSettingsJSON, "command(cp)") {
+		t.Errorf("exploreCodegraphHeadlessSettingsJSON must NOT include mkdir or cp: %s", exploreCodegraphHeadlessSettingsJSON)
 	}
 	if ChildHeadlessSettingsJSONForCwd("gentle-ai-explore", repoWithCodegraph) != args[settingsIdx+1] {
 		t.Errorf("ChildHeadlessSettingsJSONForCwd mismatch for gentle-ai-explore with .codegraph/")
@@ -2336,8 +2361,9 @@ printf '{"status":"SUCCESS","response":"ok","usage":{"input_tokens":150,"output_
 		t.Errorf("unexpected gemini-4-neon-high usage: %+v", m)
 	}
 
-	// 3. When ANTIGRAVITY_CONVERSATION_ID is empty, legacy repo state is preserved.
+	// 3. When both ANTIGRAVITY_CONVERSATION_ID and GENTLE_ODD_SESSION_SCOPE are empty, legacy repo state is preserved.
 	t.Setenv(telemetry.EnvAntigravityConversationID, "")
+	t.Setenv(telemetry.EnvSessionScope, "")
 	if _, err := RunTask(context.Background(), TaskSpec{
 		ID:     "exp-legacy",
 		Role:   "gentle-ai-explore",
@@ -4588,10 +4614,38 @@ printf '{"status":"SUCCESS","response":"ok"}\n'
 		"git -C " + shellSingleQuoteRunnerTest(eval(repoDir)) + " diff|show|log|status",
 		"go -C <subdir> test",
 		shellSingleQuoteRunnerTest(eval(res.ScratchDir)),
+		"(auto-cleaned on exit)",
 		origPrompt,
 	} {
 		if !strings.Contains(captured, want) {
 			t.Errorf("verifier scratch prompt missing %q:\n%s", want, captured)
+		}
+	}
+	if strings.Contains(captured, "so the parent removes it") {
+		t.Errorf("auto-cleaned verifier scratch prompt must NOT ask parent to remove scratch:\n%s", captured)
+	}
+
+	// 1b. Verifier with --keep-scratch instructs reporting (parent to remove).
+	resKeep, err := RunTask(context.Background(), TaskSpec{
+		ID:             "v-ctx-scratch-keep",
+		Role:           "gentle-ai-verify",
+		Cwd:            repoDir,
+		IsolateScratch: true,
+		KeepScratch:    true,
+		Prompt:         origPrompt,
+	})
+	if err != nil {
+		t.Fatalf("RunTask verifier --scratch --keep-scratch failed: %v res=%+v", err, resKeep)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(resKeep.ScratchDir) })
+	capturedKeepBytes, err := os.ReadFile(promptOutFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capturedKeep := string(capturedKeepBytes)
+	for _, want := range []string{"--keep-scratch", "(parent to remove)"} {
+		if !strings.Contains(capturedKeep, want) {
+			t.Errorf("keep-scratch verifier prompt missing %q:\n%s", want, capturedKeep)
 		}
 	}
 	if strings.Contains(captured, `git -C "$GENTLE_ODD_REPO_ROOT"`) || strings.Contains(captured, `git -C $GENTLE_ODD_REPO_ROOT`) {
@@ -5955,6 +6009,218 @@ exit 1
 	if store := loadCooldownStore(); len(store.Models) != 0 {
 		t.Fatalf("non-zero exit with denied_actions must not record cooldowns, got %+v", store.Models)
 	}
+}
+
+func TestRunnerScopeFallbackAndAgentPID(t *testing.T) {
+	dir := organicWorkspace(t, "")
+	clearRunnerChildAndOutputEnv(t)
+
+	boundSessionID := "conv-bound-scope-s4"
+	scopeID := "scope-bound-s4"
+	if err := telemetry.InitScope(scopeID, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := telemetry.BindScope(scopeID, dir, boundSessionID); err != nil {
+		t.Fatal(err)
+	}
+	// ANTIGRAVITY_CONVERSATION_ID is intentionally empty; runner must fall back to GENTLE_ODD_SESSION_SCOPE.
+	t.Setenv(telemetry.EnvAntigravityConversationID, "")
+	t.Setenv(telemetry.EnvSessionScope, scopeID)
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "agy-scope-pid.sh")
+	script := `#!/bin/sh
+printf '{"status":"SUCCESS","response":"ok","usage":{"input_tokens":200,"output_tokens":40,"thinking_tokens":10,"cache_read_tokens":50,"total_tokens":300}}\n'
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvAgyBin, stub)
+
+	res, err := RunTask(context.Background(), TaskSpec{
+		ID:     "exp-scope-fb",
+		Role:   "gentle-ai-explore",
+		Cwd:    dir,
+		Model:  "gemini-4-carbon-low",
+		Prompt: "scan",
+	})
+	if err != nil {
+		t.Fatalf("RunTask failed: %v res=%+v", err, res)
+	}
+	if _, err := os.Stat(telemetry.RepoStatePath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("legacy RepoStatePath must NOT be written when GENTLE_ODD_SESSION_SCOPE resolves a session; stat err=%v", err)
+	}
+	st, err := telemetry.LoadSessionState(dir, boundSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Agents) != 1 || st.Agents[0].Status != "done" {
+		t.Fatalf("expected 1 done agent in bound session %q, got %+v", boundSessionID, st.Agents)
+	}
+	if st.Agents[0].PID <= 0 {
+		t.Fatalf("expected recorded child PID > 0 on agent entry, got %+v", st.Agents[0])
+	}
+	if m := st.Models["gemini-4-carbon-low"]; m.Runs != 1 || m.Usage.TotalTokens != 300 {
+		t.Fatalf("expected model usage on bound session, got %+v", m)
+	}
+}
+
+func TestRunnerFallbackRetryRecordsFailedAttemptUsage(t *testing.T) {
+	t.Run("non-zero retryable failure records attempt 1 and attempt 2 without double counting", func(t *testing.T) {
+		dir := organicWorkspace(t, "")
+		clearRunnerChildAndOutputEnv(t)
+
+		sessionID := "conv-retry-usage-s7"
+		t.Setenv(telemetry.EnvAntigravityConversationID, sessionID)
+
+		stubDir := t.TempDir()
+		stub := filepath.Join(stubDir, "agy-retry-usage.sh")
+		script := `#!/bin/sh
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+if [ "$MODEL" = "gemini-4-carbon-low" ]; then
+  printf '{"status":"ERROR","response":"","usage":{"input_tokens":111,"output_tokens":22,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":133}}\n'
+  echo "429 resource_exhausted quota exceeded" >&2
+  exit 1
+fi
+printf '{"status":"SUCCESS","response":"ok-fallback","usage":{"input_tokens":500,"output_tokens":100,"thinking_tokens":0,"cache_read_tokens":200,"total_tokens":800}}\n'
+`
+		if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvAgyBin, stub)
+
+		res, err := RunTask(context.Background(), TaskSpec{
+			ID:     "exp-retry-usage",
+			Role:   "gentle-ai-explore",
+			Cwd:    dir,
+			Prompt: "scan",
+		})
+		if err != nil {
+			t.Fatalf("expected fallback success, got err=%v res=%+v", err, res)
+		}
+		if !res.FallbackUsed || res.Model != "gemini-4-hydrogen-low" {
+			t.Fatalf("unexpected fallback result: %+v", res)
+		}
+
+		st, err := telemetry.LoadSessionState(dir, sessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m1 := st.Models["gemini-4-carbon-low"]
+		if m1.Runs != 1 || m1.Usage.InputTokens != 111 || m1.Usage.OutputTokens != 22 || m1.Usage.TotalTokens != 133 {
+			t.Fatalf("expected failed attempt 1 usage recorded once for gemini-4-carbon-low, got %+v", m1)
+		}
+		m2 := st.Models["gemini-4-hydrogen-low"]
+		if m2.Runs != 1 || m2.Usage.InputTokens != 500 || m2.Usage.OutputTokens != 100 || m2.Usage.CacheReadTokens != 200 || m2.Usage.TotalTokens != 800 {
+			t.Fatalf("expected successful attempt 2 usage recorded once for gemini-4-hydrogen-low, got %+v", m2)
+		}
+	})
+
+	t.Run("exit-0 retryable ERROR records failed attempt usage and skips zero-usage attempts", func(t *testing.T) {
+		dir := organicWorkspace(t, "")
+		clearRunnerChildAndOutputEnv(t)
+
+		sessionID := "conv-retry-exit0-usage-s7"
+		t.Setenv(telemetry.EnvAntigravityConversationID, sessionID)
+
+		stubDir := t.TempDir()
+		stub := filepath.Join(stubDir, "agy-retry-exit0-usage.sh")
+		script := `#!/bin/sh
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+if [ "$MODEL" = "gemini-4-carbon-low" ]; then
+  printf '{"status":"ERROR","response":"","usage":{"input_tokens":50,"output_tokens":10,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":60}}\n'
+  echo "429 quota exceeded" >&2
+  exit 0
+fi
+printf '{"status":"SUCCESS","response":"ok","usage":{"input_tokens":300,"output_tokens":50,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":350}}\n'
+`
+		if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvAgyBin, stub)
+
+		res, err := RunTask(context.Background(), TaskSpec{
+			ID:     "exp-retry-exit0-usage",
+			Role:   "gentle-ai-explore",
+			Cwd:    dir,
+			Prompt: "scan",
+		})
+		if err != nil {
+			t.Fatalf("expected fallback success, got err=%v res=%+v", err, res)
+		}
+		st, err := telemetry.LoadSessionState(dir, sessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m1 := st.Models["gemini-4-carbon-low"]
+		if m1.Runs != 1 || m1.Usage.TotalTokens != 60 {
+			t.Fatalf("expected exit-0 retryable attempt 1 usage recorded once, got %+v", m1)
+		}
+		m2 := st.Models["gemini-4-hydrogen-low"]
+		if m2.Runs != 1 || m2.Usage.TotalTokens != 350 {
+			t.Fatalf("expected attempt 2 usage recorded once, got %+v", m2)
+		}
+
+		// Zero-usage retryable failure must NOT increment Runs for the failed model.
+		zeroSessionID := "conv-retry-zero-usage-s7"
+		t.Setenv(telemetry.EnvAntigravityConversationID, zeroSessionID)
+		zeroStub := filepath.Join(stubDir, "agy-retry-zero-usage.sh")
+		zeroScript := `#!/bin/sh
+MODEL=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    MODEL="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+if [ "$MODEL" = "gemini-4-carbon-low" ]; then
+  echo "429 quota exceeded" >&2
+  exit 1
+fi
+printf '{"status":"SUCCESS","response":"ok","usage":{"input_tokens":100,"output_tokens":20,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":120}}\n'
+`
+		if err := os.WriteFile(zeroStub, []byte(zeroScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvAgyBin, zeroStub)
+
+		if _, err := RunTask(context.Background(), TaskSpec{
+			ID:     "exp-retry-zero-usage",
+			Role:   "gentle-ai-explore",
+			Cwd:    dir,
+			Prompt: "scan",
+		}); err != nil {
+			t.Fatalf("expected fallback success, got %v", err)
+		}
+		stZero, err := telemetry.LoadSessionState(dir, zeroSessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m, exists := stZero.Models["gemini-4-carbon-low"]; exists || m.Runs != 0 {
+			t.Fatalf("zero-usage retryable failure must NOT create or increment model entry, got %+v (exists=%v)", m, exists)
+		}
+		if m := stZero.Models["gemini-4-hydrogen-low"]; m.Runs != 1 || m.Usage.TotalTokens != 120 {
+			t.Fatalf("expected successful fallback model entry, got %+v", m)
+		}
+	})
 }
 
 
