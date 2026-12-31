@@ -30,12 +30,13 @@ high-risk item (1-6)        -> independent gentle-ai-verify + RDD assess/4R revi
 
 ## Choosing Dispatch Path
 
-1. **Per-role exact model / effort / fallback / JSON schema** (`agy -p --model`):
+1. **Managed ODD roles — mandatory when profile configures a model** (`gentle-ai-explore`, `gentle-ai-worker`, `gentle-ai-verify`, `review-*`, `jd-judge-a`, `jd-judge-b`, `jd-fix-agent` — per-role exact model / effort / fallback / JSON schema via `agy -p --model`):
    - Single child: `gentle-odd agent run --role <role> --cwd <repo> --prompt-file <file> [--surface <glob>...]`
    - Parallel disjoint workers, 4R lenses, or Judgment Day judges: `gentle-odd agent run-parallel --spec <tasks.json>`
    - Enforces `GENTLE_ODD_CHILD=1`, max depth 1, read-only sandboxing, and runtime `Allowed edit surfaces`.
-2. **Native Antigravity subagent tier routing** (`inherit` / `flash` / `pro`):
-   - Call `invoke_subagent` using the bundled roles in `agents/` (`gentle-ai-explore`, `gentle-ai-worker`, `gentle-ai-verify`).
+2. **Native Antigravity subagents via `invoke_subagent`** (unmanaged generic roles or `(inherit)` only):
+   - Restricted to unmanaged generic roles (`research`, `image-generator`, `self`) or managed roles whose active profile explicitly leaves the model empty (`(inherit)`).
+   - `PreToolUse` blocks native `invoke_subagent` for managed ODD roles with a configured profile model.
 
 ## Detailed References
 
