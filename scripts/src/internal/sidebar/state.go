@@ -45,7 +45,12 @@ var (
 	engramHTTPClient      = &http.Client{Timeout: engramTimeout}
 	engramProbeMu         sync.RWMutex
 	engramMCPProcessProbe = defaultEngramMCPProcessProbe
+	rddProbeMu            sync.RWMutex
+	rddStatusFn           = rdd.Status
+	rddAssessFn           = rdd.Assess
 )
+
+const emptyTreeSHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 // TaskItem represents one parsed task line from odd/tasks/*.md.
 type TaskItem struct {
@@ -68,6 +73,7 @@ type GitSummary struct {
 	IsRepo        bool   `json:"is_repo"`
 	RepoName      string `json:"repo_name"`
 	Branch        string `json:"branch"`
+	HeadSHA       string `json:"head_sha,omitempty"`
 	DirtyCount    int    `json:"dirty_count"`
 	AddedLines    int    `json:"added_lines"`
 	DeletedLines  int    `json:"deleted_lines"`
@@ -173,7 +179,7 @@ func CollectSnapshot(ctx context.Context, cwd string, opts CollectOptions) *Snap
 	return snap
 }
 
-// CollectSlowSnapshot runs git, profile, RDD, and Engram probes.
+// CollectSlowSnapshot runs git, profile, RDD, and Engram probes concurrently.
 func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) SlowSnapshot {
 	if ctx == nil {
 		ctx = context.Background()
@@ -182,23 +188,44 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 		now = time.Now().UTC()
 	}
 
-	gitSum := collectGitSummary(ctx, repoRoot)
+	var (
+		gitSum     GitSummary
+		rddSum     rddStatusSummary
+		mode       string
+		profile    string
+		profSource string
+		engOK      bool
+		engVer     string
+		engMode    string
+		wg         sync.WaitGroup
+	)
 
-	eff := profiles.ResolveEffectiveMode(repoRoot)
-	mode := eff.Mode
-	profile := eff.Profile
-	profSource := "default"
-	if pName, pSrc, _, err := profiles.ResolveEffectiveProfile(repoRoot); err == nil {
-		if pName != "" {
-			profile = pName
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		gitSum = collectGitSummary(ctx, repoRoot)
+		rddSum = collectRDDStatus(repoRoot, gitSum)
+	}()
+	go func() {
+		defer wg.Done()
+		eff := profiles.ResolveEffectiveMode(repoRoot)
+		mode = eff.Mode
+		profile = eff.Profile
+		profSource = "default"
+		if pName, pSrc, _, err := profiles.ResolveEffectiveProfile(repoRoot); err == nil {
+			if pName != "" {
+				profile = pName
+			}
+			if pSrc != "" {
+				profSource = pSrc
+			}
 		}
-		if pSrc != "" {
-			profSource = pSrc
-		}
-	}
-
-	rddSum := collectRDDStatus(repoRoot, gitSum)
-	engOK, engVer, engMode := probeEngram(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		engOK, engVer, engMode = probeEngram(ctx)
+	}()
+	wg.Wait()
 
 	return SlowSnapshot{
 		CollectedAt:       now,
@@ -249,11 +276,14 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 	if viewMode == ViewProject {
 		_ = telemetry.SyncAllRepoSessionTranscripts(repoRoot)
 		live, _ := telemetry.LoadProjectAggregateState(repoRoot)
-		finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, true)
+		finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, true, true)
 		return
 	}
 
 	targetSessionID := strings.TrimSpace(opts.SessionID)
+	if targetSessionID != "" && len(sessions) > 0 && !sessionListContains(sessions, targetSessionID) {
+		targetSessionID = sessions[0].ConversationID
+	}
 	if targetSessionID == "" && scopeID != "" {
 		convID, _ := telemetry.ResolveScopeConversation(scopeID, repoRoot)
 		if convID == "" {
@@ -266,7 +296,7 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 				Models:            map[string]telemetry.ModelUsageEntry{},
 				TranscriptCursors: map[string]telemetry.TranscriptCursor{},
 			}
-			finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, false)
+			finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, false, false)
 			return
 		}
 		targetSessionID = convID
@@ -279,16 +309,25 @@ func MergeFastState(ctx context.Context, snap *Snapshot, repoRoot string, opts C
 		_ = telemetry.SyncSessionTranscriptsForSession(repoRoot, targetSessionID)
 		live, _ := telemetry.LoadSessionState(repoRoot, targetSessionID)
 		snap.SessionID = targetSessionID
-		finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, false)
+		finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, false, true)
 		return
 	}
 
 	_ = telemetry.SyncSessionTranscripts(repoRoot)
 	live, _ := telemetry.LoadRepoState(repoRoot)
-	finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, false)
+	finalizeLiveSnapshot(ctx, snap, repoRoot, opts, now, live, false, true)
 }
 
-func finalizeLiveSnapshot(ctx context.Context, snap *Snapshot, repoRoot string, opts CollectOptions, now time.Time, live *telemetry.RepoLiveState, useRepoTasks bool) {
+func sessionListContains(sessions []telemetry.SessionSummary, id string) bool {
+	for _, s := range sessions {
+		if s.ConversationID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func finalizeLiveSnapshot(ctx context.Context, snap *Snapshot, repoRoot string, opts CollectOptions, now time.Time, live *telemetry.RepoLiveState, useRepoTasks bool, allowRepoTaskFallback bool) {
 	if live != nil {
 		live.Prune(now)
 	}
@@ -297,7 +336,15 @@ func finalizeLiveSnapshot(ctx context.Context, snap *Snapshot, repoRoot string, 
 	if useRepoTasks {
 		snap.Tasks = ParseFeatureTasks(repoRoot)
 	} else if live != nil && live.Session.TaskFile != "" {
-		snap.Tasks = ParseFeatureTaskFile(repoRoot, live.Session.TaskFile)
+		if ft := ParseFeatureTaskFile(repoRoot, live.Session.TaskFile); ft != nil {
+			snap.Tasks = ft
+		} else if allowRepoTaskFallback {
+			snap.Tasks = activeIncompleteFeatureTasks(repoRoot)
+		} else {
+			snap.Tasks = nil
+		}
+	} else if allowRepoTaskFallback {
+		snap.Tasks = activeIncompleteFeatureTasks(repoRoot)
 	} else {
 		snap.Tasks = nil
 	}
@@ -411,6 +458,9 @@ func collectGitSummary(ctx context.Context, repoRoot string) GitSummary {
 			sum.Branch = short
 		}
 	}
+	if head, hErr := runGitTimeout(ctx, repoRoot, "rev-parse", "HEAD"); hErr == nil && head != "" {
+		sum.HeadSHA = head
+	}
 
 	if porcelain, pErr := runGitRawTimeout(ctx, repoRoot, "status", "--porcelain"); pErr == nil {
 		for _, line := range strings.Split(strings.TrimRight(porcelain, "\r\n"), "\n") {
@@ -423,10 +473,15 @@ func collectGitSummary(ctx context.Context, repoRoot string) GitSummary {
 
 	numstat, nErr := runGitRawTimeout(ctx, repoRoot, "diff", "--numstat", "HEAD")
 	if nErr != nil {
-		// Fallback for unborn HEAD (initial commits before first commit).
-		unstaged, _ := runGitRawTimeout(ctx, repoRoot, "diff", "--numstat")
-		staged, _ := runGitRawTimeout(ctx, repoRoot, "diff", "--cached", "--numstat")
-		numstat = unstaged + "\n" + staged
+		// Fallback for unborn HEAD (initial commits before first commit): diff against empty tree
+		// so files that are both staged and modified unstaged are not double-counted.
+		if emptyNumstat, eErr := runGitRawTimeout(ctx, repoRoot, "diff", "--numstat", emptyTreeSHA1); eErr == nil {
+			numstat = emptyNumstat
+		} else {
+			unstaged, _ := runGitRawTimeout(ctx, repoRoot, "diff", "--numstat")
+			staged, _ := runGitRawTimeout(ctx, repoRoot, "diff", "--cached", "--numstat")
+			numstat = unstaged + "\n" + staged
+		}
 	}
 	sum.AddedLines, sum.DeletedLines = parseNumstatTotals(numstat)
 
@@ -465,6 +520,7 @@ func parseNumstatTotals(raw string) (added, deleted int) {
 }
 
 func parseNumstatStats(raw string) (files, added, deleted int) {
+	seen := make(map[string]struct{})
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -474,7 +530,11 @@ func parseNumstatStats(raw string) (files, added, deleted int) {
 		if len(parts) < 3 {
 			continue
 		}
-		files++
+		filePath := strings.TrimSpace(parts[2])
+		if _, dup := seen[filePath]; !dup {
+			seen[filePath] = struct{}{}
+			files++
+		}
 		if parts[0] == "-" || parts[1] == "-" {
 			continue
 		}
@@ -486,6 +546,26 @@ func parseNumstatStats(raw string) (files, added, deleted int) {
 		}
 	}
 	return files, added, deleted
+}
+
+func currentRDDStatusFn() func(string, string) (*rdd.StatusReport, error) {
+	rddProbeMu.RLock()
+	defer rddProbeMu.RUnlock()
+	return rddStatusFn
+}
+
+func currentRDDAssessFn() func(rdd.AssessOptions) (*rdd.Assessment, error) {
+	rddProbeMu.RLock()
+	defer rddProbeMu.RUnlock()
+	return rddAssessFn
+}
+
+func isUntrackedAssessError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "untracked") || strings.Contains(msg, "--committed-only")
 }
 
 type rddStatusSummary struct {
@@ -527,10 +607,17 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) rddStatusSummary {
 		return summary
 	}
 
-	rep, statusErr := rdd.Status(repoRoot, "")
+	statusFn := currentRDDStatusFn()
+	assessFn := currentRDDAssessFn()
+
+	rep, statusErr := statusFn(repoRoot, "")
 	committedOnly := gitSum.DirtyCount == 0
-	ass, assessErr := rdd.Assess(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: committedOnly})
-	resolved := resolveRDDStatus(rep, statusErr, ass, assessErr, committedOnly)
+	ass, assessErr := assessFn(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: committedOnly})
+	if !committedOnly && isUntrackedAssessError(assessErr) {
+		committedOnly = true
+		ass, assessErr = assessFn(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: true})
+	}
+	resolved := resolveRDDStatusWithHead(rep, statusErr, ass, assessErr, committedOnly, gitSum.HeadSHA)
 	resolved.Mode = summary.Mode
 	resolved.Backend = summary.Backend
 	resolved.BackendVersion = summary.BackendVersion
@@ -539,6 +626,12 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) rddStatusSummary {
 
 // resolveRDDStatus reconciles the latest RDD receipt with the current candidate assessment.
 func resolveRDDStatus(rep *rdd.StatusReport, statusErr error, ass *rdd.Assessment, assessErr error, committedOnly bool) rddStatusSummary {
+	return resolveRDDStatusWithHead(rep, statusErr, ass, assessErr, committedOnly, "")
+}
+
+// resolveRDDStatusWithHead reconciles the latest RDD receipt with the current candidate assessment
+// and current git HEAD SHA so post-ack drift is never masked as up-to-date.
+func resolveRDDStatusWithHead(rep *rdd.StatusReport, statusErr error, ass *rdd.Assessment, assessErr error, committedOnly bool, headSHA string) rddStatusSummary {
 	var out rddStatusSummary
 	var latestHeadSHA, latestCandidateSHA string
 	if statusErr == nil && rep != nil && rep.LatestReceipt != nil {
@@ -547,6 +640,12 @@ func resolveRDDStatus(rep *rdd.StatusReport, statusErr error, ass *rdd.Assessmen
 		latestHeadSHA = strings.TrimSpace(rep.LatestReceipt.HeadSHA)
 		latestCandidateSHA = strings.TrimSpace(rep.LatestReceipt.CandidateSHA256)
 	}
+
+	currentHead := strings.TrimSpace(headSHA)
+	if currentHead == "" && assessErr == nil && ass != nil {
+		currentHead = strings.TrimSpace(ass.HeadSHA)
+	}
+	headDrifted := latestHeadSHA != "" && currentHead != "" && !strings.EqualFold(latestHeadSHA, currentHead)
 
 	ackCoversCurrent := false
 	if out.Status == "acknowledged" && assessErr == nil && ass != nil {
@@ -560,23 +659,26 @@ func resolveRDDStatus(rep *rdd.StatusReport, statusErr error, ass *rdd.Assessmen
 	if assessErr == nil && ass != nil {
 		out.Tier = ass.Tier
 		out.ReviewDue = ass.ReviewDue
-		assessHeadSHA := strings.TrimSpace(ass.HeadSHA)
+		inFlight := out.Status == "frozen" || out.Status == "approved" || out.Status == "correction_required" || out.Status == "escalated"
 		switch {
-		case out.Status == "frozen" || out.Status == "approved" || out.Status == "correction_required" || out.Status == "escalated":
-			// Active in-flight receipt takes precedence.
+		case inFlight && !headDrifted:
+			// Active in-flight receipt for the current HEAD takes precedence.
 		case ackCoversCurrent:
 			out.ReviewDue = false
 		case ass.ReviewDue:
 			out.Status = "review_due"
 			out.ReviewDue = true
-		case out.Status == "acknowledged":
-			if latestHeadSHA != "" && assessHeadSHA != "" && !strings.EqualFold(latestHeadSHA, assessHeadSHA) {
+		case out.Status == "acknowledged", inFlight:
+			if headDrifted {
 				out.Status = "up to date"
 				out.Lineage = ""
 			}
 		default:
 			out.Status = "up to date"
 		}
+	} else if (out.Status == "acknowledged" || out.Status == "approved") && headDrifted {
+		out.Status = "stale"
+		out.ReviewDue = true
 	}
 
 	if out.Status == "" {
@@ -745,9 +847,29 @@ func isShellWrapperToken(tok string) bool {
 	return ok
 }
 
-// ParseFeatureTasks scans <repoRoot>/odd/tasks/*.md, selects the most recently modified .md file,
-// and parses its `## Tasks` section into concise TaskItems.
+// ParseFeatureTasks scans <repoRoot>/odd/tasks/*.md, preferring the newest incomplete
+// feature task file over all-done files, and falling back to the newest file by ModTime.
 func ParseFeatureTasks(repoRoot string) *FeatureTasks {
+	return parseFeatureTasks(repoRoot, false)
+}
+
+func activeIncompleteFeatureTasks(repoRoot string) *FeatureTasks {
+	return parseFeatureTasks(repoRoot, true)
+}
+
+func hasIncompleteTasks(ft *FeatureTasks) bool {
+	if ft == nil {
+		return false
+	}
+	for _, it := range ft.Items {
+		if it.Status != "done" && it.Status != "skipped" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseFeatureTasks(repoRoot string, incompleteOnly bool) *FeatureTasks {
 	tasksDir := filepath.Join(repoRoot, "odd", "tasks")
 	entries, err := os.ReadDir(tasksDir)
 	if err != nil {
@@ -785,13 +907,25 @@ func ParseFeatureTasks(repoRoot string) *FeatureTasks {
 		return cands[i].name > cands[j].name
 	})
 
-	chosen := cands[0]
-	data, err := os.ReadFile(chosen.path)
-	if err != nil {
+	var newestReadable *FeatureTasks
+	for _, cand := range cands {
+		data, err := os.ReadFile(cand.path)
+		if err != nil {
+			continue
+		}
+		relFile := filepath.ToSlash(filepath.Join("odd", "tasks", cand.name))
+		ft := buildFeatureTasks(relFile, cand.name, data)
+		if newestReadable == nil {
+			newestReadable = ft
+		}
+		if hasIncompleteTasks(ft) {
+			return ft
+		}
+	}
+	if incompleteOnly {
 		return nil
 	}
-	relFile := filepath.ToSlash(filepath.Join("odd", "tasks", chosen.name))
-	return buildFeatureTasks(relFile, chosen.name, data)
+	return newestReadable
 }
 
 // ParseFeatureTaskFile validates a clean repo-relative odd/tasks/<file>.md path
@@ -881,22 +1015,53 @@ func buildFeatureTasks(relFile, fileName string, data []byte) *FeatureTasks {
 	}
 }
 
+func parseMarkdownHeading(trimmed string) (level int, text string, ok bool) {
+	if !strings.HasPrefix(trimmed, "#") {
+		return 0, "", false
+	}
+	i := 0
+	for i < len(trimmed) && trimmed[i] == '#' {
+		i++
+	}
+	if i == 0 || i >= len(trimmed) || trimmed[i] != ' ' {
+		return 0, "", false
+	}
+	return i, strings.TrimSpace(trimmed[i+1:]), true
+}
+
+func isTasksSectionHeadingText(heading string) bool {
+	low := strings.ToLower(strings.TrimSpace(heading))
+	for _, prefix := range []string{"tasks", "task list"} {
+		if low == prefix {
+			return true
+		}
+		if strings.HasPrefix(low, prefix) {
+			rest := low[len(prefix):]
+			if rest != "" && strings.ContainsRune(" \t(:—–-", rune(rest[0])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func parseTasksMarkdown(raw string) []TaskItem {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
 
 	inTasks := false
+	tasksLevel := 0
 	var items []TaskItem
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "## ") {
-			heading := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")))
-			if heading == "tasks" {
+		if level, heading, ok := parseMarkdownHeading(trimmed); ok {
+			if (level == 2 || level == 3) && isTasksSectionHeadingText(heading) {
 				inTasks = true
+				tasksLevel = level
 				continue
 			}
-			if inTasks {
+			if inTasks && level <= tasksLevel {
 				break
 			}
 			continue
@@ -916,6 +1081,7 @@ func parseTasksMarkdown(raw string) []TaskItem {
 func parseTaskLine(line string) (TaskItem, bool) {
 	var isCheckbox bool
 	var doneBox bool
+	var boxStatus string
 	var isTable bool
 	var segments []string
 	var rest string
@@ -934,6 +1100,15 @@ func parseTaskLine(line string) (TaskItem, bool) {
 		strings.HasPrefix(line, "* [x] "), strings.HasPrefix(line, "* [X] "):
 		isCheckbox = true
 		doneBox = true
+		boxStatus = "done"
+		rest = strings.TrimSpace(line[6:])
+	case strings.HasPrefix(line, "- [/] "), strings.HasPrefix(line, "* [/] "):
+		isCheckbox = true
+		boxStatus = "in_progress"
+		rest = strings.TrimSpace(line[6:])
+	case strings.HasPrefix(line, "- [-] "), strings.HasPrefix(line, "* [-] "):
+		isCheckbox = true
+		boxStatus = "skipped"
 		rest = strings.TrimSpace(line[6:])
 	case strings.HasPrefix(line, "- [ ] "), strings.HasPrefix(line, "* [ ] "):
 		isCheckbox = true
@@ -976,8 +1151,9 @@ func parseTaskLine(line string) (TaskItem, bool) {
 
 	status := "pending"
 	explicitStatus := false
-	if doneBox {
-		status = "done"
+	if boxStatus != "" {
+		status = boxStatus
+		explicitStatus = true
 	} else if bracketStatus != "" {
 		status = bracketStatus
 		explicitStatus = true

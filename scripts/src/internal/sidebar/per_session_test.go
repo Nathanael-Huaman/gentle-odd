@@ -113,17 +113,18 @@ func TestPerSessionDefaultIsolationAndTasksRule(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Default view is session (newest = sidB); TASKS must be empty because sidB never touched odd/tasks/*.md.
+	// Default view is session (newest = sidB); empty TaskFile falls back to active incomplete repo task file (beta.md) per S5,
+	// while jobs/agents/models stay isolated to Session B.
 	snapOut := captureStdout(t, func() {
 		if err := RunCLI([]string{"--snapshot", "--cwd", repo, "--no-color"}); err != nil {
 			t.Fatalf("RunCLI --snapshot failed: %v", err)
 		}
 	})
-	if !strings.Contains(snapOut, "no tasks in this session") {
-		t.Fatalf("expected empty session tasks message when Session B has no TaskFile:\n%s", snapOut)
+	if !strings.Contains(snapOut, "TASKS · beta (0/1)") || !strings.Contains(snapOut, "Beta task") {
+		t.Fatalf("expected session B with empty TaskFile to fall back to incomplete repo task file (beta):\n%s", snapOut)
 	}
-	if strings.Contains(snapOut, "Alpha task") || strings.Contains(snapOut, "Beta task") {
-		t.Fatalf("session B must not borrow repo odd/tasks/*.md without TaskFile:\n%s", snapOut)
+	if strings.Contains(snapOut, "Alpha task") {
+		t.Fatalf("session B must not borrow completed alpha.md:\n%s", snapOut)
 	}
 	if !strings.Contains(snapOut, "test-beta") || strings.Contains(snapOut, "test-alpha") {
 		t.Fatalf("session B must show only test-beta job:\n%s", snapOut)
@@ -346,7 +347,7 @@ func TestScopeLifecycleWaitingNewAndResume(t *testing.T) {
 		t.Fatalf("expected positive TotalCostUSD for Session A, got %v", snapA.TotalCostUSD)
 	}
 
-	// 3. Rebind scope (/new) to fresh Session B -> clears to $0 / empty tasks / empty jobs/agents.
+	// 3. Rebind scope (/new) to fresh Session B -> clears jobs/agents/models/$0, while empty TaskFile falls back to active incomplete repo task file (other.md) per S5.
 	sidB := "bbbb3333-1111-2222-3333-444444444444"
 	if err := telemetry.BindScope(scopeID, repo, sidB); err != nil {
 		t.Fatal(err)
@@ -356,8 +357,11 @@ func TestScopeLifecycleWaitingNewAndResume(t *testing.T) {
 		ViewMode:       ViewSession,
 		ScopeID:        scopeID,
 	})
-	if snapB.SessionID != sidB || snapB.Tasks != nil || snapB.TotalCostUSD != nil {
-		t.Fatalf("rebound /new Session B should be empty/$0, got sid=%q tasks=%+v cost=%v", snapB.SessionID, snapB.Tasks, snapB.TotalCostUSD)
+	if snapB.SessionID != sidB || snapB.TotalCostUSD != nil {
+		t.Fatalf("rebound /new Session B should be $0, got sid=%q cost=%v", snapB.SessionID, snapB.TotalCostUSD)
+	}
+	if snapB.Tasks == nil || snapB.Tasks.Feature != "other" {
+		t.Fatalf("rebound /new Session B with empty TaskFile should fall back to incomplete repo task file (other.md), got tasks=%+v", snapB.Tasks)
 	}
 	if len(snapB.Live.Jobs) != 0 || len(snapB.Live.Agents) != 0 || len(snapB.Live.Models) != 0 {
 		t.Fatalf("rebound /new Session B should have empty jobs/agents/models: %+v", snapB.Live)
@@ -904,5 +908,55 @@ func TestRunStartCLI_InitScopeErrorWarnsToStderr(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "warning:") || !strings.Contains(strings.ToLower(errOut.String()), "scope") {
 		t.Fatalf("expected scope initialization warning on stderr, got %q", errOut.String())
+	}
+}
+
+func TestMergeFastStateSessionTaskFallbackAndMissingPinnedSessionFallback(t *testing.T) {
+	isolatePerSessionEnv(t)
+	repo := t.TempDir()
+
+	tasksDir := filepath.Join(repo, "odd", "tasks")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tasksDir, "active.md"), []byte("## Tasks\n- [/] T1 | Active worker task | in_progress\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tasksDir, "explicit.md"), []byte("## Tasks\n- [x] T1 | Explicit done | done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sidActive := "aaaa5555-1111-2222-3333-444444444444"
+	if err := telemetry.RecordStatuslineForSession(repo, sidActive, "gemini-4-hydrogen-high", 20, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Session view with empty TaskFile falls back to incomplete active repo task file.
+	snap := &Snapshot{}
+	MergeFastState(context.Background(), snap, repo, CollectOptions{
+		CacheOnlyQuota: true,
+		ViewMode:       ViewSession,
+		SessionID:      "pruned-ghost-session-id",
+	}, time.Now().UTC())
+	// Missing pinned session must auto-fallback to sessions[0].
+	if snap.SessionID != sidActive {
+		t.Fatalf("missing pinned SessionID should fall back to %q, got %q", sidActive, snap.SessionID)
+	}
+	if snap.Tasks == nil || snap.Tasks.Feature != "active" {
+		t.Fatalf("expected session fallback to incomplete active.md, got %+v", snap.Tasks)
+	}
+
+	// 2. Explicit existing TaskFile remains authoritative even if all-done.
+	if err := telemetry.RecordSessionTaskFile(repo, sidActive, "odd/tasks/explicit.md"); err != nil {
+		t.Fatal(err)
+	}
+	snapExplicit := &Snapshot{}
+	MergeFastState(context.Background(), snapExplicit, repo, CollectOptions{
+		CacheOnlyQuota: true,
+		ViewMode:       ViewSession,
+		SessionID:      sidActive,
+	}, time.Now().UTC())
+	if snapExplicit.Tasks == nil || snapExplicit.Tasks.Feature != "explicit" {
+		t.Fatalf("explicit TaskFile must stay authoritative, got %+v", snapExplicit.Tasks)
 	}
 }

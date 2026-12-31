@@ -534,6 +534,12 @@ func renderTasksSection(snap *Snapshot, folded bool, innerW int, color bool) []s
 		case "in_progress":
 			glyph = cliout.Style("◐", cliout.Amber, color)
 			titleStyled = title
+		case "failed":
+			glyph = cliout.Style("✗", cliout.Red, color)
+			titleStyled = cliout.Style(title, cliout.Red, color)
+		case "skipped":
+			glyph = cliout.Style("–", cliout.Dim, color)
+			titleStyled = cliout.Style(title, cliout.Dim, color)
 		default:
 			glyph = cliout.Style("○", cliout.Dim, color)
 			titleStyled = cliout.Style(title, cliout.Dim, color)
@@ -766,6 +772,11 @@ func formatRDDStatusText(snap *Snapshot, color bool) string {
 			detail = "high_risk"
 		}
 		return cliout.Style("⚠ review due", cliout.Amber, color) + cliout.Style(" ("+detail+")", cliout.Dim, color)
+	case "stale":
+		if lineage != "" {
+			return cliout.Style("⚠ stale", cliout.Amber, color) + cliout.Style(" ("+lineage+")", cliout.Dim, color)
+		}
+		return cliout.Style("⚠ stale", cliout.Amber, color)
 	case "off":
 		return cliout.Style("○ off", cliout.Dim, color)
 	case "no git":
@@ -778,13 +789,17 @@ func formatRDDStatusText(snap *Snapshot, color bool) string {
 }
 
 func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool) []string {
-	var models []telemetry.ModelUsageEntry
+	type keyedModel struct {
+		key   string
+		entry telemetry.ModelUsageEntry
+	}
+	var models []keyedModel
 	totalRuns := 0
 	var totalIn, totalCache int64
 
 	if snap.Live != nil {
-		for _, entry := range snap.Live.Models {
-			models = append(models, entry)
+		for key, entry := range snap.Live.Models {
+			models = append(models, keyedModel{key: key, entry: entry})
 			totalRuns += entry.Runs
 			totalIn += entry.Usage.InputTokens
 			totalCache += entry.Usage.CacheReadTokens
@@ -802,20 +817,48 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 	}
 
 	sort.Slice(models, func(i, j int) bool {
-		if models[i].Runs != models[j].Runs {
-			return models[i].Runs > models[j].Runs
+		if models[i].entry.Runs != models[j].entry.Runs {
+			return models[i].entry.Runs > models[j].entry.Runs
 		}
-		if models[i].Usage.TotalTokens != models[j].Usage.TotalTokens {
-			return models[i].Usage.TotalTokens > models[j].Usage.TotalTokens
+		if models[i].entry.Usage.TotalTokens != models[j].entry.Usage.TotalTokens {
+			return models[i].entry.Usage.TotalTokens > models[j].entry.Usage.TotalTokens
 		}
-		return models[i].Model < models[j].Model
+		return models[i].entry.Model < models[j].entry.Model
 	})
 
 	globalHit, hasGlobalHit := telemetry.CacheHitPct(telemetry.TokenUsage{
 		InputTokens:     totalIn,
 		CacheReadTokens: totalCache,
 	})
-	totalCost, pricedCount, _ := telemetry.TotalEstimatedCostUSD(snap.Live.Models)
+
+	hasSnapCosts := snap.TotalCostUSD != nil && snap.ModelCostUSD != nil
+	var totalCost float64
+	pricedCount := 0
+	unpricedCount := 0
+	if hasSnapCosts {
+		totalCost = *snap.TotalCostUSD
+		for _, km := range models {
+			mapKey := strings.TrimSpace(km.key)
+			if mapKey == "" {
+				mapKey = strings.TrimSpace(km.entry.Model)
+			}
+			if _, ok := snap.ModelCostUSD[mapKey]; ok {
+				pricedCount++
+			} else if modelHasTokens(km.entry.Usage) {
+				unpricedCount++
+			}
+		}
+	} else {
+		var allUnpriced int
+		totalCost, pricedCount, allUnpriced = telemetry.TotalEstimatedCostUSD(snap.Live.Models)
+		if allUnpriced > 0 {
+			for _, km := range models {
+				if _, ok := telemetry.EstimateCostUSD(km.entry.Model, km.entry.Usage); !ok && modelHasTokens(km.entry.Usage) {
+					unpricedCount++
+				}
+			}
+		}
+	}
 
 	var header string
 	switch {
@@ -828,22 +871,39 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 	default:
 		header = fmt.Sprintf("MODEL USAGE · %d runs", totalRuns)
 	}
+	if pricedCount > 0 && unpricedCount > 0 {
+		header += fmt.Sprintf(" (+%d unpriced)", unpricedCount)
+	}
 	if folded {
 		return []string{sectionTitle("▸ "+header, color)}
 	}
 
 	lines := []string{sectionTitle(header, color)}
-	for i, m := range models {
+	for i, km := range models {
 		if i > 0 {
 			lines = append(lines, "")
 		}
+		m := km.entry
 		name := ShortModelName(m.Model)
 		if name == "" {
 			name = "unknown"
 		}
 		line1 := cliout.Style(name, cliout.Cyan, color) + cliout.Style(fmt.Sprintf(" (%d×)", m.Runs), cliout.Dim, color)
-		if cost, ok := telemetry.EstimateCostUSD(m.Model, m.Usage); ok {
+		var cost float64
+		var hasCost bool
+		if hasSnapCosts {
+			mapKey := strings.TrimSpace(km.key)
+			if mapKey == "" {
+				mapKey = strings.TrimSpace(m.Model)
+			}
+			cost, hasCost = snap.ModelCostUSD[mapKey]
+		} else {
+			cost, hasCost = telemetry.EstimateCostUSD(m.Model, m.Usage)
+		}
+		if hasCost {
 			line1 += cliout.Style(" · "+FormatCostUSD(cost), cliout.Amber, color)
+		} else if modelHasTokens(m.Usage) {
+			line1 += cliout.Style(" · n/a", cliout.Dim, color)
 		}
 		lines = append(lines, line1)
 
@@ -858,6 +918,10 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 	}
 	_ = innerW
 	return lines
+}
+
+func modelHasTokens(u telemetry.TokenUsage) bool {
+	return u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadTokens > 0 || u.TotalTokens > 0
 }
 
 func renderQuotaSection(snap *Snapshot, now time.Time, folded bool, innerW int, color bool) []string {

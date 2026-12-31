@@ -1340,3 +1340,24 @@ func jsonNumberString(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+func TestRenderStatuslineStaleWarningColor(t *testing.T) {
+	data := StatuslineData{
+		Mode:       "organic",
+		Branch:     "feat/demo",
+		ContextPct: -1,
+		RDDStatus:  "stale",
+	}
+	plain := renderStatusline(data, false)
+	if !strings.Contains(plain, "RDD stale") {
+		t.Fatalf("plain statusline missing 'RDD stale': %q", plain)
+	}
+	colored := renderStatusline(data, true)
+	want := cliout.Style("stale", cliout.Amber, true)
+	if !strings.Contains(colored, want) {
+		t.Fatalf("colored statusline expected amber stale (%q), got %q", want, colored)
+	}
+	if strings.Contains(colored, cliout.Style("stale", cliout.Green, true)) {
+		t.Fatalf("stale statusline must never render green: %q", colored)
+	}
+}

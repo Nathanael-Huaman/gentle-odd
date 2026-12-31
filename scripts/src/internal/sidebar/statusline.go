@@ -416,8 +416,16 @@ func renderStatusline(data StatuslineData, color bool) string {
 		parts = append(parts, cliout.Style(branch, cliout.Cyan, color))
 	}
 	if rddStatus := sanitizeSingleLine(strings.TrimSpace(data.RDDStatus)); rddStatus != "" {
-		parts = append(parts, cliout.Style("RDD ", cliout.Rose, color)+cliout.StatusBadge(rddStatus, color))
+		parts = append(parts, cliout.Style("RDD ", cliout.Rose, color)+formatStatuslineRDDBadge(rddStatus, color))
 	}
 
 	return strings.Join(parts, sep)
+}
+
+func formatStatuslineRDDBadge(rddStatus string, color bool) string {
+	clean := sanitizeSingleLine(strings.TrimSpace(rddStatus))
+	if strings.EqualFold(clean, "stale") {
+		return cliout.Style(clean, cliout.Amber, color)
+	}
+	return cliout.StatusBadge(clean, color)
 }

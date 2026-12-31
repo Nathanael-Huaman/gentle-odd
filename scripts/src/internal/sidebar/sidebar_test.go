@@ -1423,3 +1423,140 @@ func TestSnapshotJSONEngramMode(t *testing.T) {
 	}
 }
 
+func TestRenderTasksFailedAndSkippedDistinct(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+	snap.Tasks = &FeatureTasks{
+		File:    "odd/tasks/statuses.md",
+		Feature: "statuses",
+		Done:    1,
+		Total:   5,
+		Items: []TaskItem{
+			{ID: "T1", Title: "Done item", Status: "done"},
+			{ID: "T2", Title: "Active item", Status: "in_progress"},
+			{ID: "T3", Title: "Pending item", Status: "pending"},
+			{ID: "T4", Title: "Failed item", Status: "failed"},
+			{ID: "T5", Title: "Skipped item", Status: "skipped"},
+		},
+	}
+
+	plain := Render(snap, ViewState{Width: 50}, false)
+	for _, want := range []string{
+		"✓ T1  Done item",
+		"◐ T2  Active item",
+		"○ T3  Pending item",
+		"✗ T4  Failed item",
+		"– T5  Skipped item",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("plain TASKS output missing %q:\n%s", want, plain)
+		}
+	}
+
+	colored := Render(snap, ViewState{Width: 50}, true)
+	if !strings.Contains(colored, cliout.Style("✗", cliout.Red, true)) {
+		t.Fatalf("expected red ✗ for failed task:\n%q", colored)
+	}
+	if !strings.Contains(colored, cliout.Style("–", cliout.Dim, true)) {
+		t.Fatalf("expected dim – for skipped task:\n%q", colored)
+	}
+}
+
+func TestRenderModelUsageSnapshotCostsAndUnpricedIndicator(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+	snap.Live.Models = map[string]telemetry.ModelUsageEntry{
+		"gemini-4-neon-high": {
+			Model: "gemini-4-neon-high",
+			Runs:  2,
+			Usage: telemetry.TokenUsage{
+				InputTokens:  100_000,
+				OutputTokens: 10_000,
+				TotalTokens:  110_000,
+			},
+		},
+		"custom-unknown-v1": {
+			Model: "custom-unknown-v1",
+			Runs:  1,
+			Usage: telemetry.TokenUsage{
+				InputTokens:  50_000,
+				OutputTokens: 5_000,
+				TotalTokens:  55_000,
+			},
+		},
+	}
+	// Inject precomputed snapshot costs to verify Render prefers snapshot cost fields over recomputing.
+	total := 7.77
+	snap.TotalCostUSD = &total
+	snap.ModelCostUSD = map[string]float64{
+		"gemini-4-neon-high": 7.77,
+	}
+
+	out := Render(snap, ViewState{Width: 64}, false)
+	if !strings.Contains(out, "~$7.77") {
+		t.Fatalf("expected Render to use snap.TotalCostUSD (~$7.77):\n%s", out)
+	}
+	if !strings.Contains(out, "neon-high (2×) · ~$7.77") {
+		t.Fatalf("expected Render to use snap.ModelCostUSD (~$7.77):\n%s", out)
+	}
+	if !strings.Contains(out, "(+1 unpriced)") {
+		t.Fatalf("expected (+1 unpriced) indicator in header:\n%s", out)
+	}
+	if !strings.Contains(out, "custom-unknown-v1 (1×) · n/a") {
+		t.Fatalf("expected n/a indicator on unpriced model row:\n%s", out)
+	}
+}
+
+func TestRenderRDDStaleStatusAmber(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+	snap.RDDStatus = "stale"
+	snap.RDDLineage = "review-old-1"
+
+	plain := Render(snap, ViewState{Width: 50}, false)
+	if !strings.Contains(plain, "⚠ stale (review-old-1)") {
+		t.Fatalf("expected stale warning with lineage:\n%s", plain)
+	}
+	colored := Render(snap, ViewState{Width: 50}, true)
+	if !strings.Contains(colored, cliout.Style("⚠ stale", cliout.Amber, true)) {
+		t.Fatalf("expected amber stale status:\n%q", colored)
+	}
+}
+
+func TestWatchRefreshTriggerCoalescingAndViewReset(t *testing.T) {
+	tr := newRefreshTrigger()
+	tr.Signal(false)
+	tr.Signal(true) // upgrade pending to force=true while already queued
+	ok, force := tr.TakePending()
+	if !ok || !force {
+		t.Fatalf("TakePending = (%v, %v), want (true, true)", ok, force)
+	}
+	if ok2, _ := tr.TakePending(); ok2 {
+		t.Fatalf("expected second TakePending to return false after drain")
+	}
+
+	view := ViewState{
+		ViewMode:  ViewProject,
+		SessionID: "pinned-old-session",
+		Sessions: []telemetry.SessionSummary{
+			{ConversationID: "latest-session"},
+		},
+	}
+	quit, refresh := applyWatchKey(&view, "v", 10)
+	if quit || !refresh || view.ViewMode != ViewSession || view.SessionID != "" {
+		t.Fatalf("v from project -> session should clear pinned SessionID, got quit=%v refresh=%v view=%+v", quit, refresh, view)
+	}
+
+	// reconcilePinnedSession clears stale pin when SessionID is no longer in snap.Sessions.
+	viewPinned := ViewState{ViewMode: ViewSession, SessionID: "ghost-subagent-id"}
+	snap := &Snapshot{
+		ViewMode:  ViewSession,
+		SessionID: "real-latest-id",
+		Sessions:  []telemetry.SessionSummary{{ConversationID: "real-latest-id"}},
+	}
+	reconcilePinnedSession(&viewPinned, snap)
+	if viewPinned.SessionID != "" || viewPinned.ActiveSessionID != "real-latest-id" {
+		t.Fatalf("reconcilePinnedSession failed to clear stale pin: %+v", viewPinned)
+	}
+}
+

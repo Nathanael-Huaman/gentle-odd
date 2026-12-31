@@ -1419,7 +1419,7 @@ func TestResolveRDDStatus(t *testing.T) {
 				},
 			},
 			ass: &rdd.Assessment{
-				HeadSHA:   "2222bbbb",
+				HeadSHA:   "1111aaaa",
 				Tier:      "high_risk",
 				ReviewDue: true,
 			},
@@ -2372,5 +2372,314 @@ func TestCanonicalMemoryAndTrackingTaskSchema(t *testing.T) {
 				t.Errorf("parseTaskLine(%q).Title unexpectedly used evidence text: %q", line, got.Title)
 			}
 		})
+	}
+}
+
+func TestResolveRDDStatusHeadDriftAndStale(t *testing.T) {
+	t.Run("old_frozen_receipt_on_earlier_head_reports_review_due", func(t *testing.T) {
+		rep := &rdd.StatusReport{
+			LatestReceipt: &rdd.Receipt{
+				LineageID: "review-old-frozen",
+				Status:    "frozen",
+				HeadSHA:   "1111aaaa",
+			},
+		}
+		ass := &rdd.Assessment{
+			HeadSHA:   "2222bbbb",
+			Tier:      "high_risk",
+			ReviewDue: true,
+		}
+		got := resolveRDDStatus(rep, nil, ass, nil, true)
+		if got.Status != "review_due" || got.Lineage != "review-old-frozen" || !got.ReviewDue {
+			t.Fatalf("resolveRDDStatus(old frozen) = %+v, want status=review_due lineage=review-old-frozen reviewDue=true", got)
+		}
+	})
+
+	t.Run("old_approved_receipt_on_earlier_head_reports_review_due", func(t *testing.T) {
+		rep := &rdd.StatusReport{
+			LatestReceipt: &rdd.Receipt{
+				LineageID: "review-old-approved",
+				Status:    "approved",
+				HeadSHA:   "1111aaaa",
+			},
+		}
+		ass := &rdd.Assessment{
+			HeadSHA:   "2222bbbb",
+			Tier:      "high_risk",
+			ReviewDue: true,
+		}
+		got := resolveRDDStatus(rep, nil, ass, nil, true)
+		if got.Status != "review_due" || got.Lineage != "review-old-approved" || !got.ReviewDue {
+			t.Fatalf("resolveRDDStatus(old approved) = %+v, want status=review_due lineage=review-old-approved reviewDue=true", got)
+		}
+	})
+
+	t.Run("assess_err_with_head_drift_reports_stale_instead_of_acknowledged", func(t *testing.T) {
+		rep := &rdd.StatusReport{
+			LatestReceipt: &rdd.Receipt{
+				LineageID: "review-ack-drifted",
+				Status:    "acknowledged",
+				HeadSHA:   "1111aaaa",
+			},
+		}
+		got := resolveRDDStatusWithHead(rep, nil, nil, errors.New("untracked files present; pass --committed-only"), false, "2222bbbb")
+		if got.Status != "stale" || got.Lineage != "review-ack-drifted" || !got.ReviewDue {
+			t.Fatalf("resolveRDDStatusWithHead(drifted ack + assessErr) = %+v, want status=stale lineage=review-ack-drifted reviewDue=true", got)
+		}
+	})
+
+	t.Run("assess_err_with_approved_head_drift_reports_stale", func(t *testing.T) {
+		rep := &rdd.StatusReport{
+			LatestReceipt: &rdd.Receipt{
+				LineageID: "review-app-drifted",
+				Status:    "approved",
+				HeadSHA:   "1111aaaa",
+			},
+		}
+		got := resolveRDDStatusWithHead(rep, nil, nil, errors.New("assess failed"), true, "2222bbbb")
+		if got.Status != "stale" || got.Lineage != "review-app-drifted" || !got.ReviewDue {
+			t.Fatalf("resolveRDDStatusWithHead(drifted approved + assessErr) = %+v, want status=stale lineage=review-app-drifted reviewDue=true", got)
+		}
+	})
+}
+
+func TestCollectRDDStatusRetriesCommittedOnlyOnUntrackedError(t *testing.T) {
+	origStatus := rddStatusFn
+	origAssess := rddAssessFn
+	t.Cleanup(func() {
+		rddStatusFn = origStatus
+		rddAssessFn = origAssess
+	})
+
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+
+	var calls []bool
+	rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
+		return &rdd.StatusReport{
+			LatestReceipt: &rdd.Receipt{
+				LineageID:       "review-prev-ack",
+				Status:          "acknowledged",
+				HeadSHA:         "1111aaaa",
+				CandidateSHA256: "oldhash",
+			},
+		}, nil
+	}
+	rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+		calls = append(calls, opts.CommittedOnly)
+		if !opts.CommittedOnly {
+			return nil, errors.New("cannot assess working tree with untracked files; re-run with --committed-only")
+		}
+		return &rdd.Assessment{
+			HeadSHA:         "2222bbbb",
+			CandidateSHA256: "newhash",
+			Tier:            "high_risk",
+			ReviewDue:       true,
+			ReviewDueReason: "high_risk",
+		}, nil
+	}
+
+	got := collectRDDStatus(t.TempDir(), GitSummary{IsRepo: true, DirtyCount: 1, HeadSHA: "2222bbbb"})
+	if len(calls) != 2 || calls[0] != false || calls[1] != true {
+		t.Fatalf("expected assess calls [false, true], got %v", calls)
+	}
+	if got.Status != "review_due" || !got.ReviewDue || got.Lineage != "review-prev-ack" {
+		t.Fatalf("collectRDDStatus after retry = %+v, want review_due with ReviewDue=true", got)
+	}
+}
+
+func TestParseFeatureTasksPrefersNewestIncomplete(t *testing.T) {
+	root := t.TempDir()
+	tasksDir := filepath.Join(root, "odd", "tasks")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	activeFile := filepath.Join(tasksDir, "active-feature.md")
+	if err := os.WriteFile(activeFile, []byte("## Tasks\n- [x] T1 | Done task | done\n- [/] T2 | Active task | in_progress\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	older := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(activeFile, older, older)
+
+	doneFile := filepath.Join(tasksDir, "newer-all-done.md")
+	if err := os.WriteFile(doneFile, []byte("## Tasks\n- [x] T1 | Shipped | done\n- [-] T2 | Dropped | skipped\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ft := ParseFeatureTasks(root)
+	if ft == nil {
+		t.Fatal("ParseFeatureTasks returned nil")
+	}
+	if ft.Feature != "active-feature" {
+		t.Fatalf("ParseFeatureTasks picked %q, want newest incomplete %q", ft.Feature, "active-feature")
+	}
+	if ft.Done != 1 || ft.Total != 2 {
+		t.Fatalf("got done=%d total=%d, want 1/2", ft.Done, ft.Total)
+	}
+	if ft.Items[1].Status != "in_progress" {
+		t.Fatalf("item[1].Status = %q, want in_progress for [/]", ft.Items[1].Status)
+	}
+
+	// Verify [-] parses as skipped.
+	skippedItem, ok := parseTaskLine("- [-] T9 | S1 | Optional item")
+	if !ok || skippedItem.Status != "skipped" {
+		t.Fatalf("parseTaskLine([-]) = (%+v, %v), want status=skipped", skippedItem, ok)
+	}
+	inProgItem, ok := parseTaskLine("* [/] T10: Working item")
+	if !ok || inProgItem.Status != "in_progress" {
+		t.Fatalf("parseTaskLine([/]) = (%+v, %v), want status=in_progress", inProgItem, ok)
+	}
+}
+
+func TestParseTasksMarkdownFlexibleHeadings(t *testing.T) {
+	cases := []struct {
+		name string
+		md   string
+		want int
+	}{
+		{
+			name: "h3_tasks",
+			md:   "# Feat\n\n### Tasks\n- [ ] T1 | One\n- [x] T2 | Two\n\n### Log\n- L1: ignored\n",
+			want: 2,
+		},
+		{
+			name: "h2_task_list",
+			md:   "# Feat\n\n## Task List\n- [ ] T1 | One\n\n## Notes\n- T2 | Ignored\n",
+			want: 1,
+		},
+		{
+			name: "h2_tasks_with_paren_suffix",
+			md:   "# Feat\n\n## Tasks (Wave 2)\n- [/] T1 | Active\n- [-] T2 | Skipped\n\n## Log\n- T3 | Ignored\n",
+			want: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			items := parseTasksMarkdown(tc.md)
+			if len(items) != tc.want {
+				t.Fatalf("parseTasksMarkdown(%s) got %d items (%+v), want %d", tc.name, len(items), items, tc.want)
+			}
+		})
+	}
+}
+
+func TestCollectGitSummaryUnbornHEADNoDoubleCount(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	p := filepath.Join(repo, "app.go")
+	if err := os.WriteFile(p, []byte("package main\n\nfunc A() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "app.go")
+	// Modify same file after staging so both staged and unstaged diffs contain app.go.
+	if err := os.WriteFile(p, []byte("package main\n\nfunc A() {}\nfunc B() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sum := collectGitSummary(context.Background(), repo)
+	if sum.AddedLines != 4 || sum.DeletedLines != 0 {
+		t.Fatalf("unborn HEAD diff = (+%d, -%d), want (+4, -0)", sum.AddedLines, sum.DeletedLines)
+	}
+	if sum.HeadSHA != "" {
+		t.Fatalf("unborn HEAD HeadSHA = %q, want empty", sum.HeadSHA)
+	}
+
+	files, added, deleted := parseNumstatStats("3\t0\tapp.go\n1\t0\tapp.go\n")
+	if files != 1 || added != 4 || deleted != 0 {
+		t.Fatalf("parseNumstatStats(dup path) = (%d, %d, %d), want (1, 4, 0)", files, added, deleted)
+	}
+}
+
+func TestCollectSlowSnapshotConcurrentProbes(t *testing.T) {
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "")
+
+	origClient := engramHTTPClient
+	origProbe := currentEngramMCPProcessProbe()
+	origStatus := rddStatusFn
+	origAssess := rddAssessFn
+	t.Cleanup(func() {
+		engramHTTPClient = origClient
+		setEngramMCPProcessProbe(origProbe)
+		rddStatusFn = origStatus
+		rddAssessFn = origAssess
+	})
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Tester")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+
+	rddEntered := make(chan struct{}, 1)
+	engramEntered := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
+		select {
+		case rddEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-engramEntered:
+			close(release)
+		case <-time.After(1 * time.Second):
+		}
+		return &rdd.StatusReport{}, nil
+	}
+	rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+		return &rdd.Assessment{HeadSHA: "abc", Tier: "passive"}, nil
+	}
+	setEngramMCPProcessProbe(func(context.Context) bool { return false })
+	engramHTTPClient = newEngramHTTPStub(func(*http.Request) (*http.Response, error) {
+		select {
+		case engramEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-time.After(1 * time.Second):
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"version":"4.0.0"}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	start := time.Now()
+	slow := CollectSlowSnapshot(context.Background(), repo, start)
+	elapsed := time.Since(start)
+	if !slow.EngramOK || slow.EngramVersion != "4.0.0" {
+		t.Fatalf("expected Engram OK 4.0.0, got ok=%v ver=%q", slow.EngramOK, slow.EngramVersion)
+	}
+	if !slow.Git.IsRepo || slow.Git.HeadSHA == "" {
+		t.Fatalf("expected Git.IsRepo and HeadSHA populated, got %+v", slow.Git)
+	}
+	if elapsed >= 900*time.Millisecond {
+		t.Fatalf("CollectSlowSnapshot probes ran sequentially (elapsed=%v), expected concurrent execution", elapsed)
 	}
 }

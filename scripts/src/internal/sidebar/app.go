@@ -188,8 +188,8 @@ func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color b
 	}
 
 	probeDoneCh := make(chan struct{}, 4)
-	slowTriggerCh := make(chan struct{}, 1)
-	quotaTriggerCh := make(chan bool, 1) // bool = forceRefresh
+	slowTrigger := newRefreshTrigger()
+	quotaTrigger := newRefreshTrigger()
 
 	notifyRender := func() {
 		select {
@@ -204,44 +204,55 @@ func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color b
 			select {
 			case <-ctx.Done():
 				return
-			case <-slowTriggerCh:
+			case <-slowTrigger.ch:
 			}
-			now := time.Now().UTC()
-			res := CollectSlowSnapshot(ctx, repoRoot, now)
-			slowMu.Lock()
-			slowSnap = res
-			slowMu.Unlock()
-			notifyRender()
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				ok, _ := slowTrigger.TakePending()
+				if !ok {
+					break
+				}
+				now := time.Now().UTC()
+				res := CollectSlowSnapshot(ctx, repoRoot, now)
+				slowMu.Lock()
+				slowSnap = res
+				slowMu.Unlock()
+				notifyRender()
+			}
 		}
 	}()
 
 	// Background quota refresh worker (60s TTL, non-blocking for 1s loop).
 	go func() {
 		for {
-			var force bool
 			select {
 			case <-ctx.Done():
 				return
-			case force = <-quotaTriggerCh:
+			case <-quotaTrigger.ch:
 			}
-			ttl := quotaCacheTTL
-			if force {
-				ttl = 0
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				ok, force := quotaTrigger.TakePending()
+				if !ok {
+					break
+				}
+				ttl := quotaCacheTTL
+				if force {
+					ttl = 0
+				}
+				_, _ = telemetry.RefreshQuota(ctx, "", ttl)
+				notifyRender()
 			}
-			_, _ = telemetry.RefreshQuota(ctx, "", ttl)
-			notifyRender()
 		}
 	}()
 
 	// Trigger initial async probes immediately.
-	select {
-	case slowTriggerCh <- struct{}{}:
-	default:
-	}
-	select {
-	case quotaTriggerCh <- false:
-	default:
-	}
+	slowTrigger.Signal(false)
+	quotaTrigger.Signal(false)
 
 	keyCh := make(chan string, 16)
 	go func() {
@@ -304,8 +315,7 @@ func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color b
 			ScopeID:        view.ScopeID,
 			SessionID:      view.SessionID,
 		}, now)
-		view.Sessions = snap.Sessions
-		view.ActiveSessionID = snap.SessionID
+		reconcilePinnedSession(&view, snap)
 
 		frame, maxScroll := RenderFrame(snap, view, color)
 		lastMaxScroll = maxScroll
@@ -342,16 +352,10 @@ func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color b
 			renderNow()
 
 		case <-slowTick.C:
-			select {
-			case slowTriggerCh <- struct{}{}:
-			default:
-			}
+			slowTrigger.Signal(false)
 
 		case <-quotaTick.C:
-			select {
-			case quotaTriggerCh <- false:
-			default:
-			}
+			quotaTrigger.Signal(false)
 
 		case <-probeDoneCh:
 			renderNow()
@@ -364,19 +368,62 @@ func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color b
 				return nil
 			}
 			if refresh {
-				select {
-				case slowTriggerCh <- struct{}{}:
-				default:
-				}
+				slowTrigger.Signal(false)
 				if k == "r" || k == "R" {
-					select {
-					case quotaTriggerCh <- true:
-					default:
-					}
+					quotaTrigger.Signal(true)
 				}
 			}
 			renderNow()
 		}
+	}
+}
+
+type refreshTrigger struct {
+	mu      sync.Mutex
+	pending bool
+	force   bool
+	ch      chan struct{}
+}
+
+func newRefreshTrigger() *refreshTrigger {
+	return &refreshTrigger{ch: make(chan struct{}, 1)}
+}
+
+func (t *refreshTrigger) Signal(force bool) {
+	t.mu.Lock()
+	t.pending = true
+	if force {
+		t.force = true
+	}
+	t.mu.Unlock()
+	select {
+	case t.ch <- struct{}{}:
+	default:
+	}
+}
+
+func (t *refreshTrigger) TakePending() (ok bool, force bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.pending {
+		return false, false
+	}
+	force = t.force
+	t.pending = false
+	t.force = false
+	return true, force
+}
+
+func reconcilePinnedSession(view *ViewState, snap *Snapshot) {
+	if view == nil || snap == nil {
+		return
+	}
+	view.Sessions = snap.Sessions
+	view.ActiveSessionID = snap.SessionID
+	pinned := strings.TrimSpace(view.SessionID)
+	if !strings.EqualFold(strings.TrimSpace(view.ViewMode), ViewProject) && pinned != "" &&
+		len(snap.Sessions) > 0 && !sessionListContains(snap.Sessions, pinned) {
+		view.SessionID = ""
 	}
 }
 
@@ -409,6 +456,7 @@ func applyWatchKey(view *ViewState, key string, maxScroll int) (quit bool, refre
 	case "v", "V":
 		if strings.EqualFold(strings.TrimSpace(view.ViewMode), ViewProject) {
 			view.ViewMode = ViewSession
+			view.SessionID = ""
 		} else {
 			view.ViewMode = ViewProject
 		}
