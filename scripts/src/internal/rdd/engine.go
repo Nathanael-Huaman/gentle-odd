@@ -1626,6 +1626,14 @@ func readPackedGitRefSHA(commonDir, ref string) string {
 	return ""
 }
 
+// ReadGitHeadSHA resolves the current git HEAD SHA quickly in pure Go,
+// supporting loose refs, packed-refs, detached HEAD, and linked worktrees
+// with a `git rev-parse HEAD` fallback. Returns "" outside git repositories
+// or on an unborn HEAD.
+func ReadGitHeadSHA(cwd string) string {
+	return readGitHeadSHA(cwd)
+}
+
 func readGitHeadSHA(cwd string) string {
 	if paths, ok := gitutil.ResolveRepoPaths(cwd); ok && paths.GitDir != "" {
 		if raw, err := readBoundedRegularFile(filepath.Join(paths.GitDir, "HEAD"), 4096); err == nil {

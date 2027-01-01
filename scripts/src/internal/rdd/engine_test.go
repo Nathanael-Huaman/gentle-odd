@@ -3002,3 +3002,42 @@ func TestFastStatusDetectsHeadDrift(t *testing.T) {
 		}
 	})
 }
+
+func TestReadGitHeadSHA(t *testing.T) {
+	t.Run("non-repo returns empty string", func(t *testing.T) {
+		dir := t.TempDir()
+		if got := ReadGitHeadSHA(dir); got != "" {
+			t.Fatalf("ReadGitHeadSHA(non-repo) = %q, want empty string", got)
+		}
+	})
+
+	t.Run("unborn repo returns empty string", func(t *testing.T) {
+		repo := t.TempDir()
+		gitExec(t, repo, "init", "-b", "main")
+		if got := ReadGitHeadSHA(repo); got != "" {
+			t.Fatalf("ReadGitHeadSHA(unborn) = %q, want empty string", got)
+		}
+	})
+
+	t.Run("normal repo returns lowercase HEAD SHA", func(t *testing.T) {
+		repo := t.TempDir()
+		gitExec(t, repo, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitExec(t, repo, "add", ".")
+		gitExec(t, repo, "commit", "-m", "chore: init")
+
+		cmd := exec.Command("git", "rev-parse", "HEAD")
+		cmd.Dir = repo
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git rev-parse HEAD failed: %v", err)
+		}
+		want := strings.ToLower(strings.TrimSpace(string(out)))
+
+		if got := ReadGitHeadSHA(repo); got != want {
+			t.Fatalf("ReadGitHeadSHA(repo) = %q, want %q", got, want)
+		}
+	})
+}
