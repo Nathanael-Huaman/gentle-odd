@@ -6081,3 +6081,263 @@ func TestCheckEngramHealthMCPFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionStartResponseStyleParentAndChild(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	clearChildEnv(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"ok","version":"3.7.2"}`))
+	}))
+	defer srv.Close()
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", srv.URL)
+
+	repo := initHookRepo(t)
+	conv := "conv-style-ss"
+
+	// 1. Default normal style on parent SessionStart.
+	ssNormal := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv})
+	if len(ssNormal.InjectSteps) != 1 || ssNormal.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SystemMessage, got %+v", ssNormal)
+	}
+	msgNormal := ssNormal.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msgNormal, "Response style: normal (default)") {
+		t.Errorf("expected normal response style header, got: %s", msgNormal)
+	}
+	if strings.Contains(msgNormal, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
+		t.Errorf("normal SessionStart must not inject plain directive, got: %s", msgNormal)
+	}
+	if got := loadSessionState(conv).LastInjectedResponseStyle; got != profiles.StyleNormal {
+		t.Errorf("expected LastInjectedResponseStyle=%q, got %q", profiles.StyleNormal, got)
+	}
+
+	// 2. Plain style via profile scope.
+	if err := profiles.SetProfileStyle("default", profiles.StylePlain); err != nil {
+		t.Fatal(err)
+	}
+	ssProfilePlain := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv})
+	if len(ssProfilePlain.InjectSteps) != 1 || ssProfilePlain.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SystemMessage, got %+v", ssProfilePlain)
+	}
+	msgProfilePlain := ssProfilePlain.InjectSteps[0].SystemMessage.SystemMessage
+	for _, want := range []string{
+		"Response style: plain (profile:default)",
+		"PLAIN-LANGUAGE RESPONSE STYLE ACTIVE",
+		"file://",
+		"Risk line",
+		"technical artifacts",
+	} {
+		if !strings.Contains(msgProfilePlain, want) {
+			t.Errorf("plain profile SessionStart missing %q; got: %s", want, msgProfilePlain)
+		}
+	}
+	if got := loadSessionState(conv).LastInjectedResponseStyle; got != profiles.StylePlain {
+		t.Errorf("expected LastInjectedResponseStyle=%q, got %q", profiles.StylePlain, got)
+	}
+
+	// 3. Repo override normal beats plain profile.
+	if err := profiles.SetRepoStyle(repo, profiles.StyleNormal); err != nil {
+		t.Fatal(err)
+	}
+	ssRepoNormal := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv})
+	msgRepoNormal := ssRepoNormal.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msgRepoNormal, "Response style: normal (repo)") {
+		t.Errorf("expected repo normal override header, got: %s", msgRepoNormal)
+	}
+	if strings.Contains(msgRepoNormal, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
+		t.Errorf("repo normal override must not inject plain directive, got: %s", msgRepoNormal)
+	}
+
+	// 4. Plain style via repo override (profile back to normal).
+	if err := profiles.SetProfileStyle("default", profiles.StyleNormal); err != nil {
+		t.Fatal(err)
+	}
+	if err := profiles.SetRepoStyle(repo, profiles.StylePlain); err != nil {
+		t.Fatal(err)
+	}
+	ssRepoPlain := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv})
+	msgRepoPlain := ssRepoPlain.InjectSteps[0].SystemMessage.SystemMessage
+	for _, want := range []string{
+		"Response style: plain (repo)",
+		"PLAIN-LANGUAGE RESPONSE STYLE ACTIVE",
+		"technical artifacts",
+	} {
+		if !strings.Contains(msgRepoPlain, want) {
+			t.Errorf("plain repo SessionStart missing %q; got: %s", want, msgRepoPlain)
+		}
+	}
+
+	// 5. Child headless process NEVER receives response-style header or plain directive.
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	ssChild := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv})
+	if len(ssChild.InjectSteps) != 1 || ssChild.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SystemMessage for child, got %+v", ssChild)
+	}
+	msgChild := ssChild.InjectSteps[0].SystemMessage.SystemMessage
+	if strings.Contains(msgChild, "Response style:") || strings.Contains(msgChild, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
+		t.Errorf("headless child SessionStart must not contain response style header/directive, got: %s", msgChild)
+	}
+
+	// 6. Native subagent NEVER receives response-style header or plain directive.
+	clearChildEnv(t)
+	nativeTranscript := filepath.Join(t.TempDir(), "native-child.jsonl")
+	nativeLines := `{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SessionStart"}` + "\n" +
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] timestamp=2027-01-01T00:00:00Z sender=parent-123 content=Do task"}` + "\n"
+	if err := os.WriteFile(nativeTranscript, []byte(nativeLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ssNative := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: "native-1", TranscriptPath: nativeTranscript})
+	if len(ssNative.InjectSteps) != 1 || ssNative.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SystemMessage for native child, got %+v", ssNative)
+	}
+	msgNative := ssNative.InjectSteps[0].SystemMessage.SystemMessage
+	if strings.Contains(msgNative, "Response style:") || strings.Contains(msgNative, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
+		t.Errorf("native child SessionStart must not contain response style header/directive, got: %s", msgNative)
+	}
+
+	// 7. Corrupt response-style.json falls back non-fatally to normal (default).
+	stylePath := filepath.Join(repo, ".git", "gentle-odd", "response-style.json")
+	if err := os.WriteFile(stylePath, []byte("{not-valid-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ssFallback := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv})
+	msgFallback := ssFallback.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msgFallback, "Response style: normal (default)") {
+		t.Errorf("expected non-fatal fallback to normal (default), got: %s", msgFallback)
+	}
+	if strings.Contains(msgFallback, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
+		t.Errorf("fallback normal must not inject plain directive, got: %s", msgFallback)
+	}
+}
+
+func TestSessionStartResponseStylePreservesExistingSessionFields(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	clearChildEnv(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"ok","version":"3.7.2"}`))
+	}))
+	defer srv.Close()
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", srv.URL)
+
+	repo := initHookRepo(t)
+	conv := "conv-style-preserve"
+	if err := saveSessionState(conv, &SessionState{
+		LastUserInput:  "hello",
+		DiscoveryCalls: 2,
+		MutatedFiles:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv})
+	st := loadSessionState(conv)
+	if st.LastUserInput != "hello" || st.DiscoveryCalls != 2 || !st.MutatedFiles {
+		t.Errorf("SessionStart clobbered existing SessionState fields: %+v", st)
+	}
+	if st.LastInjectedResponseStyle != profiles.StyleNormal {
+		t.Errorf("expected LastInjectedResponseStyle=%q, got %q", profiles.StyleNormal, st.LastInjectedResponseStyle)
+	}
+}
+
+func TestPreInvocationResponseStyleSwitchingAndQuietSteadyState(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	conv := "conv-style-switch"
+
+	// 1. Steady-state normal (first turn with "" and second turn) emits nothing.
+	pre1 := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, LastUserInput: "turn 1"}})
+	if len(pre1.InjectSteps) != 0 {
+		t.Fatalf("expected silent first PreInvocation in normal mode, got %+v", pre1)
+	}
+	if got := loadSessionState(conv).LastInjectedResponseStyle; got != profiles.StyleNormal {
+		t.Fatalf("expected LastInjectedResponseStyle silently initialized to %q, got %q", profiles.StyleNormal, got)
+	}
+	pre2 := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, LastUserInput: "turn 2"}})
+	if len(pre2.InjectSteps) != 0 {
+		t.Fatalf("expected silent second PreInvocation in normal mode, got %+v", pre2)
+	}
+
+	// 2. Flip normal -> plain mid-session: emits switch notice ONCE.
+	if err := profiles.SetRepoStyle(repo, profiles.StylePlain); err != nil {
+		t.Fatal(err)
+	}
+	preToPlain1 := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, LastUserInput: "turn 3"}})
+	if len(preToPlain1.InjectSteps) != 1 || preToPlain1.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 switch notice on normal->plain, got %+v", preToPlain1)
+	}
+	msgToPlain := preToPlain1.InjectSteps[0].SystemMessage.SystemMessage
+	for _, want := range []string{
+		"Response style switched mid-session: normal -> plain (repo).",
+		"PLAIN-LANGUAGE RESPONSE STYLE ACTIVE",
+		"technical artifacts",
+	} {
+		if !strings.Contains(msgToPlain, want) {
+			t.Errorf("normal->plain notice missing %q; got: %s", want, msgToPlain)
+		}
+	}
+	if got := loadSessionState(conv).LastInjectedResponseStyle; got != profiles.StylePlain {
+		t.Fatalf("expected LastInjectedResponseStyle=%q, got %q", profiles.StylePlain, got)
+	}
+	// Second turn in plain (including new user input) emits nothing.
+	preToPlain2 := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, LastUserInput: "turn 4"}})
+	if len(preToPlain2.InjectSteps) != 0 {
+		t.Fatalf("expected zero noise on steady-state plain turn, got %+v", preToPlain2)
+	}
+
+	// 3. Flip plain -> normal mid-session: emits restoration notice ONCE.
+	if err := profiles.ClearRepoStyle(repo); err != nil {
+		t.Fatal(err)
+	}
+	preToNormal1 := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, LastUserInput: "turn 5"}})
+	if len(preToNormal1.InjectSteps) != 1 || preToNormal1.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 restoration notice on plain->normal, got %+v", preToNormal1)
+	}
+	msgToNormal := preToNormal1.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msgToNormal, "Response style switched mid-session: plain -> normal (default).") ||
+		!strings.Contains(msgToNormal, "Normal technical-executive response style restored.") {
+		t.Errorf("unexpected plain->normal notice: %s", msgToNormal)
+	}
+	if got := loadSessionState(conv).LastInjectedResponseStyle; got != profiles.StyleNormal {
+		t.Fatalf("expected LastInjectedResponseStyle=%q, got %q", profiles.StyleNormal, got)
+	}
+	// Next turn in normal emits nothing.
+	preToNormal2 := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, LastUserInput: "turn 6"}})
+	if len(preToNormal2.InjectSteps) != 0 {
+		t.Fatalf("expected zero noise on steady-state normal turn after restore, got %+v", preToNormal2)
+	}
+
+	// 4. Child PreInvocation emits nothing even after a style switch.
+	if err := profiles.SetRepoStyle(repo, profiles.StylePlain); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(runner.EnvChild, "1")
+	t.Setenv(runner.EnvRole, "gentle-ai-worker")
+	preChild := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, LastUserInput: "turn 7"}})
+	if len(preChild.InjectSteps) != 0 {
+		t.Fatalf("expected child PreInvocation to emit nothing after switch, got %+v", preChild)
+	}
+
+	// 5. Fresh conversation starting directly in plain (no prior SessionStart) injects activation notice once.
+	clearChildEnv(t)
+	convFreshPlain := "conv-fresh-plain"
+	preFresh1 := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: convFreshPlain, LastUserInput: "start"}})
+	if len(preFresh1.InjectSteps) != 1 || preFresh1.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected plain activation notice for fresh conv, got %+v", preFresh1)
+	}
+	if !strings.Contains(preFresh1.InjectSteps[0].SystemMessage.SystemMessage, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
+		t.Errorf("expected plain directive in fresh activation notice, got: %s", preFresh1.InjectSteps[0].SystemMessage.SystemMessage)
+	}
+	preFresh2 := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: convFreshPlain, LastUserInput: "next"}})
+	if len(preFresh2.InjectSteps) != 0 {
+		t.Fatalf("expected zero noise on second turn of fresh plain conv, got %+v", preFresh2)
+	}
+}

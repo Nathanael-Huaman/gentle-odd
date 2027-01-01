@@ -114,6 +114,13 @@ RDD is **user-owned, on by default, and opt-out** (`gentle-odd rdd mode status|e
 
 Scale structure to turn complexity while keeping every reply calm, scannable, and executive-first. Full templates: `skills/gentle-ai/references/response-format.md`.
 
+### Response Style (`normal` | `plain`)
+
+User-owned — never switch silently. Check `SessionStart` (`Response style: ...`), mid-session `PreInvocation` notices, or `gentle-odd profile style status` (`--scope profile|repo`).
+- **`normal` (default)**: apply the executive-first format below.
+- **`plain`**: write user-facing replies in everyday non-technical language (what changed, whether it works, decisions needed; omit commit hashes, function names, CLI flags, and raw metrics). Keep discreet clickable `file://` links or key URLs when useful, and state the final `Risk:` / `Riesgo:` line as plain risk level + reason (no `item N` codes).
+- **Technical boundary**: `plain` applies ONLY to user-facing reply prose; code, comments, identifiers, commits, tests, fixtures, repo docs, JSON outputs, and subagent prompts stay strictly technical (English by default). A single-turn request for technical detail does not change the persisted switch.
+
 - **Quick answers / clarifications**: 1–3 direct lines; lead with the answer with no forced headings or tables.
 - **Mid-flight / progress updates**: calm 3-beat rhythm — (1) 1 lead sentence naming what finished and the concrete outcome; (2) 2–5 flat `- Label: value` bullets using inline backticks (`T1`, `30 → 27`, `go vet`, paths, counts) so the terminal theme highlights key tokens; (3) 1 short closing line naming what was launched or comes next.
 - **Plans, diagnostics/blockers, reviews, and task closures**: double-layer executive-first layout — (1) 1–2 line plain-language outcome/verdict up front + flat `- Label: value` bullets covering what works, failed, or changed; (2) compact technical Markdown table when comparing ≥3 structured items (files, checks, findings, commits) or a short `diff` block (`+`/`-`) for concrete before/after outcomes; (3) crisp next step (only when a decision or action remains); (4) mandatory `Risk: item N (<reason>)` or `Risk: none` on its own final line.

@@ -119,6 +119,63 @@ Whenever pausing for explicit user consent or permission (such as starting a rev
 - **Name checks as user-facing areas**: e.g., security and data safety, code clarity, reliability and edge cases, or error handling.
 - **Offer clear choices**: let the user decide naturally between proceeding, adjusting scope, or declining and continuing under normal checks.
 
+## Plain-Language Response Style (`plain`)
+
+User-owned response style switch mirroring `organic` / `full-delegation`. Defaults to `normal`; switch to `plain` when you want everyday, non-technical explanations without changing how code, tests, or delegated work are produced.
+
+### Scope & Activation
+
+Precedence: per-repo override (`source: "repo"`, stored at `<git-common-dir>/gentle-odd/response-style.json`) → active profile (`source: "profile:<name>"`) → `"normal"` (`source: "default"`).
+
+- **CLI**: `gentle-odd profile style status|set <normal|plain>|clear [--scope profile|repo] [--cwd <dir>] [--json|--pretty]` (also accepts aliases `non-technical`, `nontechnical`, and `simple` → `plain`).
+- **TUI**: `gentle-odd tui` → Tab 1 (`Modes & Profile`) shows the active style and lets you edit both `Profile Style` and `This Repo Style` (`(inherit)` / `normal` / `plain`).
+- **Sidebar**: press `t` / `T` to toggle `normal ↔ plain` immediately (updates the repo override if one is active, otherwise updates the active profile). Sidebar and statusline display the active indicator (`EN`: `normal` / `plain`, `ES`: `normal` / `simple`).
+- **Hook injection**: `SessionStart` injects `Response style: <style> (<source>)` for the parent coordinator only (never child subagents). Mid-session `PreInvocation` emits a one-time transition notice when the style changes between turns, taking effect immediately with zero steady-state noise.
+- **Never switch silently**: only the user changes the persisted switch. If the user asks for technical detail in a single message while `plain` is active, answer technically for that turn without changing the saved setting.
+
+### Plain-Mode Contract (A2)
+
+When `plain` is active, write every user-facing reply in calm, everyday language:
+
+- **Focus on outcomes**: explain what changed, whether it works, and any decision the user needs to make.
+- **Keep discreet links**: include subtle clickable `file://` basename links or key URLs when they genuinely help the user inspect something.
+- **Plain-language risk line**: keep the mandatory final risk line in everyday words — risk level plus a plain reason (e.g., `Risk: none`, `Risk: moderate (touches shared settings; verified with automated checks)`, `Riesgo: ninguno`, `Riesgo: moderado (toca configuración compartida; ya verificado con pruebas)`). Omit internal `item N` codes unless the user asks for technical detail.
+- **Omit internal jargon**: avoid commit SHAs, function/struct names, internal `item 3` codes, raw test logs, protocol identifiers, and CLI flags (unless the user explicitly asks how to run a command or requests technical detail).
+
+### Strict Boundary
+
+| Surface | Changes in `plain`? | Rule |
+| :--- | :--- | :--- |
+| Chat replies, summaries, blockers | Yes | Everyday non-technical prose matching the user's latest message language |
+| Consent / confirmation prompts | Yes | Plain explanation of impact, size, and clear choices |
+| Final `Risk:` / `Riesgo:` line | Yes | Risk level + plain reason; no internal `item N` codes |
+| Code, comments, identifiers | No | Strictly technical, English by default |
+| Tests, fixtures, assertions | No | Strictly technical, English by default |
+| Git commits & PR bodies | No | Strictly technical Conventional Commits, English by default |
+| `odd/tasks/*.md` specs & logs | No | Verbatim user specs + structured technical tracking |
+| Subagent prompts & handoffs | No | Strictly technical, English by default (hooks do not inject `plain` into children) |
+| CLI `--json` outputs | No | Machine-readable schema unchanged |
+
+### Examples (`normal` vs `plain`)
+
+**English**
+
+- `normal`:
+  > Finished `T2` (`a1b2c3d`): `HandlePreInvocation` in `session_state.go` now tracks `LastInjectedResponseStyle` and emits a one-time notice on mid-session switch. `go test -race ./...` `PASS`.
+  > Risk: item 3 (shared hook invocation path)
+- `plain`:
+  > Ready — you can now switch between normal and plain replies in the middle of a conversation, and the change takes effect on the next message without restarting. Automated checks passed. See [handlers.go](file:///repo/scripts/src/internal/hooks/handlers.go) if you want to inspect the change.
+  > Risk: moderate (touches shared startup and message handling; already verified with tests)
+
+**Español neutro (sin voseo)**
+
+- `normal`:
+  > Completado `T2` (`a1b2c3d`): `HandlePreInvocation` ahora guarda `LastInjectedResponseStyle` y emite un aviso único al cambiar el estilo en mitad de la sesión. `go test -race ./...` `PASS`.
+  > Risk: item 3 (ruta compartida de hooks)
+- `plain`:
+  > Listo: ahora puedes cambiar entre respuestas normales y simples en mitad de una conversación, y el cambio aplica en el siguiente mensaje sin reiniciar. Las pruebas automáticas pasaron. Si quieres revisar el archivo principal, está en [handlers.go](file:///repo/scripts/src/internal/hooks/handlers.go).
+  > Riesgo: moderado (toca configuración compartida de inicio y mensajes; ya verificado con pruebas)
+
 ## Terminal Readability Checklist
 
 - **Backtick highlighting**: wrap IDs (`T1`, `S1`), counts/deltas (`30 → 27`, `19,530` bytes), commands (`go vet`), paths, and status tokens in inline backticks so terminal themes highlight them automatically.

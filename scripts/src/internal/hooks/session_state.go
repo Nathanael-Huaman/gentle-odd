@@ -23,8 +23,9 @@ type SessionState struct {
 	VerifierReminded      bool     `json:"verifier_reminded,omitempty"`
 	StopChecked           bool     `json:"stopChecked"`
 	LastCommitSliceHead   string   `json:"lastCommitSliceHead,omitempty"`
-	SliceOverBudgetWarned bool     `json:"sliceOverBudgetWarned,omitempty"`
-	PendingNotices        []string `json:"pendingNotices,omitempty"`
+	SliceOverBudgetWarned     bool     `json:"sliceOverBudgetWarned,omitempty"`
+	PendingNotices            []string `json:"pendingNotices,omitempty"`
+	LastInjectedResponseStyle string   `json:"last_injected_response_style,omitempty"`
 }
 
 func sessionStateDir() string {

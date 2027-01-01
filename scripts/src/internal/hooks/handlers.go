@@ -438,6 +438,22 @@ func hasCodegraphIndex(cwd string) bool {
 	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
 }
 
+const plainLanguageResponseStyleDirective = "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE: Write all user-facing replies in everyday non-technical language (explain what changed, whether it works, and any decision needed without commit hashes, function names, CLI flags, or raw internal metrics). Keep discreet clickable file:// links or key URLs when useful, and express the final Risk line in plain language (clear risk level + plain reason, no internal item numbers unless asked). Keep all technical artifacts (code, comments, identifiers, commits, tests, repo docs, JSON outputs, and subagent prompts) strictly technical per the Language Boundary."
+
+func resolveEffectiveStyleNonFatal(cwd string) profiles.ResolvedStyle {
+	resolved, err := profiles.ResolveEffectiveStyle(cwd)
+	if err != nil {
+		return profiles.ResolvedStyle{Style: profiles.StyleNormal, Source: "default"}
+	}
+	if resolved.Style != profiles.StylePlain {
+		resolved.Style = profiles.StyleNormal
+	}
+	if resolved.Source == "" {
+		resolved.Source = "default"
+	}
+	return resolved
+}
+
 // HandleSessionStart injects a compact ODD/mode/RDD/Engram status block on parent session startup,
 // or bounded child-role and headless command hygiene instructions for gentle-odd agent run children.
 func HandleSessionStart(in CommonInput) InjectStepsOutput {
@@ -486,6 +502,7 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 	}
 	cwd := resolveWorkingDir(in)
 	mode := profiles.ResolveEffectiveMode(cwd)
+	resolvedStyle := resolveEffectiveStyleNonFatal(cwd)
 	rddBackend := rdd.ResolveBackend(cwd)
 	rddState := rdd.ResolveMode(cwd)
 	engramStatus := checkEngramHealth()
@@ -497,8 +514,8 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 	}
 
 	var lines []string
-	lines = append(lines, fmt.Sprintf("Gentle ODD active | Orchestrator mode: %s (%s, profile=%s) | Receipt-driven development: %s | Engram: %s",
-		mode.Mode, mode.Source, mode.Profile, rddSummary, engramStatus))
+	lines = append(lines, fmt.Sprintf("Gentle ODD active | Orchestrator mode: %s (%s, profile=%s) | Response style: %s (%s) | Receipt-driven development: %s | Engram: %s",
+		mode.Mode, mode.Source, mode.Profile, resolvedStyle.Style, resolvedStyle.Source, rddSummary, engramStatus))
 	if len(activeTasks) > 0 {
 		lines = append(lines, "Active ODD feature documents: "+strings.Join(activeTasks, ", "))
 	}
@@ -510,9 +527,15 @@ func HandleSessionStart(in CommonInput) InjectStepsOutput {
 			}
 		}
 	}
+	if resolvedStyle.Style == profiles.StylePlain {
+		lines = append(lines, plainLanguageResponseStyleDirective)
+	}
 
 	repoRoot := resolveTelemetryRepoRoot(cwd)
 	sessionID := resolveHookSessionID(in)
+	st := loadSessionState(sessionID)
+	st.LastInjectedResponseStyle = resolvedStyle.Style
+	_ = saveSessionState(sessionID, st)
 	bindHookScope(repoRoot, sessionID)
 	_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
 		s.State = "idle"
@@ -1544,11 +1567,28 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 		changed = true
 	}
 
+	cwd := resolveWorkingDir(in.CommonInput)
+	resolvedStyle := resolveEffectiveStyleNonFatal(cwd)
+	if st.LastInjectedResponseStyle == "" {
+		if resolvedStyle.Style == profiles.StylePlain {
+			msgs = append(msgs, fmt.Sprintf("Response style: %s (%s). %s", resolvedStyle.Style, resolvedStyle.Source, plainLanguageResponseStyleDirective))
+		}
+		st.LastInjectedResponseStyle = resolvedStyle.Style
+		changed = true
+	} else if resolvedStyle.Style != st.LastInjectedResponseStyle {
+		if resolvedStyle.Style == profiles.StylePlain {
+			msgs = append(msgs, fmt.Sprintf("Response style switched mid-session: normal -> plain (%s). %s", resolvedStyle.Source, plainLanguageResponseStyleDirective))
+		} else {
+			msgs = append(msgs, fmt.Sprintf("Response style switched mid-session: plain -> normal (%s). Normal technical-executive response style restored.", resolvedStyle.Source))
+		}
+		st.LastInjectedResponseStyle = resolvedStyle.Style
+		changed = true
+	}
+
 	if changed {
 		_ = saveSessionState(sessionID, st)
 	}
 
-	cwd := resolveWorkingDir(in.CommonInput)
 	repoRoot := resolveTelemetryRepoRoot(cwd)
 	bindHookScope(repoRoot, sessionID)
 	_ = telemetry.UpdateSessionForSession(repoRoot, sessionID, func(s *telemetry.SessionInfo, _ time.Time) {
