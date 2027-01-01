@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"gentle-odd/internal/rdd"
+	"gentle-odd/internal/telemetry"
 )
 
 func TestParseTaskLineCheckboxAndODDFormats(t *testing.T) {
@@ -2486,6 +2487,167 @@ func TestCollectRDDStatusRetriesCommittedOnlyOnUntrackedError(t *testing.T) {
 	if got.Status != "review_due" || !got.ReviewDue || got.Lineage != "review-prev-ack" {
 		t.Fatalf("collectRDDStatus after retry = %+v, want review_due with ReviewDue=true", got)
 	}
+}
+
+func TestCollectRDDStatusUsesAcknowledgedAncestorAsBaseRef(t *testing.T) {
+	origStatus := rddStatusFn
+	origAssess := rddAssessFn
+	origAncestor := gitAncestorFn
+	t.Cleanup(func() {
+		rddStatusFn = origStatus
+		rddAssessFn = origAssess
+		gitAncestorFn = origAncestor
+	})
+
+	t.Run("ancestor_true_passes_base_ref_and_up_to_date_persists_verdict", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		repo := t.TempDir()
+
+		var seenOpts []rdd.AssessOptions
+		gitAncestorFn = func(repoRoot, ancestorSHA, headSHA string) bool {
+			return ancestorSHA == "c53bee1" && headSHA == "74cd965"
+		}
+		rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
+			return &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID:       "review-ack-base",
+					Status:          "acknowledged",
+					HeadSHA:         "c53bee1",
+					CandidateSHA256: "oldhash",
+				},
+			}, nil
+		}
+		rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+			seenOpts = append(seenOpts, opts)
+			if !opts.CommittedOnly {
+				return nil, errors.New("cannot assess working tree with untracked files; re-run with --committed-only")
+			}
+			return &rdd.Assessment{
+				HeadSHA:         "74cd965",
+				CandidateSHA256: "newhash",
+				Tier:            "low",
+				ReviewDue:       false,
+			}, nil
+		}
+
+		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 1, HeadSHA: "74cd965"})
+		if len(seenOpts) != 2 {
+			t.Fatalf("expected 2 assess calls (initial + untracked retry), got %d", len(seenOpts))
+		}
+		if seenOpts[0].BaseRef != "c53bee1" || seenOpts[1].BaseRef != "c53bee1" {
+			t.Fatalf("expected BaseRef=c53bee1 on both calls, got %+v", seenOpts)
+		}
+		if seenOpts[0].CommittedOnly || !seenOpts[1].CommittedOnly {
+			t.Fatalf("expected CommittedOnly [false, true], got %+v", seenOpts)
+		}
+		if got.Status != "up to date" || got.ReviewDue {
+			t.Fatalf("got = %+v, want status='up to date' ReviewDue=false", got)
+		}
+
+		cached, ok := telemetry.LoadRDDVerdict(repo)
+		if !ok {
+			t.Fatalf("expected RDD verdict persisted for %q", repo)
+		}
+		if cached.HeadSHA != "74cd965" || cached.Status != "up to date" || cached.ReviewDue {
+			t.Fatalf("unexpected persisted verdict: %+v", cached)
+		}
+	})
+
+	t.Run("ancestor_true_delta_review_due_reports_review_due", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		repo := t.TempDir()
+
+		var seenBaseRef string
+		gitAncestorFn = func(repoRoot, ancestorSHA, headSHA string) bool { return true }
+		rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
+			return &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID: "review-ack-base",
+					Status:    "acknowledged",
+					HeadSHA:   "c53bee1",
+				},
+			}, nil
+		}
+		rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+			seenBaseRef = opts.BaseRef
+			return &rdd.Assessment{
+				HeadSHA:   "74cd965",
+				Tier:      "high_risk",
+				ReviewDue: true,
+			}, nil
+		}
+
+		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0, HeadSHA: "74cd965"})
+		if seenBaseRef != "c53bee1" {
+			t.Fatalf("expected BaseRef=c53bee1, got %q", seenBaseRef)
+		}
+		if got.Status != "review_due" || !got.ReviewDue || got.Tier != "high_risk" {
+			t.Fatalf("got = %+v, want review_due high_risk", got)
+		}
+
+		cached, ok := telemetry.LoadRDDVerdict(repo)
+		if !ok || cached.Status != "review_due" || !cached.ReviewDue || cached.Tier != "high_risk" {
+			t.Fatalf("unexpected persisted review_due verdict: ok=%v %+v", ok, cached)
+		}
+	})
+
+	t.Run("ancestor_false_falls_back_to_empty_base_ref", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		repo := t.TempDir()
+
+		var seenBaseRef string
+		gitAncestorFn = func(repoRoot, ancestorSHA, headSHA string) bool { return false }
+		rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
+			return &rdd.StatusReport{
+				LatestReceipt: &rdd.Receipt{
+					LineageID: "review-rebased",
+					Status:    "acknowledged",
+					HeadSHA:   "deadbee",
+				},
+			}, nil
+		}
+		rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+			seenBaseRef = opts.BaseRef
+			return &rdd.Assessment{
+				HeadSHA:   "74cd965",
+				Tier:      "high_risk",
+				ReviewDue: true,
+			}, nil
+		}
+
+		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0, HeadSHA: "74cd965"})
+		if seenBaseRef != "" {
+			t.Fatalf("expected empty BaseRef when ackHead is not ancestor, got %q", seenBaseRef)
+		}
+		if got.Status != "review_due" {
+			t.Fatalf("got = %+v, want review_due", got)
+		}
+	})
+
+	t.Run("unavailable_status_not_persisted", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		repo := t.TempDir()
+
+		gitAncestorFn = func(repoRoot, ancestorSHA, headSHA string) bool { return false }
+		rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
+			return nil, errors.New("status boom")
+		}
+		rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+			return nil, errors.New("assess boom")
+		}
+
+		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0, HeadSHA: "74cd965"})
+		if got.Status != "unavailable" {
+			t.Fatalf("got.Status = %q, want unavailable", got.Status)
+		}
+		if _, ok := telemetry.LoadRDDVerdict(repo); ok {
+			t.Fatalf("unavailable verdict must not be persisted")
+		}
+	})
 }
 
 func TestParseFeatureTasksPrefersNewestIncomplete(t *testing.T) {

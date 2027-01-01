@@ -24,6 +24,7 @@ type ViewState struct {
 	Height          int
 	Folded          [6]bool
 	ScrollOffset    int
+	Lang            string
 	ViewMode        string
 	ScopeID         string
 	SessionID       string
@@ -224,6 +225,7 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 
 	w := ClampWidth(state.Width)
 	innerW := w - 4
+	lang := effectiveLang(state.Lang)
 
 	border := func(s string) string {
 		return cliout.Style(s, cliout.Dim, color)
@@ -260,7 +262,7 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 	topBorder := border("╭─ ") + titleStyled + border(" "+strings.Repeat("─", rightBorderLen)+"╮") + "\n"
 
 	// Pinned Header (always 4 lines: repo, view, state, ctx).
-	headerLines := renderHeaderLines(snap, innerW, color)
+	headerLines := renderHeaderLines(snap, innerW, lang, color)
 
 	// Scrollable Body Sections in exact order:
 	// 1. TASKS, 2. JOBS, 3. AGENTS, 4. CHANGES & REVIEW, 5. MODEL USAGE, 6. QUOTA.
@@ -275,12 +277,12 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 		}
 	}
 
-	appendSection(renderTasksSection(snap, state.Folded[0], innerW, color))
-	appendSection(renderJobsSection(snap, now, state.Folded[1], innerW, color))
-	appendSection(renderAgentsSection(snap, now, state.Folded[2], innerW, color))
-	appendSection(renderChangesSection(snap, state.Folded[3], innerW, color))
-	appendSection(renderModelUsageSection(snap, state.Folded[4], innerW, color))
-	appendSection(renderQuotaSection(snap, now, state.Folded[5], innerW, color))
+	appendSection(renderTasksSection(snap, state.Folded[0], innerW, lang, color))
+	appendSection(renderJobsSection(snap, now, state.Folded[1], innerW, lang, color))
+	appendSection(renderAgentsSection(snap, now, state.Folded[2], innerW, lang, color))
+	appendSection(renderChangesSection(snap, state.Folded[3], innerW, lang, color))
+	appendSection(renderModelUsageSection(snap, state.Folded[4], innerW, lang, color))
+	appendSection(renderQuotaSection(snap, now, state.Folded[5], innerW, lang, color))
 
 	maxScroll := 0
 	visibleBody := body
@@ -328,19 +330,15 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 		b.WriteString(dividerLine())
 	}
 
-	footerText := "1-6 fold · v view · s chat · r · q"
-	if innerW >= 47 {
-		footerText = "1-6 fold · v view · s chat · r refresh · q quit"
-	} else if innerW >= 39 {
-		footerText = "1-6 fold · v view · s chat · r · q quit"
-	}
+	footerText := footerTextForLang(innerW, lang)
 	b.WriteString(frameLine(cliout.Style(footerText, cliout.Dim, color)))
 	b.WriteString(border("╰"+strings.Repeat("─", w-2)+"╯") + "\n")
 
 	return b.String(), maxScroll
 }
 
-func renderHeaderLines(snap *Snapshot, innerW int, color bool) []string {
+func renderHeaderLines(snap *Snapshot, innerW int, lang string, color bool) []string {
+	c := copyForLang(lang)
 	lbl := func(s string) string {
 		return cliout.Style(fmt.Sprintf("%-8s", s), cliout.Rose, color)
 	}
@@ -365,12 +363,12 @@ func renderHeaderLines(snap *Snapshot, innerW int, color bool) []string {
 			cliout.Style(branch, cliout.Cyan, color) +
 			dirtyPart
 	} else {
-		repoVal = cliout.Style(repoName, cliout.Bold, color) + cliout.Style(" (no git)", cliout.Dim, color)
+		repoVal = cliout.Style(repoName, cliout.Bold, color) + cliout.Style(c.noGitPar, cliout.Dim, color)
 	}
-	repoLine := lbl("repo") + repoVal
+	repoLine := lbl(c.lblRepo) + repoVal
 
 	// 2. view
-	viewLine := lbl("view") + renderHeaderViewValue(snap, color)
+	viewLine := lbl(c.lblView) + renderHeaderViewValue(snap, lang, color)
 
 	// 3. state
 	stateName := "idle"
@@ -386,18 +384,18 @@ func renderHeaderLines(snap *Snapshot, innerW int, color bool) []string {
 	var stateStr string
 	switch stateName {
 	case "working":
-		stateStr = cliout.Style("◐ working", cliout.Amber, color)
+		stateStr = cliout.Style(c.working, cliout.Amber, color)
 	case "blocked":
-		stateStr = cliout.Style("⚠ blocked", cliout.Red, color)
+		stateStr = cliout.Style(c.blocked, cliout.Red, color)
 	default:
-		stateStr = cliout.Style("○ idle", cliout.Green, color)
+		stateStr = cliout.Style(c.idle, cliout.Green, color)
 	}
 	if activeModel != "" {
 		stateStr += cliout.Style(" · ", cliout.Dim, color) + cliout.Style(activeModel, cliout.Cyan, color)
 	}
-	stateLine := lbl("state") + stateStr
+	stateLine := lbl(c.lblState) + stateStr
 
-	// 3. ctx
+	// 4. ctx
 	var ctxLine string
 	if ctxPct >= 0 {
 		pct := clampPct(float64(ctxPct))
@@ -408,9 +406,9 @@ func renderHeaderLines(snap *Snapshot, innerW int, color bool) []string {
 		} else if pct >= 60 {
 			pctCol = cliout.Amber
 		}
-		ctxLine = lbl("ctx") + bar + "  " + cliout.Style(fmt.Sprintf("%2.0f%%", pct), pctCol, color)
+		ctxLine = lbl(c.lblCtx) + bar + "  " + cliout.Style(fmt.Sprintf("%2.0f%%", pct), pctCol, color)
 	} else {
-		ctxLine = lbl("ctx") + cliout.Style("──────────  n/a", cliout.Dim, color)
+		ctxLine = lbl(c.lblCtx) + cliout.Style(c.ctxNA, cliout.Dim, color)
 	}
 
 	_ = innerW
@@ -432,13 +430,14 @@ func shortSessionID(id string) string {
 	return clean
 }
 
-func renderHeaderViewValue(snap *Snapshot, color bool) string {
+func renderHeaderViewValue(snap *Snapshot, lang string, color bool) string {
+	c := copyForLang(lang)
 	if effectiveViewMode(snap) == ViewProject {
 		count := snap.SessionCount
 		if count == 0 {
 			count = len(snap.Sessions)
 		}
-		out := cliout.Style("project", cliout.Cyan, color)
+		out := cliout.Style(c.viewProj, cliout.Cyan, color)
 		if count > 0 {
 			out += cliout.Style(" · "+formatCount(count, "chat", "chats"), cliout.Dim, color)
 		}
@@ -478,7 +477,7 @@ func renderHeaderViewValue(snap *Snapshot, color bool) string {
 				suffix = fmt.Sprintf(" (%d)", total)
 			}
 		}
-		out := cliout.Style("session", cliout.Cyan, color) +
+		out := cliout.Style(c.viewSess, cliout.Cyan, color) +
 			cliout.Style(" · ", cliout.Dim, color) +
 			cliout.Style(short, cliout.Bold, color)
 		if suffix != "" {
@@ -491,32 +490,34 @@ func renderHeaderViewValue(snap *Snapshot, color bool) string {
 	if snap != nil && strings.TrimSpace(snap.ScopeID) != "" {
 		waitColor = cliout.Amber
 	}
-	return cliout.Style("session", cliout.Cyan, color) +
+	return cliout.Style(c.viewSess, cliout.Cyan, color) +
 		cliout.Style(" · ", cliout.Dim, color) +
-		cliout.Style("waiting", waitColor, color)
+		cliout.Style(c.waiting, waitColor, color)
 }
 
 func sectionTitle(title string, color bool) string {
 	return cliout.Style(title, cliout.Pink+cliout.Bold, color)
 }
 
-func renderTasksSection(snap *Snapshot, folded bool, innerW int, color bool) []string {
+func renderTasksSection(snap *Snapshot, folded bool, innerW int, lang string, color bool) []string {
+	c := copyForLang(lang)
 	if snap.Tasks == nil || len(snap.Tasks.Items) == 0 {
+		noneHeader := c.tasksTitle + " · " + c.tasksNone
 		if folded {
-			return []string{sectionTitle("▸ TASKS · (none)", color)}
+			return []string{sectionTitle("▸ "+noneHeader, color)}
 		}
-		emptyText := "(no active tasks)"
+		emptyText := c.tasksEmpty
 		if effectiveViewMode(snap) == ViewSession && snap.Tasks == nil {
-			emptyText = "no tasks in this session"
+			emptyText = c.tasksEmptySession
 		}
 		return []string{
-			sectionTitle("TASKS · (none)", color),
+			sectionTitle(noneHeader, color),
 			cliout.Style(emptyText, cliout.Dim, color),
 		}
 	}
 
 	feat := sanitizeSingleLine(snap.Tasks.Feature)
-	headerText := fmt.Sprintf("TASKS · %s (%d/%d)", feat, snap.Tasks.Done, snap.Tasks.Total)
+	headerText := fmt.Sprintf("%s · %s (%d/%d)", c.tasksTitle, feat, snap.Tasks.Done, snap.Tasks.Total)
 	if folded {
 		return []string{sectionTitle("▸ "+headerText, color)}
 	}
@@ -550,18 +551,20 @@ func renderTasksSection(snap *Snapshot, folded bool, innerW int, color bool) []s
 	return lines
 }
 
-func renderJobsSection(snap *Snapshot, now time.Time, folded bool, innerW int, color bool) []string {
+func renderJobsSection(snap *Snapshot, now time.Time, folded bool, innerW int, lang string, color bool) []string {
+	c := copyForLang(lang)
 	var jobs []telemetry.JobEntry
 	if snap.Live != nil {
 		jobs = snap.Live.Jobs
 	}
 	if len(jobs) == 0 {
+		idleHeader := c.jobsTitle + " · " + c.jobsIdle
 		if folded {
-			return []string{sectionTitle("▸ JOBS · idle", color)}
+			return []string{sectionTitle("▸ "+idleHeader, color)}
 		}
 		return []string{
-			sectionTitle("JOBS · idle", color),
-			cliout.Style("(no recent jobs)", cliout.Dim, color),
+			sectionTitle(idleHeader, color),
+			cliout.Style(c.jobsEmpty, cliout.Dim, color),
 		}
 	}
 
@@ -571,11 +574,11 @@ func renderJobsSection(snap *Snapshot, now time.Time, folded bool, innerW int, c
 			running++
 		}
 	}
-	suffix := "recent"
+	suffix := c.jobsRecent
 	if running > 0 {
-		suffix = fmt.Sprintf("%d running", running)
+		suffix = formatJobsRunning(running, lang)
 	}
-	headerText := "JOBS · " + suffix
+	headerText := c.jobsTitle + " · " + suffix
 	if folded {
 		return []string{sectionTitle("▸ "+headerText, color)}
 	}
@@ -587,7 +590,7 @@ func renderJobsSection(snap *Snapshot, now time.Time, folded bool, innerW int, c
 			label = sanitizeSingleLine(j.Command)
 		}
 		if label == "" {
-			label = "command"
+			label = c.jobDefaultLbl
 		}
 		glyph := jobStatusGlyph(j.Status, color)
 		elapsed := elapsedSince(j.StartedAt, j.EndedAt, now)
@@ -598,18 +601,20 @@ func renderJobsSection(snap *Snapshot, now time.Time, folded bool, innerW int, c
 	return lines
 }
 
-func renderAgentsSection(snap *Snapshot, now time.Time, folded bool, innerW int, color bool) []string {
+func renderAgentsSection(snap *Snapshot, now time.Time, folded bool, innerW int, lang string, color bool) []string {
+	c := copyForLang(lang)
 	var agents []telemetry.AgentEntry
 	if snap.Live != nil {
 		agents = snap.Live.Agents
 	}
 	if len(agents) == 0 {
+		idleHeader := c.agentsTitle + " · " + c.agentsIdle
 		if folded {
-			return []string{sectionTitle("▸ AGENTS · idle", color)}
+			return []string{sectionTitle("▸ "+idleHeader, color)}
 		}
 		return []string{
-			sectionTitle("AGENTS · idle", color),
-			cliout.Style("(no recent agents)", cliout.Dim, color),
+			sectionTitle(idleHeader, color),
+			cliout.Style(c.agentsEmpty, cliout.Dim, color),
 		}
 	}
 
@@ -619,11 +624,11 @@ func renderAgentsSection(snap *Snapshot, now time.Time, folded bool, innerW int,
 			active++
 		}
 	}
-	suffix := "recent"
+	suffix := c.agentsRecent
 	if active > 0 {
-		suffix = fmt.Sprintf("%d active", active)
+		suffix = formatAgentsActive(active, lang)
 	}
-	headerText := "AGENTS · " + suffix
+	headerText := c.agentsTitle + " · " + suffix
 	if folded {
 		return []string{sectionTitle("▸ "+headerText, color)}
 	}
@@ -631,7 +636,7 @@ func renderAgentsSection(snap *Snapshot, now time.Time, folded bool, innerW int,
 	lines := []string{sectionTitle(headerText, color)}
 	for _, a := range agents {
 		glyph := jobStatusGlyph(a.Status, color)
-		role := shortRoleName(a.Role)
+		role := shortRoleNameForLang(a.Role, lang)
 		model := ShortModelName(a.Model)
 		left := glyph + " " + cliout.Style(role, cliout.Rose, color)
 		if model != "" {
@@ -644,52 +649,50 @@ func renderAgentsSection(snap *Snapshot, now time.Time, folded bool, innerW int,
 	return lines
 }
 
-func renderChangesSection(snap *Snapshot, folded bool, innerW int, color bool) []string {
+func renderChangesSection(snap *Snapshot, folded bool, innerW int, lang string, color bool) []string {
+	c := copyForLang(lang)
 	lbl := func(s string) string {
 		return cliout.Style(fmt.Sprintf("%-8s", s), cliout.Rose, color)
 	}
-	rddSummary := formatRDDStatusText(snap, color)
+	rddSummary := formatRDDStatusTextForLang(snap, lang, color)
 	g := snap.Git
 	hasWTChanges := g.DirtyCount > 0 || g.AddedLines > 0 || g.DeletedLines > 0
 	hasBranchDiff := !hasWTChanges && g.CommitsAhead > 0 && (g.BranchFiles > 0 || g.BranchAdded > 0 || g.BranchDeleted > 0)
 
 	if folded {
-		diffSummary := "no git"
+		diffSummary := c.diffNoGit
 		if g.IsRepo {
 			switch {
 			case hasWTChanges:
-				diffSummary = formatCount(g.DirtyCount, "file", "files")
+				diffSummary = formatCount(g.DirtyCount, c.fileSingular, c.filePlural)
 			case hasBranchDiff:
-				diffSummary = formatCount(g.BranchFiles, "file", "files")
+				diffSummary = formatCount(g.BranchFiles, c.fileSingular, c.filePlural)
 			default:
-				diffSummary = "clean"
+				diffSummary = c.diffClean
 			}
 		}
-		plainStatus := sanitizeSingleLine(snap.RDDStatus)
-		if plainStatus == "" {
-			plainStatus = "up to date"
-		}
-		return []string{sectionTitle(fmt.Sprintf("▸ CHANGES & REVIEW · %s · %s", diffSummary, plainStatus), color)}
+		plainStatus := plainRDDStatusForLang(snap.RDDStatus, lang)
+		return []string{sectionTitle(fmt.Sprintf("▸ %s · %s · %s", c.changesTitle, diffSummary, plainStatus), color)}
 	}
 
 	// diff line
 	var diffLine string
 	switch {
 	case !g.IsRepo:
-		diffLine = lbl("diff") + cliout.Style("not a git repo", cliout.Dim, color)
+		diffLine = lbl(c.lblDiff) + cliout.Style(c.diffNotGitRepo, cliout.Dim, color)
 	case hasWTChanges:
-		diffLine = lbl("diff") + formatDiffStats(g.DirtyCount, g.AddedLines, g.DeletedLines, " (wt)", g.CommitsAhead, color)
+		diffLine = lbl(c.lblDiff) + formatDiffStatsForLang(g.DirtyCount, g.AddedLines, g.DeletedLines, " (wt)", g.CommitsAhead, lang, color)
 	case hasBranchDiff:
-		diffLine = lbl("diff") + formatDiffStats(g.BranchFiles, g.BranchAdded, g.BranchDeleted, "", g.CommitsAhead, color)
+		diffLine = lbl(c.lblDiff) + formatDiffStatsForLang(g.BranchFiles, g.BranchAdded, g.BranchDeleted, "", g.CommitsAhead, lang, color)
 	default:
-		diffLine = lbl("diff") + cliout.Style("clean", cliout.Green, color)
+		diffLine = lbl(c.lblDiff) + cliout.Style(c.diffClean, cliout.Green, color)
 		if g.CommitsAhead > 0 {
-			diffLine += cliout.Style(" · "+formatCount(g.CommitsAhead, "commit", "commits"), cliout.Dim, color)
+			diffLine += cliout.Style(" · "+formatCount(g.CommitsAhead, c.commitSingular, c.commitPlural), cliout.Dim, color)
 		}
 	}
 
 	// RDD line
-	rddLine := lbl("RDD") + rddSummary
+	rddLine := lbl(c.lblRDD) + rddSummary
 
 	// infra line
 	backend := sanitizeSingleLine(snap.RDDBackend)
@@ -701,19 +704,19 @@ func renderChangesSection(snap *Snapshot, folded bool, innerW int, color bool) [
 	if backendVer != "" {
 		backendText += " " + backendVer
 	}
-	engLabel, engColor := "Engram off", cliout.Amber
+	engLabel, engColor := c.engramOff, cliout.Amber
 	switch {
 	case snap.EngramOK && snap.EngramMode == EngramModeMCP:
-		engLabel, engColor = "Engram mcp", cliout.Green
+		engLabel, engColor = c.engramMCP, cliout.Green
 	case snap.EngramOK:
-		engLabel, engColor = "Engram ok", cliout.Green
+		engLabel, engColor = c.engramOK, cliout.Green
 	}
 	engText := cliout.Style(engLabel, engColor, color)
-	infraLine := lbl("infra") + backendText + cliout.Style(" · ", cliout.Dim, color) + engText
+	infraLine := lbl(c.lblInfra) + backendText + cliout.Style(" · ", cliout.Dim, color) + engText
 
 	_ = innerW
 	return []string{
-		sectionTitle("CHANGES & REVIEW", color),
+		sectionTitle(c.changesTitle, color),
 		diffLine,
 		rddLine,
 		infraLine,
@@ -728,14 +731,19 @@ func formatCount(n int, singular, plural string) string {
 }
 
 func formatDiffStats(files, added, deleted int, suffix string, commitsAhead int, color bool) string {
-	out := formatCount(files, "file", "files") + " · " +
+	return formatDiffStatsForLang(files, added, deleted, suffix, commitsAhead, LangEN, color)
+}
+
+func formatDiffStatsForLang(files, added, deleted int, suffix string, commitsAhead int, lang string, color bool) string {
+	c := copyForLang(lang)
+	out := formatCount(files, c.fileSingular, c.filePlural) + " · " +
 		cliout.Style(fmt.Sprintf("+%d", added), cliout.Green, color) + " " +
 		cliout.Style(fmt.Sprintf("-%d", deleted), cliout.Red, color)
 	if suffix != "" {
 		out += cliout.Style(suffix, cliout.Dim, color)
 	}
 	if commitsAhead > 0 {
-		out += cliout.Style(" · "+formatCount(commitsAhead, "commit", "commits"), cliout.Dim, color)
+		out += cliout.Style(" · "+formatCount(commitsAhead, c.commitSingular, c.commitPlural), cliout.Dim, color)
 	}
 	return out
 }
@@ -788,7 +796,8 @@ func formatRDDStatusText(snap *Snapshot, color bool) string {
 	}
 }
 
-func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool) []string {
+func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, lang string, color bool) []string {
+	c := copyForLang(lang)
 	type keyedModel struct {
 		key   string
 		entry telemetry.ModelUsageEntry
@@ -807,12 +816,13 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 	}
 
 	if len(models) == 0 || totalRuns == 0 {
+		emptyHeader := c.modelUsageTitle + " · " + c.noRunsYet
 		if folded {
-			return []string{sectionTitle("▸ MODEL USAGE · no runs yet", color)}
+			return []string{sectionTitle("▸ "+emptyHeader, color)}
 		}
 		return []string{
-			sectionTitle("MODEL USAGE · no runs yet", color),
-			cliout.Style("(no agent runs recorded)", cliout.Dim, color),
+			sectionTitle(emptyHeader, color),
+			cliout.Style(c.noRunsRecorded, cliout.Dim, color),
 		}
 	}
 
@@ -860,19 +870,20 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 		}
 	}
 
+	runsLabel := formatModelUsageRuns(totalRuns, lang)
 	var header string
 	switch {
 	case pricedCount > 0 && hasGlobalHit:
-		header = fmt.Sprintf("MODEL USAGE · %d runs · %s · hit %.0f%%", totalRuns, FormatCostUSD(totalCost), globalHit)
+		header = fmt.Sprintf("%s · %s · %s · %s", c.modelUsageTitle, runsLabel, FormatCostUSD(totalCost), formatModelUsageCacheHit(globalHit, true, lang))
 	case pricedCount > 0:
-		header = fmt.Sprintf("MODEL USAGE · %d runs · %s", totalRuns, FormatCostUSD(totalCost))
+		header = fmt.Sprintf("%s · %s · %s", c.modelUsageTitle, runsLabel, FormatCostUSD(totalCost))
 	case hasGlobalHit:
-		header = fmt.Sprintf("MODEL USAGE · %d runs · cache hit %.0f%%", totalRuns, globalHit)
+		header = fmt.Sprintf("%s · %s · %s", c.modelUsageTitle, runsLabel, formatModelUsageCacheHit(globalHit, false, lang))
 	default:
-		header = fmt.Sprintf("MODEL USAGE · %d runs", totalRuns)
+		header = fmt.Sprintf("%s · %s", c.modelUsageTitle, runsLabel)
 	}
 	if pricedCount > 0 && unpricedCount > 0 {
-		header += fmt.Sprintf(" (+%d unpriced)", unpricedCount)
+		header += formatModelUsageUnpriced(unpricedCount, lang)
 	}
 	if folded {
 		return []string{sectionTitle("▸ "+header, color)}
@@ -886,7 +897,7 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 		m := km.entry
 		name := ShortModelName(m.Model)
 		if name == "" {
-			name = "unknown"
+			name = c.unknownModel
 		}
 		line1 := cliout.Style(name, cliout.Cyan, color) + cliout.Style(fmt.Sprintf(" (%d×)", m.Runs), cliout.Dim, color)
 		var cost float64
@@ -903,16 +914,16 @@ func renderModelUsageSection(snap *Snapshot, folded bool, innerW int, color bool
 		if hasCost {
 			line1 += cliout.Style(" · "+FormatCostUSD(cost), cliout.Amber, color)
 		} else if modelHasTokens(m.Usage) {
-			line1 += cliout.Style(" · n/a", cliout.Dim, color)
+			line1 += cliout.Style(" · "+c.unpricedItem, cliout.Dim, color)
 		}
 		lines = append(lines, line1)
 
 		inTok := FormatTokens(m.Usage.InputTokens)
 		outTok := FormatTokens(m.Usage.OutputTokens)
-		breakdown := fmt.Sprintf("  in %s · out %s", inTok, outTok)
+		breakdown := fmt.Sprintf("  %s %s · %s %s", c.tokIn, inTok, c.tokOut, outTok)
 		if hit, ok := telemetry.CacheHitPct(m.Usage); ok {
 			cacheTok := FormatTokens(m.Usage.CacheReadTokens)
-			breakdown += fmt.Sprintf(" · c %s (%.0f%%)", cacheTok, hit)
+			breakdown += fmt.Sprintf(" · %s %s (%.0f%%)", c.tokCache, cacheTok, hit)
 		}
 		lines = append(lines, cliout.Style(breakdown, cliout.Dim, color))
 	}
@@ -924,25 +935,27 @@ func modelHasTokens(u telemetry.TokenUsage) bool {
 	return u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadTokens > 0 || u.TotalTokens > 0
 }
 
-func renderQuotaSection(snap *Snapshot, now time.Time, folded bool, innerW int, color bool) []string {
+func renderQuotaSection(snap *Snapshot, now time.Time, folded bool, innerW int, lang string, color bool) []string {
+	c := copyForLang(lang)
 	if snap.Quota == nil || len(snap.Quota.Groups) == 0 {
+		unavailHeader := c.quotaTitle + " · " + c.quotaUnavailable
 		if folded {
-			return []string{sectionTitle("▸ QUOTA · unavailable", color)}
+			return []string{sectionTitle("▸ "+unavailHeader, color)}
 		}
 		return []string{
-			sectionTitle("QUOTA · unavailable", color),
-			cliout.Style("(run agy usage --json when online)", cliout.Dim, color),
+			sectionTitle(unavailHeader, color),
+			cliout.Style(c.quotaOfflineHint, cliout.Dim, color),
 		}
 	}
 
 	if folded {
 		parts := make([]string, 0, len(snap.Quota.Groups))
 		for _, g := range snap.Quota.Groups {
-			gName := compactQuotaFoldGroupName(g.Name)
+			gName := compactQuotaFoldGroupNameForLang(g.Name, lang)
 			pcts := make([]string, 0, len(g.Buckets))
 			for _, b := range g.Buckets {
 				if b.Disabled {
-					pcts = append(pcts, "off")
+					pcts = append(pcts, c.quotaOffShort)
 				} else {
 					pcts = append(pcts, fmt.Sprintf("%d%%", quotaDisplayPct(b.RemainingFraction)))
 				}
@@ -951,32 +964,38 @@ func renderQuotaSection(snap *Snapshot, now time.Time, folded bool, innerW int, 
 				parts = append(parts, gName+" "+strings.Join(pcts, "/"))
 			}
 		}
-		summary := "QUOTA"
+		summary := c.quotaTitle
 		if len(parts) > 0 {
 			summary += " · " + strings.Join(parts, " · ")
 		}
 		return []string{sectionTitle("▸ "+summary, color)}
 	}
 
-	ageStr := formatAge(snap.Quota.FetchedAt, now)
-	lines := []string{sectionTitle(fmt.Sprintf("QUOTA · agy usage (%s)", ageStr), color)}
+	ageStr := formatAgeForLang(snap.Quota.FetchedAt, now, lang)
+	lines := []string{sectionTitle(fmt.Sprintf("%s · %s (%s)", c.quotaTitle, c.quotaUsageLabel, ageStr), color)}
+
+	winFmt := "  %-6s  %s  %s"
+	if effectiveLang(lang) == LangES {
+		winFmt = "  %-7s  %s  %s"
+	}
 
 	for _, g := range snap.Quota.Groups {
 		lines = append(lines, "")
-		lines = append(lines, cliout.Style(compactQuotaGroupName(g.Name), cliout.Rose+cliout.Bold, color))
+		lines = append(lines, cliout.Style(compactQuotaGroupNameForLang(g.Name, lang), cliout.Rose+cliout.Bold, color))
 		for _, b := range g.Buckets {
 			win := sanitizeSingleLine(strings.TrimSpace(b.Window))
 			if win == "" {
 				win = sanitizeSingleLine(strings.TrimSpace(b.Name))
 			}
 			if win == "" {
-				win = "window"
+				win = c.quotaFallbackWin
 			}
-			resetStr := FormatResetCountdown(b.ResetTime, now)
+			win = formatQuotaWindowForLang(win, lang)
+			resetStr := formatResetCountdownForLang(b.ResetTime, now, lang)
 			if b.Disabled {
 				emptyBar := cliout.Style(strings.Repeat("─", 10), cliout.Dim, color)
-				lbl := cliout.Style("disabled", cliout.Dim, color)
-				row := fmt.Sprintf("  %-6s  %s  %s", win, emptyBar, lbl)
+				lbl := cliout.Style(c.quotaDisabled, cliout.Dim, color)
+				row := fmt.Sprintf(winFmt, win, emptyBar, lbl)
 				if resetStr != "" {
 					row += "   " + cliout.Style(resetStr, cliout.Dim, color)
 				}
@@ -993,7 +1012,7 @@ func renderQuotaSection(snap *Snapshot, now time.Time, folded bool, innerW int, 
 			}
 			pctStr := cliout.Style(fmt.Sprintf("%3d%%", pct), pctCol, color)
 
-			row := fmt.Sprintf("  %-6s  %s  %s", win, bar, pctStr)
+			row := fmt.Sprintf(winFmt, win, bar, pctStr)
 			if resetStr != "" {
 				row += "   " + cliout.Style(resetStr, cliout.Dim, color)
 			}
@@ -1004,7 +1023,7 @@ func renderQuotaSection(snap *Snapshot, now time.Time, folded bool, innerW int, 
 	return lines
 }
 
-func compactQuotaGroupName(name string) string {
+func compactQuotaGroupNameForLang(name, lang string) string {
 	clean := sanitizeSingleLine(strings.TrimSpace(name))
 	low := strings.ToLower(clean)
 	switch {
@@ -1015,13 +1034,13 @@ func compactQuotaGroupName(name string) string {
 	case strings.Contains(low, "claude"):
 		return "Claude"
 	case clean == "":
-		return "Quota"
+		return copyForLang(lang).quotaFallbackGrp
 	default:
 		return clean
 	}
 }
 
-func compactQuotaFoldGroupName(name string) string {
+func compactQuotaFoldGroupNameForLang(name, lang string) string {
 	clean := sanitizeSingleLine(strings.TrimSpace(name))
 	low := strings.ToLower(clean)
 	switch {
@@ -1030,7 +1049,7 @@ func compactQuotaFoldGroupName(name string) string {
 	case strings.Contains(low, "claude"):
 		return "Claude"
 	case clean == "":
-		return "Quota"
+		return copyForLang(lang).quotaFallbackGrp
 	default:
 		return clean
 	}

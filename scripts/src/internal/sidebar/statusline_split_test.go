@@ -1361,3 +1361,154 @@ func TestRenderStatuslineStaleWarningColor(t *testing.T) {
 		t.Fatalf("stale statusline must never render green: %q", colored)
 	}
 }
+
+func TestResolveFastRDDStatus_UsesVerdictCacheAndRespectsOff(t *testing.T) {
+	isolateStatuslineEnv(t)
+	repoDir := initTestGitRepoForStatusline(t, "feat/sync")
+
+	cmd := exec.Command("git", "rev-parse", "HEAD")
+	cmd.Dir = repoDir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD failed: %v", err)
+	}
+	headSHA := strings.TrimSpace(string(out))
+
+	// 1. Cached verdict matching current HEAD overrides stale fast status.
+	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
+		HeadSHA:   headSHA,
+		Status:    "up to date",
+		Tier:      "low",
+		ReviewDue: false,
+	}); err != nil {
+		t.Fatalf("SaveRDDVerdict failed: %v", err)
+	}
+	if got := resolveFastRDDStatus(repoDir); got != "up to date" {
+		t.Fatalf("resolveFastRDDStatus (cache hit) = %q, want %q", got, "up to date")
+	}
+
+	// 2. When HEAD advances past cached verdict, cache is ignored and falls back to FastStatus/mode.
+	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
+		HeadSHA: "0000000000000000000000000000000000000000",
+		Status:  "up to date",
+	}); err != nil {
+		t.Fatalf("SaveRDDVerdict stale failed: %v", err)
+	}
+	if got := resolveFastRDDStatus(repoDir); got == "up to date" {
+		t.Fatalf("expected stale cache for old HEAD to be ignored, got %q", got)
+	}
+
+	// 3. RDD mode off takes precedence over cached verdict.
+	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
+		HeadSHA: headSHA,
+		Status:  "up to date",
+	}); err != nil {
+		t.Fatalf("SaveRDDVerdict failed: %v", err)
+	}
+	cfgDir := filepath.Join(repoDir, ".git", "gentle-odd")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "rdd-mode.json"), []byte(`{"mode":"off"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveFastRDDStatus(repoDir); got != "off" {
+		t.Fatalf("resolveFastRDDStatus (mode off) = %q, want %q", got, "off")
+	}
+}
+
+func TestRunStatuslineCLI_SpanishAndLangPrecedence(t *testing.T) {
+	isolateStatuslineEnv(t)
+	repoDir := initTestGitRepoForStatusline(t, "feat/i18n")
+	cmd := exec.Command("git", "rev-parse", "HEAD")
+	cmd.Dir = repoDir
+	outSHA, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSHA := strings.TrimSpace(string(outSHA))
+	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
+		HeadSHA: headSHA,
+		Status:  "up to date",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Persisted ui-prefs.json -> es
+	if err := telemetry.SaveUILang("es"); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	payload := `{"workspace":{"current_dir":"` + filepath.ToSlash(repoDir) + `"},"context_pct":20}`
+	if err := RunStatuslineCLI([]string{"--no-color"}, strings.NewReader(payload), &out); err != nil {
+		t.Fatalf("RunStatuslineCLI (saved es) failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "RDD al día") {
+		t.Fatalf("expected 'RDD al día' from saved ui-prefs.json, got %q", out.String())
+	}
+
+	// 2. --lang en overrides saved es
+	out.Reset()
+	if err := RunStatuslineCLI([]string{"--no-color", "--lang", "en"}, strings.NewReader(payload), &out); err != nil {
+		t.Fatalf("RunStatuslineCLI (--lang en) failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "RDD up to date") {
+		t.Fatalf("expected 'RDD up to date' with --lang en, got %q", out.String())
+	}
+
+	// 3. GENTLE_ODD_LANG=es overrides saved en
+	if err := telemetry.SaveUILang("en"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GENTLE_ODD_LANG", "es")
+	out.Reset()
+	if err := RunStatuslineCLI([]string{"--json"}, strings.NewReader(payload), &out); err != nil {
+		t.Fatalf("RunStatuslineCLI (env es --json) failed: %v", err)
+	}
+	var data StatuslineData
+	if err := json.Unmarshal(out.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.Lang != "es" || data.RDDStatus != "up to date" || data.RDDLabel != "al día" {
+		t.Fatalf("unexpected JSON statusline data: %+v", data)
+	}
+	if !strings.Contains(data.Rendered, "RDD al día") {
+		t.Fatalf("expected Rendered to contain 'RDD al día', got %q", data.Rendered)
+	}
+
+	// 4. All Spanish and English badge colors
+	esCases := []struct {
+		raw   string
+		label string
+		color string
+	}{
+		{"up to date", "al día", cliout.Green},
+		{"acknowledged", "confirmada", cliout.Green},
+		{"approved", "aprobada", cliout.Green},
+		{"frozen", "en curso", cliout.Amber},
+		{"review_due", "revisión pendiente", cliout.Amber},
+		{"stale", "cambios nuevos", cliout.Amber},
+		{"correction_required", "requiere corrección", cliout.Red},
+		{"escalated", "escalada", cliout.Red},
+		{"off", "desactivada", cliout.Dim},
+		{"unavailable", "no disponible", cliout.Dim},
+	}
+	for _, tc := range esCases {
+		got := formatStatuslineRDDBadgeForLang(tc.raw, LangES, true)
+		want := cliout.Style(tc.label, tc.color, true)
+		if got != want {
+			t.Errorf("ES badge(%q) = %q, want %q", tc.raw, got, want)
+		}
+	}
+
+	// EN colors for up to date (Green) and review_due/stale (Amber)
+	if got := formatStatuslineRDDBadgeForLang("up to date", LangEN, true); got != cliout.Style("up to date", cliout.Green, true) {
+		t.Errorf("EN badge(up to date) = %q, want green", got)
+	}
+	if got := formatStatuslineRDDBadgeForLang("review_due", LangEN, true); got != cliout.Style("review due", cliout.Amber, true) {
+		t.Errorf("EN badge(review_due) = %q, want amber 'review due'", got)
+	}
+	if got := formatStatuslineRDDBadgeForLang("stale", LangEN, true); got != cliout.Style("stale", cliout.Amber, true) {
+		t.Errorf("EN badge(stale) = %q, want amber 'stale'", got)
+	}
+}

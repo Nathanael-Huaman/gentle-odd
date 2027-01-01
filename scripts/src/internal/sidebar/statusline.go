@@ -28,12 +28,14 @@ const (
 type StatuslineData struct {
 	RepoRoot   string `json:"repo_root"`
 	Mode       string `json:"mode"`
+	Lang       string `json:"lang,omitempty"`
 	Model      string `json:"model,omitempty"`
 	ShortModel string `json:"short_model,omitempty"`
 	ContextPct int    `json:"context_pct"`
 	ContextBar string `json:"context_bar,omitempty"`
 	Branch     string `json:"branch,omitempty"`
 	RDDStatus  string `json:"rdd_status,omitempty"`
+	RDDLabel   string `json:"rdd_label,omitempty"`
 	Rendered   string `json:"rendered"`
 }
 
@@ -91,6 +93,7 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 	fs := flag.NewFlagSet("statusline", flag.ContinueOnError)
 	cwdFlag := fs.String("cwd", "", "workspace directory fallback")
+	langFlag := fs.String("lang", "", "UI language (en|es)")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	jsonFlag := fs.Bool("json", false, "print structured statusline data as JSON")
 	if err := fs.Parse(args); err != nil {
@@ -99,6 +102,10 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 		}
 		return err
 	}
+	if raw := strings.TrimSpace(*langFlag); raw != "" && telemetry.NormalizeUILang(raw) == "" {
+		return fmt.Errorf("invalid --lang %q: expected \"en\" or \"es\"", raw)
+	}
+	lang, _ := ResolveLang(*langFlag)
 
 	rawStdin := readStatuslineStdin(stdin)
 	parsed := parseStatuslineJSON(rawStdin)
@@ -144,16 +151,18 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 	data := StatuslineData{
 		RepoRoot:   repoRoot,
 		Mode:       mode,
+		Lang:       lang,
 		Model:      parsed.Model,
 		ShortModel: ShortModelName(parsed.Model),
 		ContextPct: parsed.ContextPct,
 		Branch:     branch,
 		RDDStatus:  rddStatus,
+		RDDLabel:   formatStatuslineRDDBadgeLabel(rddStatus, lang),
 	}
 	if data.ContextPct >= 0 {
 		data.ContextBar = RenderHBar(float64(data.ContextPct), 10, false, "ctx")
 	}
-	data.Rendered = renderStatusline(data, false)
+	data.Rendered = renderStatuslineForLang(data, false, lang)
 
 	if *jsonFlag {
 		enc := json.NewEncoder(stdout)
@@ -162,7 +171,7 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	color := statuslineColorEnabled(*noColor)
-	_, err := fmt.Fprintln(stdout, renderStatusline(data, color))
+	_, err := fmt.Fprintln(stdout, renderStatuslineForLang(data, color, lang))
 	return err
 }
 
@@ -366,11 +375,23 @@ func resolveGitBranchFallback(ctx context.Context, repoRoot string) string {
 }
 
 func resolveFastRDDStatus(repoRoot string) string {
+	mode := sanitizeSingleLine(strings.TrimSpace(rdd.ResolveMode(repoRoot).Mode))
+	if strings.EqualFold(mode, "off") {
+		return "off"
+	}
+	curHead := strings.TrimSpace(rdd.ReadGitHeadSHA(repoRoot))
+	if curHead != "" {
+		if cached, ok := telemetry.LoadRDDVerdict(repoRoot); ok && strings.EqualFold(strings.TrimSpace(cached.HeadSHA), curHead) {
+			if st := sanitizeSingleLine(strings.TrimSpace(cached.Status)); st != "" && st != "unavailable" {
+				return st
+			}
+		}
+	}
 	if st := sanitizeSingleLine(strings.TrimSpace(rdd.FastStatus(repoRoot))); st != "" {
 		return st
 	}
-	if m := sanitizeSingleLine(strings.TrimSpace(rdd.ResolveMode(repoRoot).Mode)); m != "" {
-		return m
+	if mode != "" {
+		return mode
 	}
 	return ""
 }
@@ -390,6 +411,10 @@ func statuslineColorEnabled(noColorFlag bool) bool {
 }
 
 func renderStatusline(data StatuslineData, color bool) string {
+	return renderStatuslineForLang(data, color, effectiveLang(data.Lang))
+}
+
+func renderStatuslineForLang(data StatuslineData, color bool, lang string) string {
 	sep := cliout.Style(" · ", cliout.Dim, color)
 	parts := make([]string, 0, 6)
 	parts = append(parts, cliout.Style("✿ Gentle ODD", cliout.Pink+cliout.Bold, color))
@@ -416,16 +441,12 @@ func renderStatusline(data StatuslineData, color bool) string {
 		parts = append(parts, cliout.Style(branch, cliout.Cyan, color))
 	}
 	if rddStatus := sanitizeSingleLine(strings.TrimSpace(data.RDDStatus)); rddStatus != "" {
-		parts = append(parts, cliout.Style("RDD ", cliout.Rose, color)+formatStatuslineRDDBadge(rddStatus, color))
+		parts = append(parts, cliout.Style("RDD ", cliout.Rose, color)+formatStatuslineRDDBadgeForLang(rddStatus, lang, color))
 	}
 
 	return strings.Join(parts, sep)
 }
 
 func formatStatuslineRDDBadge(rddStatus string, color bool) string {
-	clean := sanitizeSingleLine(strings.TrimSpace(rddStatus))
-	if strings.EqualFold(clean, "stale") {
-		return cliout.Style(clean, cliout.Amber, color)
-	}
-	return cliout.StatusBadge(clean, color)
+	return formatStatuslineRDDBadgeForLang(rddStatus, LangEN, color)
 }

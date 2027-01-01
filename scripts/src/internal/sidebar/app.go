@@ -26,12 +26,17 @@ const (
 	slowProbeTTL     = 2500 * time.Millisecond
 )
 
-// RunCLI executes `gentle-odd sidebar [--cwd <dir>] [--width <N>] [--view <session|project>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]`.
+// RunCLI executes `gentle-odd sidebar [--cwd <dir>] [--width <N>] [--view <session|project>] [--lang <en|es>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]`
+// or `gentle-odd sidebar lang [status|set <es|en>] [--json]`.
 func RunCLI(args []string) error {
+	if len(args) > 0 && args[0] == "lang" {
+		return runLangCLI(args[1:])
+	}
 	fs := flag.NewFlagSet("sidebar", flag.ContinueOnError)
 	cwd := fs.String("cwd", "", "workspace directory")
 	widthFlag := fs.Int("width", 0, "sidebar width in columns (38-64)")
 	viewFlag := fs.String("view", ViewSession, "sidebar view mode (session|project)")
+	langFlag := fs.String("lang", "", "UI language (en|es)")
 	sessionFlag := fs.String("session", "", "pin sidebar to a specific session/conversation ID")
 	scopeFlag := fs.String("scope", "", "follow a gentle-odd start session scope ID")
 	snapshotFlag := fs.Bool("snapshot", false, "print a single static snapshot and exit")
@@ -40,13 +45,15 @@ func RunCLI(args []string) error {
 	refreshMS := fs.Int("refresh", defaultRefreshMS, "watch refresh interval in milliseconds")
 	fs.Usage = func() {
 		out := fs.Output()
-		fmt.Fprintf(out, "Usage: gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--view <session|project>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]\n\n")
+		fmt.Fprintf(out, "Usage: gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--view <session|project>] [--lang <en|es>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]\n")
+		fmt.Fprintf(out, "       gentle-odd sidebar lang [status|set <es|en>] [--json]\n\n")
 		fmt.Fprintf(out, "Flags:\n")
 		fs.PrintDefaults()
 		fmt.Fprintf(out, "\nInteractive watch hotkeys:\n")
 		fmt.Fprintf(out, "  1-6              Fold/unfold sections (Tasks, Jobs, Agents, Changes, Models, Quota)\n")
 		fmt.Fprintf(out, "  v                Toggle session/project view\n")
 		fmt.Fprintf(out, "  s                Cycle repository sessions/chats\n")
+		fmt.Fprintf(out, "  l                Toggle UI language (en/es) and persist preference\n")
 		fmt.Fprintf(out, "  j/k, up/down     Scroll down/up one line\n")
 		fmt.Fprintf(out, "  g/G              Jump to top/bottom\n")
 		fmt.Fprintf(out, "  r                Force refresh (slow probes + quota)\n")
@@ -58,6 +65,11 @@ func RunCLI(args []string) error {
 		}
 		return err
 	}
+
+	if raw := strings.TrimSpace(*langFlag); raw != "" && telemetry.NormalizeUILang(raw) == "" {
+		return fmt.Errorf("invalid --lang %q: expected \"en\" or \"es\"", raw)
+	}
+	lang, _ := ResolveLang(*langFlag)
 
 	viewMode, err := parseSidebarViewMode(*viewFlag)
 	if err != nil {
@@ -82,6 +94,7 @@ func RunCLI(args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		snap := CollectSnapshot(ctx, dir, collectOpts)
+		snap.Lang = lang
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(snap)
@@ -93,9 +106,11 @@ func RunCLI(args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		snap := CollectSnapshot(ctx, dir, collectOpts)
+		snap.Lang = lang
 		w := ClampWidth(*widthFlag)
 		fmt.Print(Render(snap, ViewState{
 			Width:     w,
+			Lang:      lang,
 			ViewMode:  viewMode,
 			ScopeID:   collectOpts.ScopeID,
 			SessionID: collectOpts.SessionID,
@@ -107,7 +122,86 @@ func RunCLI(args []string) error {
 	if *refreshMS < minRefreshMS {
 		interval = minRefreshMS * time.Millisecond
 	}
-	return runWatch(dir, *widthFlag, collectOpts, color, interval)
+	return runWatch(dir, *widthFlag, lang, collectOpts, color, interval)
+}
+
+func runLangCLI(args []string) error {
+	sub := "status"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "status":
+		fs := flag.NewFlagSet("sidebar lang status", flag.ContinueOnError)
+		jsonFlag := fs.Bool("json", false, "print language status as JSON")
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		lang, src := ResolveLang("")
+		if *jsonFlag {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(struct {
+				Lang   string `json:"lang"`
+				Source string `json:"source"`
+			}{Lang: lang, Source: src})
+		}
+		fmt.Fprintf(os.Stdout, "%s (%s)\n", lang, src)
+		return nil
+
+	case "set":
+		fs := flag.NewFlagSet("sidebar lang set", flag.ContinueOnError)
+		jsonFlag := fs.Bool("json", false, "print updated language as JSON")
+		var target string
+		var flagArgs []string
+		for _, a := range rest {
+			if strings.HasPrefix(a, "-") {
+				flagArgs = append(flagArgs, a)
+			} else if target == "" {
+				target = a
+			} else {
+				flagArgs = append(flagArgs, a)
+			}
+		}
+		if err := fs.Parse(flagArgs); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		if target == "" && fs.NArg() > 0 {
+			target = fs.Arg(0)
+		}
+		if strings.TrimSpace(target) == "" {
+			return fmt.Errorf("usage: gentle-odd sidebar lang set <es|en> [--json]")
+		}
+		norm := telemetry.NormalizeUILang(target)
+		if norm == "" {
+			return fmt.Errorf("unsupported UI language %q: expected \"en\" or \"es\"", target)
+		}
+		if err := telemetry.SaveUILang(norm); err != nil {
+			return err
+		}
+		if *jsonFlag {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(struct {
+				Lang   string `json:"lang"`
+				Source string `json:"source"`
+			}{Lang: norm, Source: "saved"})
+		}
+		fmt.Fprintf(os.Stdout, "%s\n", norm)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown lang subcommand %q: expected \"status\" or \"set <es|en>\"", sub)
+	}
 }
 
 func parseSidebarViewMode(raw string) (string, error) {
@@ -121,15 +215,17 @@ func parseSidebarViewMode(raw string) (string, error) {
 	}
 }
 
-func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color bool, interval time.Duration) error {
+func runWatch(cwd string, widthOverride int, initialLang string, initialOpts CollectOptions, color bool, interval time.Duration) error {
 	savedState, err := saveTerminalState()
 	if err != nil {
 		// Fall back cleanly to one-shot snapshot if stty is unavailable.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		snap := CollectSnapshot(ctx, cwd, initialOpts)
+		snap.Lang = initialLang
 		fmt.Print(Render(snap, ViewState{
 			Width:     ClampWidth(widthOverride),
+			Lang:      initialLang,
 			ViewMode:  initialOpts.ViewMode,
 			ScopeID:   initialOpts.ScopeID,
 			SessionID: initialOpts.SessionID,
@@ -145,6 +241,7 @@ func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color b
 	view := ViewState{
 		Width:     resolveWatchWidth(widthOverride, termCols),
 		Height:    termRows,
+		Lang:      effectiveLang(initialLang),
 		ViewMode:  viewMode,
 		ScopeID:   strings.TrimSpace(initialOpts.ScopeID),
 		SessionID: strings.TrimSpace(initialOpts.SessionID),
@@ -297,6 +394,7 @@ func runWatch(cwd string, widthOverride int, initialOpts CollectOptions, color b
 			Mode:              slow.Mode,
 			Profile:           slow.Profile,
 			ProfileSource:     slow.ProfileSource,
+			Lang:              view.Lang,
 			Git:               slow.Git,
 			RDDMode:           slow.RDDMode,
 			RDDBackend:        slow.RDDBackend,
@@ -466,6 +564,10 @@ func applyWatchKey(view *ViewState, key string, maxScroll int) (quit bool, refre
 		cycleWatchSession(view)
 		view.ScrollOffset = 0
 		return false, true
+	case "l", "L":
+		view.Lang = ToggleLang(view.Lang)
+		_ = telemetry.SaveUILang(view.Lang)
+		return false, false
 	case "1", "2", "3", "4", "5", "6":
 		idx := int(key[0] - '1')
 		view.Folded[idx] = !view.Folded[idx]

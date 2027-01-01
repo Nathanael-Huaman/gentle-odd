@@ -1560,3 +1560,158 @@ func TestWatchRefreshTriggerCoalescingAndViewReset(t *testing.T) {
 	}
 }
 
+func TestRenderSpanishSidebarAndAllRDDStatuses(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_PRICING_FILE", filepath.Join(t.TempDir(), "missing-pricing.json"))
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	snap := sampleSnapshot(now)
+	snap.Live.Agents[0].Role = "gentle-ai-verify"
+	snap.RDDStatus = "review_due"
+	snap.RDDTier = "high_risk"
+
+	out := Render(snap, ViewState{Width: 58, Lang: LangES}, false)
+	for _, want := range []string{
+		"vista",
+		"estado",
+		"trabajando",
+		"TAREAS · right-sidebar (1/3)",
+		"TRABAJOS · 1 en curso",
+		"AGENTES · recientes",
+		"verif.",
+		"CAMBIOS Y REVISIÓN",
+		"cambios",
+		"⚠ revisión pendiente (riesgo alto)",
+		"Engram activo",
+		"USO DE MODELOS · 5 ejec.",
+		"ent 420k · sal 12k · c 1.7M (80%)",
+		"CUOTA · uso agy (",
+		"semanal",
+		"reinicio",
+		"hace 15s",
+		"1-6 plegar · v vista · s chat · l idioma · r · q salir",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("Spanish sidebar missing %q:\n%s", want, out)
+		}
+	}
+
+	// Verify EN footer includes l lang at width >= 54 while keeping width 50 unchanged.
+	outENWide := Render(snap, ViewState{Width: 54, Lang: LangEN}, false)
+	if !strings.Contains(outENWide, "1-6 fold · v view · s chat · l lang · r · q quit") {
+		t.Errorf("wide EN sidebar missing 'l lang' footer:\n%s", outENWide)
+	}
+
+	// Verify all Spanish RDD status strings
+	rddCases := []struct {
+		status  string
+		tier    string
+		lineage string
+		want    string
+	}{
+		{"up to date", "", "", "✓ al día"},
+		{"acknowledged", "", "rev-1", "✓ revisión confirmada (rev-1)"},
+		{"approved", "", "rev-2", "✓ aprobada (falta confirmar) (rev-2)"},
+		{"frozen", "", "rev-3", "◐ revisión en curso (rev-3)"},
+		{"review_due", "high_risk", "", "⚠ revisión pendiente (riesgo alto)"},
+		{"review_due", "medium", "", "⚠ revisión pendiente (riesgo medio)"},
+		{"review_due", "low", "", "⚠ revisión pendiente (riesgo bajo)"},
+		{"stale", "", "", "⚠ cambios nuevos sin evaluar"},
+		{"correction_required", "", "rev-4", "✗ requiere corrección (rev-4)"},
+		{"escalated", "", "rev-5", "⚠ escalada (requiere decisión) (rev-5)"},
+		{"off", "", "", "○ desactivada"},
+		{"no git", "", "", "— sin repositorio git"},
+		{"unavailable", "", "", "⚠ no disponible"},
+	}
+	for _, tc := range rddCases {
+		s := sampleSnapshot(now)
+		s.RDDStatus = tc.status
+		s.RDDTier = tc.tier
+		s.RDDLineage = tc.lineage
+		rendered := Render(s, ViewState{Width: 58, Lang: LangES}, false)
+		if !strings.Contains(rendered, tc.want) {
+			t.Errorf("Spanish RDD(%q/%q) missing %q in:\n%s", tc.status, tc.tier, tc.want, rendered)
+		}
+	}
+}
+
+func TestWatchKeyLangTogglePersists(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	view := ViewState{Lang: LangEN}
+
+	if quit, refresh := applyWatchKey(&view, "l", 0); quit || refresh {
+		t.Fatalf("expected 'l' not to quit or trigger slow refresh")
+	}
+	if view.Lang != LangES {
+		t.Fatalf("view.Lang = %q, want %q", view.Lang, LangES)
+	}
+	if got := telemetry.LoadUILang(); got != LangES {
+		t.Fatalf("persisted UI lang = %q, want %q", got, LangES)
+	}
+
+	applyWatchKey(&view, "L", 0)
+	if view.Lang != LangEN {
+		t.Fatalf("view.Lang after second toggle = %q, want %q", view.Lang, LangEN)
+	}
+	if got := telemetry.LoadUILang(); got != LangEN {
+		t.Fatalf("persisted UI lang after second toggle = %q, want %q", got, LangEN)
+	}
+}
+
+func TestRunCLISidebarLangSubcommand(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_LANG", "")
+
+	// Default status is en / default
+	outStatus := captureStdout(t, func() {
+		if err := RunCLI([]string{"lang", "status", "--json"}); err != nil {
+			t.Fatalf("RunCLI lang status --json failed: %v", err)
+		}
+	})
+	var res struct {
+		Lang   string `json:"lang"`
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal([]byte(outStatus), &res); err != nil {
+		t.Fatalf("invalid lang status JSON %q: %v", outStatus, err)
+	}
+	if res.Lang != "en" || res.Source != "default" {
+		t.Fatalf("unexpected default lang status: %+v", res)
+	}
+
+	// Set to es
+	outSet := captureStdout(t, func() {
+		if err := RunCLI([]string{"lang", "set", "es", "--json"}); err != nil {
+			t.Fatalf("RunCLI lang set es --json failed: %v", err)
+		}
+	})
+	if err := json.Unmarshal([]byte(outSet), &res); err != nil {
+		t.Fatalf("invalid lang set JSON %q: %v", outSet, err)
+	}
+	if res.Lang != "es" || telemetry.LoadUILang() != "es" {
+		t.Fatalf("lang set es failed: res=%+v saved=%q", res, telemetry.LoadUILang())
+	}
+
+	// Status now reports saved es
+	outStatus2 := captureStdout(t, func() {
+		if err := RunCLI([]string{"lang", "status", "--json"}); err != nil {
+			t.Fatalf("RunCLI lang status --json failed: %v", err)
+		}
+	})
+	if err := json.Unmarshal([]byte(outStatus2), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Lang != "es" || res.Source != "saved" {
+		t.Fatalf("expected saved es, got %+v", res)
+	}
+
+	// Invalid lang returns error
+	if err := RunCLI([]string{"lang", "set", "klingon"}); err == nil {
+		t.Fatalf("expected error for unsupported lang")
+	}
+	// Invalid subcommand returns error
+	if err := RunCLI([]string{"lang", "bogus"}); err == nil {
+		t.Fatalf("expected error for invalid lang subcommand")
+	}
+}
+

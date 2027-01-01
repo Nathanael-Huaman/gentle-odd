@@ -48,6 +48,7 @@ var (
 	rddProbeMu            sync.RWMutex
 	rddStatusFn           = rdd.Status
 	rddAssessFn           = rdd.Assess
+	gitAncestorFn         = defaultIsGitAncestor
 )
 
 const emptyTreeSHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -101,6 +102,7 @@ type Snapshot struct {
 	Mode              string                     `json:"mode"`
 	Profile           string                     `json:"profile"`
 	ProfileSource     string                     `json:"profile_source"`
+	Lang              string                     `json:"lang,omitempty"`
 	ViewMode          string                     `json:"view_mode"`
 	ScopeID           string                     `json:"scope_id,omitempty"`
 	SessionID         string                     `json:"session_id,omitempty"`
@@ -560,6 +562,24 @@ func currentRDDAssessFn() func(rdd.AssessOptions) (*rdd.Assessment, error) {
 	return rddAssessFn
 }
 
+func currentGitAncestorFn() func(repoRoot, ancestorSHA, headSHA string) bool {
+	rddProbeMu.RLock()
+	defer rddProbeMu.RUnlock()
+	return gitAncestorFn
+}
+
+func defaultIsGitAncestor(repoRoot, ancestorSHA, headSHA string) bool {
+	anc := strings.TrimSpace(ancestorSHA)
+	head := strings.TrimSpace(headSHA)
+	if anc == "" || head == "" || strings.HasPrefix(anc, "-") || strings.HasPrefix(head, "-") {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err := runGitTimeout(ctx, repoRoot, "merge-base", "--is-ancestor", anc, head)
+	return err == nil
+}
+
 func isUntrackedAssessError(err error) bool {
 	if err == nil {
 		return false
@@ -611,16 +631,32 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) rddStatusSummary {
 	assessFn := currentRDDAssessFn()
 
 	rep, statusErr := statusFn(repoRoot, "")
+	baseRef := ""
+	if statusErr == nil && rep != nil && rep.LatestReceipt != nil && strings.EqualFold(strings.TrimSpace(rep.LatestReceipt.Status), "acknowledged") {
+		ackHead := strings.TrimSpace(rep.LatestReceipt.HeadSHA)
+		if ackHead != "" && gitSum.HeadSHA != "" && !strings.EqualFold(ackHead, gitSum.HeadSHA) && currentGitAncestorFn()(repoRoot, ackHead, gitSum.HeadSHA) {
+			baseRef = ackHead
+		}
+	}
 	committedOnly := gitSum.DirtyCount == 0
-	ass, assessErr := assessFn(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: committedOnly})
+	ass, assessErr := assessFn(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: committedOnly, BaseRef: baseRef})
 	if !committedOnly && isUntrackedAssessError(assessErr) {
 		committedOnly = true
-		ass, assessErr = assessFn(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: true})
+		ass, assessErr = assessFn(rdd.AssessOptions{Cwd: repoRoot, CommittedOnly: true, BaseRef: baseRef})
 	}
 	resolved := resolveRDDStatusWithHead(rep, statusErr, ass, assessErr, committedOnly, gitSum.HeadSHA)
 	resolved.Mode = summary.Mode
 	resolved.Backend = summary.Backend
 	resolved.BackendVersion = summary.BackendVersion
+	if gitSum.HeadSHA != "" && resolved.Status != "" && resolved.Status != "unavailable" {
+		_ = telemetry.SaveRDDVerdict(repoRoot, telemetry.RDDVerdict{
+			HeadSHA:   gitSum.HeadSHA,
+			Status:    resolved.Status,
+			Tier:      resolved.Tier,
+			ReviewDue: resolved.ReviewDue,
+			Lineage:   resolved.Lineage,
+		})
+	}
 	return resolved
 }
 
