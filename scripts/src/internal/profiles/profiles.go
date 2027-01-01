@@ -25,6 +25,9 @@ const (
 
 	ModeOrganic        = "organic"
 	ModeFullDelegation = "full-delegation"
+
+	StyleNormal = "normal"
+	StylePlain  = "plain"
 )
 
 var (
@@ -62,9 +65,10 @@ type RoleRouting struct {
 	Fallbacks []string `json:"fallbacks,omitempty"`
 }
 
-// ProfileWorkflow holds per-profile orchestrator mode settings.
+// ProfileWorkflow holds per-profile orchestrator mode and response style settings.
 type ProfileWorkflow struct {
 	OrchestratorMode string `json:"orchestratorMode"`
+	ResponseStyle    string `json:"response_style,omitempty"`
 }
 
 // ProfilesFile is persisted to global state as profiles.json.
@@ -84,11 +88,22 @@ type repoModeFile struct {
 	Mode string `json:"mode"`
 }
 
+type repoStyleFile struct {
+	Style string `json:"style"`
+}
+
 // ResolvedMode reports the effective orchestrator mode and its deciding source.
 type ResolvedMode struct {
 	Mode    string `json:"mode"`
 	Source  string `json:"source"`
 	Profile string `json:"profile"`
+}
+
+// ResolvedStyle reports the effective response style and its deciding source.
+type ResolvedStyle struct {
+	Style   string `json:"style"`
+	Source  string `json:"source"`
+	Profile string `json:"profile,omitempty"`
 }
 
 // ResolvedRole reports the resolved model, effort, and fallbacks for a role.
@@ -287,6 +302,141 @@ func SetRepoMode(cwd, mode string) error {
 		return fmt.Errorf("invalid mode %q", mode)
 	}
 	return writeJSONAtomic(target, repoModeFile{Mode: mode})
+}
+
+// NormalizeResponseStyle trims and lowercases raw input, mapping canonical
+// values and supported aliases to StyleNormal or StylePlain.
+func NormalizeResponseStyle(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case StyleNormal:
+		return StyleNormal, nil
+	case StylePlain, "non-technical", "nontechnical", "simple":
+		return StylePlain, nil
+	default:
+		return "", fmt.Errorf("invalid response style %q (valid: %s | %s)", raw, StyleNormal, StylePlain)
+	}
+}
+
+// ValidateResponseStyle validates a canonical stored or imported response style.
+func ValidateResponseStyle(style string) error {
+	if style == StyleNormal || style == StylePlain {
+		return nil
+	}
+	return fmt.Errorf("invalid response style %q (valid: %s | %s)", style, StyleNormal, StylePlain)
+}
+
+func readRepoStyleFromCommonDir(gdir string) (string, bool, error) {
+	if gdir == "" {
+		return "", false, nil
+	}
+	data, err := os.ReadFile(filepath.Join(gdir, "gentle-odd", "response-style.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	var s repoStyleFile
+	if err := json.Unmarshal(data, &s); err != nil {
+		return "", false, fmt.Errorf("parse response-style.json: %w", err)
+	}
+	if err := ValidateResponseStyle(s.Style); err != nil {
+		return "", false, fmt.Errorf("invalid response-style.json: %w", err)
+	}
+	return s.Style, true, nil
+}
+
+// ReadRepoStyle returns the repo-local response style override, whether one is
+// present, and any read/validation error. Absent files or non-git directories
+// return ("", false, nil).
+func ReadRepoStyle(cwd string) (string, bool, error) {
+	return readRepoStyleFromCommonDir(repoGitCommonDir(cwd))
+}
+
+// SetRepoStyle persists a normalized repo-local response style override at
+// <git-common-dir>/gentle-odd/response-style.json with 0600 permissions.
+func SetRepoStyle(cwd, style string) error {
+	normalized, err := NormalizeResponseStyle(style)
+	if err != nil {
+		return err
+	}
+	gdir := repoGitCommonDir(cwd)
+	if gdir == "" {
+		return fmt.Errorf("not inside a git repository")
+	}
+	target := filepath.Join(gdir, "gentle-odd", "response-style.json")
+	return writeJSONAtomic(target, repoStyleFile{Style: normalized})
+}
+
+// ClearRepoStyle removes the repo-local response style override so the repo
+// inherits its profile's style.
+func ClearRepoStyle(cwd string) error {
+	gdir := repoGitCommonDir(cwd)
+	if gdir == "" {
+		return fmt.Errorf("not inside a git repository")
+	}
+	target := filepath.Join(gdir, "gentle-odd", "response-style.json")
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// SetProfileStyle updates a profile's response_style while preserving its
+// existing OrchestratorMode.
+func SetProfileStyle(profileName, style string) error {
+	normalized, err := NormalizeResponseStyle(style)
+	if err != nil {
+		return err
+	}
+	pf, _, err := LoadProfiles()
+	if err != nil {
+		return err
+	}
+	if _, ok := pf.Profiles[profileName]; !ok {
+		return fmt.Errorf("profile %q not found", profileName)
+	}
+	if pf.Workflow == nil {
+		pf.Workflow = map[string]ProfileWorkflow{}
+	}
+	wf := pf.Workflow[profileName]
+	wf.ResponseStyle = normalized
+	pf.Workflow[profileName] = wf
+	return SaveProfiles(pf)
+}
+
+// EffectiveProfileStyle returns the canonical response style configured on
+// profileName, defaulting to StyleNormal.
+func EffectiveProfileStyle(pf ProfilesFile, profileName string) string {
+	if wf, ok := pf.Workflow[profileName]; ok && ValidateResponseStyle(wf.ResponseStyle) == nil {
+		return wf.ResponseStyle
+	}
+	return StyleNormal
+}
+
+func resolveProfileStyle(pf *ProfilesFile, profileName string) ResolvedStyle {
+	if pf != nil {
+		if wf, ok := pf.Workflow[profileName]; ok && ValidateResponseStyle(wf.ResponseStyle) == nil {
+			return ResolvedStyle{Style: wf.ResponseStyle, Source: "profile:" + profileName, Profile: profileName}
+		}
+	}
+	return ResolvedStyle{Style: StyleNormal, Source: "default", Profile: profileName}
+}
+
+// ResolveEffectiveStyle resolves normal vs plain read-only with precedence:
+// repo override ("repo") -> active/pinned profile ("profile:<name>") -> default ("normal").
+func ResolveEffectiveStyle(cwd string) (ResolvedStyle, error) {
+	gdir := repoGitCommonDir(cwd)
+	profileName, _, pf, err := resolveEffectiveProfileWithCommonDir(gdir)
+	if err != nil || pf == nil {
+		return ResolvedStyle{Style: StyleNormal, Source: "default", Profile: "default"}, err
+	}
+	if repoStyle, ok, err := readRepoStyleFromCommonDir(gdir); err != nil {
+		return resolveProfileStyle(pf, profileName), err
+	} else if ok {
+		return ResolvedStyle{Style: repoStyle, Source: "repo", Profile: profileName}, nil
+	}
+	return resolveProfileStyle(pf, profileName), nil
 }
 
 // SetRepoPin pins or unpins (when name == "") a profile to the repository.
@@ -566,8 +716,15 @@ func ParseExportPayload(data []byte) (*ProfileExportPayload, error) {
 			}
 		}
 	}
-	if p.Workflow != nil && p.Workflow.OrchestratorMode != ModeOrganic && p.Workflow.OrchestratorMode != ModeFullDelegation {
-		return nil, fmt.Errorf("invalid orchestrator mode %q in profile export %q", p.Workflow.OrchestratorMode, p.Name)
+	if p.Workflow != nil {
+		if p.Workflow.OrchestratorMode != ModeOrganic && p.Workflow.OrchestratorMode != ModeFullDelegation {
+			return nil, fmt.Errorf("invalid orchestrator mode %q in profile export %q", p.Workflow.OrchestratorMode, p.Name)
+		}
+		if p.Workflow.ResponseStyle != "" {
+			if err := ValidateResponseStyle(p.Workflow.ResponseStyle); err != nil {
+				return nil, fmt.Errorf("invalid response style %q in profile export %q (valid: %s | %s)", p.Workflow.ResponseStyle, p.Name, StyleNormal, StylePlain)
+			}
+		}
 	}
 	p.Roles = roles
 	p.Config = nil
@@ -605,16 +762,16 @@ func isHelpArg(s string) bool {
 }
 
 func printProfileUsage() {
-	fmt.Println(`gentle-odd profile — Manage agent model profiles and orchestrator mode
+	fmt.Println(`gentle-odd profile — Manage agent model profiles, orchestrator mode, and response style
 
 Usage:
-  gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role|duplicate|rename|delete|export|import> [flags]`)
+  gentle-odd profile <list|show|create|use|pin|unpin|mode|style|set-role|duplicate|rename|delete|export|import> [flags]`)
 }
 
 // RunCLI handles `gentle-odd profile ...` subcommands.
 func RunCLI(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role|duplicate|rename|delete|export|import>")
+		return fmt.Errorf("usage: gentle-odd profile <list|show|create|use|pin|unpin|mode|style|set-role|duplicate|rename|delete|export|import>")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -670,23 +827,28 @@ func RunCLI(args []string) error {
 			return err
 		}
 		mode := ResolveEffectiveMode(dir)
+		style, err := ResolveEffectiveStyle(dir)
+		if err != nil {
+			return err
+		}
 		if pretty {
-			printProfileShow(name, src, mode, pf.Profiles[name])
+			printProfileShow(name, src, mode, style, pf.Profiles[name])
 			return nil
 		}
 		return printJSON(map[string]any{
 			"profile": name,
 			"source":  src,
 			"mode":    mode,
+			"style":   style,
 			"roles":   pf.Profiles[name],
 		})
 
 	case "create":
 		if len(rest) == 0 {
-			return fmt.Errorf("usage: gentle-odd profile create <name> [--mode organic|full-delegation] [--pretty|--json]")
+			return fmt.Errorf("usage: gentle-odd profile create <name> [--mode organic|full-delegation] [--style normal|plain] [--pretty|--json]")
 		}
 		if isHelpArg(rest[0]) {
-			fmt.Println("usage: gentle-odd profile create <name> [--mode organic|full-delegation] [--pretty|--json]")
+			fmt.Println("usage: gentle-odd profile create <name> [--mode organic|full-delegation] [--style normal|plain] [--pretty|--json]")
 			return nil
 		}
 		name := rest[0]
@@ -695,6 +857,7 @@ func RunCLI(args []string) error {
 		}
 		fs := flag.NewFlagSet("profile create", flag.ContinueOnError)
 		mode := fs.String("mode", ModeOrganic, "orchestrator mode")
+		style := fs.String("style", "", "response style (normal|plain)")
 		prettyFlag := cliout.RegisterOutputFlags(fs)
 		if helped, err := parseFlagSet(fs, rest[1:]); helped || err != nil {
 			return err
@@ -705,6 +868,19 @@ func RunCLI(args []string) error {
 		}
 		if *mode != ModeOrganic && *mode != ModeFullDelegation {
 			return fmt.Errorf("invalid mode %q (use organic or full-delegation)", *mode)
+		}
+		styleSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "style" {
+				styleSet = true
+			}
+		})
+		var normalizedStyle string
+		if styleSet {
+			normalizedStyle, err = NormalizeResponseStyle(*style)
+			if err != nil {
+				return err
+			}
 		}
 		pf, _, err := LoadProfiles()
 		if err != nil {
@@ -723,19 +899,27 @@ func RunCLI(args []string) error {
 			}
 		}
 		pf.Profiles[name] = cloned
-		pf.Workflow[name] = ProfileWorkflow{OrchestratorMode: *mode}
+		pf.Workflow[name] = ProfileWorkflow{
+			OrchestratorMode: *mode,
+			ResponseStyle:    normalizedStyle,
+		}
 		if err := SaveProfiles(pf); err != nil {
 			return err
+		}
+		outStyle := normalizedStyle
+		if outStyle == "" {
+			outStyle = StyleNormal
 		}
 		if pretty {
 			color := cliout.ColorEnabled(os.Stdout)
 			printProfileAction("Created", []cliout.Row{
 				{Label: "Profile", Value: cliout.Style(name, cliout.Cyan, color)},
 				{Label: "Mode", Value: cliout.StatusBadge(*mode, color)},
+				{Label: "Style", Value: cliout.Style(outStyle, styleColor(outStyle), color)},
 			})
 			return nil
 		}
-		return printJSON(map[string]any{"created": name, "mode": *mode})
+		return printJSON(map[string]any{"created": name, "mode": *mode, "style": outStyle})
 
 	case "use":
 		if len(rest) == 0 {
@@ -849,6 +1033,9 @@ func RunCLI(args []string) error {
 
 	case "mode":
 		return runModeCLI(rest)
+
+	case "style":
+		return runStyleCLI(rest)
 
 	case "set-role":
 		if len(rest) == 0 {
@@ -1263,7 +1450,12 @@ func runModeCLI(args []string) error {
 			if err != nil {
 				return err
 			}
-			pf.Workflow[profileName] = ProfileWorkflow{OrchestratorMode: mode}
+			if pf.Workflow == nil {
+				pf.Workflow = map[string]ProfileWorkflow{}
+			}
+			wf := pf.Workflow[profileName]
+			wf.OrchestratorMode = mode
+			pf.Workflow[profileName] = wf
 			if err := SaveProfiles(pf); err != nil {
 				return err
 			}
@@ -1278,6 +1470,129 @@ func runModeCLI(args []string) error {
 		}
 	}
 	return fmt.Errorf("usage: gentle-odd profile mode <status|set>")
+}
+
+func runStyleCLI(args []string) error {
+	if len(args) > 0 && (isHelpArg(args[0]) || args[0] == "help") {
+		fmt.Println("usage: gentle-odd profile style <status|set <normal|plain>|clear> [--scope profile|repo] [--cwd <dir>] [--json|--pretty]")
+		return nil
+	}
+	if len(args) == 0 || args[0] == "status" {
+		fs := flag.NewFlagSet("profile style status", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "workspace directory")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
+		if len(args) > 0 {
+			if helped, err := parseFlagSet(fs, args[1:]); helped || err != nil {
+				return err
+			}
+			if fs.NArg() != 0 {
+				return fmt.Errorf("usage: gentle-odd profile style status [--cwd <dir>] [--json|--pretty]: unexpected arguments %v", fs.Args())
+			}
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
+		}
+		st, err := ResolveEffectiveStyle(resolveCWD(*cwd))
+		if err != nil {
+			return err
+		}
+		if pretty {
+			printResponseStyle(st)
+			return nil
+		}
+		return printJSON(st)
+	}
+	if args[0] == "set" {
+		if len(args) < 2 {
+			return fmt.Errorf("usage: gentle-odd profile style set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--json|--pretty]")
+		}
+		if isHelpArg(args[1]) {
+			fmt.Println("usage: gentle-odd profile style set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--json|--pretty]")
+			return nil
+		}
+		normalized, err := NormalizeResponseStyle(args[1])
+		if err != nil {
+			return err
+		}
+		fs := flag.NewFlagSet("profile style set", flag.ContinueOnError)
+		scope := fs.String("scope", "profile", "scope: profile or repo")
+		cwd := fs.String("cwd", "", "workspace directory")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
+		if helped, err := parseFlagSet(fs, args[2:]); helped || err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("usage: gentle-odd profile style set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--json|--pretty]: unexpected arguments %v", fs.Args())
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
+		}
+		dir := resolveCWD(*cwd)
+		switch *scope {
+		case "repo":
+			if err := SetRepoStyle(dir, normalized); err != nil {
+				return err
+			}
+		case "profile":
+			profileName, _, _, err := ResolveEffectiveProfile(dir)
+			if err != nil {
+				return err
+			}
+			if err := SetProfileStyle(profileName, normalized); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("invalid scope %q (use profile or repo)", *scope)
+		}
+		st, err := ResolveEffectiveStyle(dir)
+		if err != nil {
+			return err
+		}
+		if pretty {
+			printResponseStyle(st)
+			return nil
+		}
+		return printJSON(st)
+	}
+	if args[0] == "clear" {
+		fs := flag.NewFlagSet("profile style clear", flag.ContinueOnError)
+		scope := fs.String("scope", "repo", "scope: repo")
+		cwd := fs.String("cwd", "", "workspace directory")
+		prettyFlag := cliout.RegisterOutputFlags(fs)
+		if helped, err := parseFlagSet(fs, args[1:]); helped || err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("usage: gentle-odd profile style clear [--scope repo] [--cwd <dir>] [--json|--pretty]: unexpected arguments %v", fs.Args())
+		}
+		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
+		if err != nil {
+			return err
+		}
+		switch *scope {
+		case "repo":
+			dir := resolveCWD(*cwd)
+			if err := ClearRepoStyle(dir); err != nil {
+				return err
+			}
+			st, err := ResolveEffectiveStyle(dir)
+			if err != nil {
+				return err
+			}
+			if pretty {
+				printResponseStyle(st)
+				return nil
+			}
+			return printJSON(st)
+		case "profile":
+			return fmt.Errorf("profile style clear only supports --scope repo (use 'gentle-odd profile style set normal --scope profile' to reset the profile default)")
+		default:
+			return fmt.Errorf("invalid scope %q (use repo)", *scope)
+		}
+	}
+	return fmt.Errorf("usage: gentle-odd profile style <status|set <normal|plain>|clear>")
 }
 
 func resolveCWD(cwd string) string {
@@ -1334,12 +1649,31 @@ func printOrchestratorMode(m ResolvedMode) {
 	fmt.Print(cliout.RenderBox("Gentle ODD · Orchestrator Mode", [][]cliout.Row{rows}, color))
 }
 
+func styleColor(style string) string {
+	if style == StylePlain {
+		return cliout.Cyan
+	}
+	return cliout.Green
+}
+
+func printResponseStyle(s ResolvedStyle) {
+	color := cliout.ColorEnabled(os.Stdout)
+	styleName := cliout.SanitizeText(s.Style)
+	rows := []cliout.Row{
+		{Label: "Style", Value: cliout.Style(styleName, styleColor(styleName), color)},
+		{Label: "Source", Value: cliout.Style(s.Source, cliout.Dim, color)},
+		{Label: "Profile", Value: cliout.Style(s.Profile, cliout.Cyan, color)},
+	}
+	fmt.Print(cliout.RenderBox("Gentle ODD · Response Style", [][]cliout.Row{rows}, color))
+}
+
 func printProfileList(pf *ProfilesFile, names []string) {
 	color := cliout.ColorEnabled(os.Stdout)
 	activeMode := ModeOrganic
 	if wf, ok := pf.Workflow[pf.Active]; ok && wf.OrchestratorMode != "" {
 		activeMode = cliout.SanitizeText(wf.OrchestratorMode)
 	}
+	activeStyle := cliout.SanitizeText(EffectiveProfileStyle(*pf, pf.Active))
 	modeColor := cliout.Green
 	if activeMode == ModeFullDelegation {
 		modeColor = cliout.Amber
@@ -1347,6 +1681,7 @@ func printProfileList(pf *ProfilesFile, names []string) {
 	sec1 := []cliout.Row{
 		{Label: "Active", Value: cliout.Style(pf.Active, cliout.Cyan, color)},
 		{Label: "Mode", Value: cliout.Style(activeMode, modeColor, color)},
+		{Label: "Style", Value: cliout.Style(activeStyle, styleColor(activeStyle), color)},
 	}
 	var lines []string
 	for _, n := range names {
@@ -1355,10 +1690,12 @@ func printProfileList(pf *ProfilesFile, names []string) {
 		if wf, ok := pf.Workflow[n]; ok && wf.OrchestratorMode != "" {
 			m = cliout.SanitizeText(wf.OrchestratorMode)
 		}
+		st := cliout.SanitizeText(EffectiveProfileStyle(*pf, n))
+		meta := cliout.Style("("+m+", "+st+")", cliout.Dim, color)
 		if n == pf.Active {
-			lines = append(lines, cliout.Style("* "+cleanName, cliout.Green, color)+" "+cliout.Style("("+m+")", cliout.Dim, color))
+			lines = append(lines, cliout.Style("* "+cleanName, cliout.Green, color)+" "+meta)
 		} else {
-			lines = append(lines, "  "+cleanName+" "+cliout.Style("("+m+")", cliout.Dim, color))
+			lines = append(lines, "  "+cleanName+" "+meta)
 		}
 	}
 	sec2 := []cliout.Row{
@@ -1367,16 +1704,18 @@ func printProfileList(pf *ProfilesFile, names []string) {
 	fmt.Print(cliout.RenderBox("Gentle ODD · Profiles", [][]cliout.Row{sec1, sec2}, color))
 }
 
-func printProfileShow(name, src string, mode ResolvedMode, roles map[string]RoleRouting) {
+func printProfileShow(name, src string, mode ResolvedMode, style ResolvedStyle, roles map[string]RoleRouting) {
 	color := cliout.ColorEnabled(os.Stdout)
 	modeName := cliout.SanitizeText(mode.Mode)
 	modeColor := cliout.Green
 	if modeName == ModeFullDelegation {
 		modeColor = cliout.Amber
 	}
+	styleName := cliout.SanitizeText(style.Style)
 	sec1 := []cliout.Row{
 		{Label: "Profile", Value: cliout.Style(name, cliout.Cyan, color) + " " + cliout.Style("("+cliout.SanitizeText(src)+")", cliout.Dim, color)},
 		{Label: "Mode", Value: cliout.Style(modeName, modeColor, color) + " " + cliout.Style("("+cliout.SanitizeText(mode.Source)+")", cliout.Dim, color)},
+		{Label: "Style", Value: cliout.Style(styleName, styleColor(styleName), color) + " " + cliout.Style("("+cliout.SanitizeText(style.Source)+")", cliout.Dim, color)},
 	}
 	var sec2 []cliout.Row
 	seen := map[string]bool{}

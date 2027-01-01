@@ -640,3 +640,525 @@ func TestResolveEffectiveModeZeroGitSubprocesses(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeAndValidateResponseStyle(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"normal", StyleNormal},
+		{"  NORMAL  ", StyleNormal},
+		{"plain", StylePlain},
+		{"PLAIN", StylePlain},
+		{"non-technical", StylePlain},
+		{"Non-Technical", StylePlain},
+		{"nontechnical", StylePlain},
+		{"simple", StylePlain},
+		{"  SiMpLe\t", StylePlain},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeResponseStyle(tc.raw)
+		if err != nil {
+			t.Errorf("NormalizeResponseStyle(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeResponseStyle(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"", "   ", "technical", "formal", "verbose", "organic"} {
+		if _, err := NormalizeResponseStyle(bad); err == nil {
+			t.Errorf("NormalizeResponseStyle(%q) expected error, got nil", bad)
+		} else if !strings.Contains(err.Error(), "normal") || !strings.Contains(err.Error(), "plain") {
+			t.Errorf("NormalizeResponseStyle(%q) error %q should list normal | plain", bad, err.Error())
+		}
+	}
+
+	if err := ValidateResponseStyle(StyleNormal); err != nil {
+		t.Errorf("ValidateResponseStyle(StyleNormal) unexpected error: %v", err)
+	}
+	if err := ValidateResponseStyle(StylePlain); err != nil {
+		t.Errorf("ValidateResponseStyle(StylePlain) unexpected error: %v", err)
+	}
+	for _, bad := range []string{"", "simple", "non-technical", "bogus"} {
+		if err := ValidateResponseStyle(bad); err == nil {
+			t.Errorf("ValidateResponseStyle(%q) expected error, got nil", bad)
+		}
+	}
+}
+
+func TestResponseStylePrecedencePermissionsAndClear(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	repo := initTestRepo(t)
+	nonRepo := t.TempDir()
+
+	// Default is normal and strictly read-only.
+	st, err := ResolveEffectiveStyle(repo)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveStyle default failed: %v", err)
+	}
+	if st.Style != StyleNormal || st.Source != "default" || st.Profile != "default" {
+		t.Fatalf("unexpected default ResolvedStyle: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "profiles.json")); !os.IsNotExist(err) {
+		t.Error("expected read-only ResolveEffectiveStyle not to create profiles.json")
+	}
+
+	// ReadRepoStyle absent returns ("", false, nil).
+	if val, ok, err := ReadRepoStyle(repo); err != nil || ok || val != "" {
+		t.Fatalf("ReadRepoStyle absent = (%q, %v, %v), want (\"\", false, nil)", val, ok, err)
+	}
+	if val, ok, err := ReadRepoStyle(nonRepo); err != nil || ok || val != "" {
+		t.Fatalf("ReadRepoStyle non-repo = (%q, %v, %v), want (\"\", false, nil)", val, ok, err)
+	}
+
+	// SetRepoStyle/ClearRepoStyle outside a git repo fail clearly.
+	if err := SetRepoStyle(nonRepo, StylePlain); err == nil {
+		t.Error("expected SetRepoStyle outside git repo to fail")
+	}
+	if err := ClearRepoStyle(nonRepo); err == nil {
+		t.Error("expected ClearRepoStyle outside git repo to fail")
+	}
+
+	// Create a pinned profile with plain style.
+	if err := RunCLI([]string{"create", "friendly", "--mode", ModeFullDelegation, "--style", "non-technical"}); err != nil {
+		t.Fatalf("create friendly failed: %v", err)
+	}
+	if err := RunCLI([]string{"pin", "friendly", "--cwd", repo}); err != nil {
+		t.Fatalf("pin friendly failed: %v", err)
+	}
+	st, err = ResolveEffectiveStyle(repo)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveStyle profile failed: %v", err)
+	}
+	if st.Style != StylePlain || st.Source != "profile:friendly" || st.Profile != "friendly" {
+		t.Fatalf("expected profile plain style, got %+v", st)
+	}
+
+	// EffectiveProfileStyle helper.
+	pf, _, err := LoadProfiles()
+	if err != nil {
+		t.Fatalf("LoadProfiles failed: %v", err)
+	}
+	if got := EffectiveProfileStyle(*pf, "friendly"); got != StylePlain {
+		t.Fatalf("EffectiveProfileStyle(friendly) = %q, want %q", got, StylePlain)
+	}
+	if got := EffectiveProfileStyle(*pf, "default"); got != StyleNormal {
+		t.Fatalf("EffectiveProfileStyle(default) = %q, want %q", got, StyleNormal)
+	}
+	if got := EffectiveProfileStyle(*pf, "missing"); got != StyleNormal {
+		t.Fatalf("EffectiveProfileStyle(missing) = %q, want %q", got, StyleNormal)
+	}
+
+	// Repo override wins over profile and writes 0600 file.
+	if err := SetRepoStyle(repo, StyleNormal); err != nil {
+		t.Fatalf("SetRepoStyle failed: %v", err)
+	}
+	repoFile := filepath.Join(repo, ".git", "gentle-odd", "response-style.json")
+	info, err := os.Stat(repoFile)
+	if err != nil {
+		t.Fatalf("stat response-style.json failed: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("response-style.json perm = %o, want 0600", perm)
+	}
+	if val, ok, err := ReadRepoStyle(repo); err != nil || !ok || val != StyleNormal {
+		t.Fatalf("ReadRepoStyle = (%q, %v, %v), want (%q, true, nil)", val, ok, err, StyleNormal)
+	}
+	st, err = ResolveEffectiveStyle(repo)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveStyle repo failed: %v", err)
+	}
+	if st.Style != StyleNormal || st.Source != "repo" || st.Profile != "friendly" {
+		t.Fatalf("expected repo override normal, got %+v", st)
+	}
+
+	// Corrupt repo override returns error from ReadRepoStyle and ResolveEffectiveStyle.
+	if err := os.WriteFile(repoFile, []byte(`{"style":"bogus"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := ReadRepoStyle(repo); err == nil || ok {
+		t.Fatalf("ReadRepoStyle invalid content should fail, got ok=%v err=%v", ok, err)
+	}
+	if fallback, err := ResolveEffectiveStyle(repo); err == nil || fallback.Style != StylePlain {
+		t.Fatalf("ResolveEffectiveStyle with invalid repo file should return error and profile fallback, got (%+v, %v)", fallback, err)
+	}
+
+	// ClearRepoStyle removes override and falls back to profile.
+	if err := ClearRepoStyle(repo); err != nil {
+		t.Fatalf("ClearRepoStyle failed: %v", err)
+	}
+	// Idempotent second clear.
+	if err := ClearRepoStyle(repo); err != nil {
+		t.Fatalf("second ClearRepoStyle failed: %v", err)
+	}
+	st, err = ResolveEffectiveStyle(repo)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveStyle after clear failed: %v", err)
+	}
+	if st.Style != StylePlain || st.Source != "profile:friendly" || st.Profile != "friendly" {
+		t.Fatalf("expected fallback to profile plain after clear, got %+v", st)
+	}
+
+	// SetProfileStyle on missing profile fails.
+	if err := SetProfileStyle("does-not-exist", StylePlain); err == nil {
+		t.Error("expected SetProfileStyle on missing profile to fail")
+	}
+	// SetRepoStyle rejects empty string without deleting existing file.
+	if err := SetRepoStyle(repo, StylePlain); err != nil {
+		t.Fatalf("SetRepoStyle plain failed: %v", err)
+	}
+	if err := SetRepoStyle(repo, ""); err == nil {
+		t.Error("expected SetRepoStyle empty string to fail")
+	}
+	if val, ok, err := ReadRepoStyle(repo); err != nil || !ok || val != StylePlain {
+		t.Fatalf("rejected SetRepoStyle must preserve file, got (%q, %v, %v)", val, ok, err)
+	}
+}
+
+func TestResponseStyleAndModeDoNotClobberEachOther(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initTestRepo(t)
+
+	if err := RunCLI([]string{"mode", "set", ModeFullDelegation, "--scope", "profile", "--cwd", repo}); err != nil {
+		t.Fatalf("mode set full-delegation failed: %v", err)
+	}
+	if err := RunCLI([]string{"style", "set", "simple", "--scope", "profile", "--cwd", repo}); err != nil {
+		t.Fatalf("style set simple failed: %v", err)
+	}
+
+	m := ResolveEffectiveMode(repo)
+	st, err := ResolveEffectiveStyle(repo)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveStyle failed: %v", err)
+	}
+	if m.Mode != ModeFullDelegation || st.Style != StylePlain {
+		t.Fatalf("after setting style, mode must persist: mode=%+v style=%+v", m, st)
+	}
+
+	// Updating mode back to organic MUST preserve response_style: plain!
+	if err := RunCLI([]string{"mode", "set", ModeOrganic, "--scope", "profile", "--cwd", repo}); err != nil {
+		t.Fatalf("mode set organic failed: %v", err)
+	}
+	m = ResolveEffectiveMode(repo)
+	st, err = ResolveEffectiveStyle(repo)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveStyle after mode update failed: %v", err)
+	}
+	if m.Mode != ModeOrganic || st.Style != StylePlain {
+		t.Fatalf("after setting mode, style must persist: mode=%+v style=%+v", m, st)
+	}
+
+	// SetProfileStyle preserves OrchestratorMode too.
+	if err := RunCLI([]string{"mode", "set", ModeFullDelegation, "--scope", "profile", "--cwd", repo}); err != nil {
+		t.Fatalf("mode set full-delegation failed: %v", err)
+	}
+	if err := SetProfileStyle("default", StyleNormal); err != nil {
+		t.Fatalf("SetProfileStyle normal failed: %v", err)
+	}
+	m = ResolveEffectiveMode(repo)
+	st, err = ResolveEffectiveStyle(repo)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveStyle after SetProfileStyle failed: %v", err)
+	}
+	if m.Mode != ModeFullDelegation || st.Style != StyleNormal {
+		t.Fatalf("after SetProfileStyle, mode must persist: mode=%+v style=%+v", m, st)
+	}
+}
+
+func TestProfileStyleCLIAndValidation(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv("GENTLE_ODD_OUTPUT", "")
+	t.Setenv("GENTLE_ODD_COLOR", "")
+	t.Setenv("NO_COLOR", "1")
+	repo := initTestRepo(t)
+
+	// status JSON
+	raw, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"style", "status", "--cwd", repo, "--json"})
+	})
+	if err != nil {
+		t.Fatalf("style status --json failed: %v", err)
+	}
+	var st ResolvedStyle
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		t.Fatalf("invalid JSON from style status: %v\n%s", err, raw)
+	}
+	if st.Style != StyleNormal || st.Source != "default" || st.Profile != "default" {
+		t.Fatalf("unexpected style status JSON: %+v", st)
+	}
+
+	// status --pretty
+	pretty, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"style", "status", "--cwd", repo, "--pretty"})
+	})
+	if err != nil {
+		t.Fatalf("style status --pretty failed: %v", err)
+	}
+	for _, want := range []string{"╭─ Gentle ODD · Response Style", "normal", "default"} {
+		if !strings.Contains(pretty, want) {
+			t.Fatalf("style status --pretty missing %q:\n%s", want, pretty)
+		}
+	}
+
+	// set profile via alias + JSON
+	rawSet, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"style", "set", "nontechnical", "--cwd", repo, "--json"})
+	})
+	if err != nil {
+		t.Fatalf("style set nontechnical failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(rawSet), &st); err != nil || st.Style != StylePlain || st.Source != "profile:default" {
+		t.Fatalf("unexpected style set JSON: err=%v st=%+v raw=%s", err, st, rawSet)
+	}
+
+	// set repo via alias + pretty
+	prettySetRepo, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"style", "set", "normal", "--scope", "repo", "--cwd", repo, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettySetRepo, "repo") || !strings.Contains(prettySetRepo, "normal") {
+		t.Fatalf("style set --scope repo --pretty unexpected: err=%v\n%s", err, prettySetRepo)
+	}
+
+	// Invalid commands leave profiles.json and response-style.json byte-identical.
+	storePath := profilesPath()
+	repoStylePath := filepath.Join(repo, ".git", "gentle-odd", "response-style.json")
+	beforeStore, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeRepo, err := os.ReadFile(repoStylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCmds := [][]string{
+		{"style", "status", "extra", "--cwd", repo},
+		{"style", "set", "bogus", "--cwd", repo},
+		{"style", "set", "plain", "extra", "--cwd", repo},
+		{"style", "set", "plain", "--scope", "global", "--cwd", repo},
+		{"style", "set", "plain", "--json", "--pretty", "--cwd", repo},
+		{"style", "set"},
+		{"style", "clear", "--scope", "profile", "--cwd", repo},
+		{"style", "clear", "--scope", "global", "--cwd", repo},
+		{"style", "clear", "extra", "--cwd", repo},
+		{"style", "unknown"},
+		{"create", "bad-style", "--style", "bogus"},
+	}
+	for _, args := range badCmds {
+		if err := RunCLI(args); err == nil {
+			t.Errorf("expected RunCLI(%v) to fail", args)
+		}
+		afterStore, err := os.ReadFile(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterRepo, err := os.ReadFile(repoStylePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(beforeStore) != string(afterStore) {
+			t.Errorf("rejected command %v mutated profiles.json", args)
+		}
+		if string(beforeRepo) != string(afterRepo) {
+			t.Errorf("rejected command %v mutated response-style.json", args)
+		}
+	}
+
+	// clear --scope repo falls back to profile plain
+	rawClear, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"style", "clear", "--scope", "repo", "--cwd", repo, "--json"})
+	})
+	if err != nil {
+		t.Fatalf("style clear failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(rawClear), &st); err != nil || st.Style != StylePlain || st.Source != "profile:default" {
+		t.Fatalf("unexpected style clear JSON: err=%v st=%+v raw=%s", err, st, rawClear)
+	}
+
+	// profile show JSON includes "style" and preserves "mode"
+	rawShow, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"show", "--cwd", repo, "--json"})
+	})
+	if err != nil {
+		t.Fatalf("profile show --json failed: %v", err)
+	}
+	var showPayload struct {
+		Mode  ResolvedMode  `json:"mode"`
+		Style ResolvedStyle `json:"style"`
+	}
+	if err := json.Unmarshal([]byte(rawShow), &showPayload); err != nil {
+		t.Fatalf("decode profile show: %v", err)
+	}
+	if showPayload.Mode.Mode != ModeOrganic || showPayload.Style.Style != StylePlain || showPayload.Style.Source != "profile:default" {
+		t.Fatalf("unexpected profile show payload: %+v", showPayload)
+	}
+
+	// profile show --pretty includes Style row
+	prettyShow, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"show", "--cwd", repo, "--pretty"})
+	})
+	if err != nil || !strings.Contains(prettyShow, "Style") || !strings.Contains(prettyShow, "plain") {
+		t.Fatalf("profile show --pretty missing Style/plain: err=%v\n%s", err, prettyShow)
+	}
+
+	// profile list JSON includes response_style inside workflow
+	rawList, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"list", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("profile list --json failed: %v", err)
+	}
+	if !strings.Contains(rawList, `"response_style": "plain"`) {
+		t.Fatalf("profile list JSON missing response_style:\n%s", rawList)
+	}
+
+	// profile help exits nil for style subcommands
+	for _, args := range [][]string{
+		{"style", "--help"},
+		{"style", "status", "--help"},
+		{"style", "set", "--help"},
+		{"style", "clear", "--help"},
+	} {
+		if err := RunCLI(args); err != nil {
+			t.Errorf("RunCLI(%v) returned %v, want nil", args, err)
+		}
+	}
+}
+
+func TestResponseStylePreservedAcrossLifecycleAndExportImport(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	must := func(err error, what string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	load := func() *ProfilesFile {
+		t.Helper()
+		pf, _, err := LoadProfiles()
+		must(err, "load profiles")
+		return pf
+	}
+
+	must(RunCLI([]string{"create", "s-alpha", "--mode", ModeFullDelegation, "--style", "simple"}), "create s-alpha")
+	must(RunCLI([]string{"duplicate", "s-alpha", "s-beta"}), "duplicate")
+	if got := load().Workflow["s-beta"]; got.OrchestratorMode != ModeFullDelegation || got.ResponseStyle != StylePlain {
+		t.Fatalf("duplicate must preserve both mode and style, got %+v", got)
+	}
+
+	must(RunCLI([]string{"rename", "s-beta", "s-gamma"}), "rename")
+	if got := load().Workflow["s-gamma"]; got.OrchestratorMode != ModeFullDelegation || got.ResponseStyle != StylePlain {
+		t.Fatalf("rename must preserve both mode and style, got %+v", got)
+	}
+
+	out := filepath.Join(t.TempDir(), "s-alpha.json")
+	must(RunCLI([]string{"export", "s-alpha", "--out", out}), "export")
+	rawExport, err := os.ReadFile(out)
+	must(err, "read export")
+	if !strings.Contains(string(rawExport), `"response_style": "plain"`) {
+		t.Fatalf("export missing response_style:\n%s", string(rawExport))
+	}
+
+	must(RunCLI([]string{"import", "--in", out, "--name", "s-imp"}), "import")
+	if got := load().Workflow["s-imp"]; got.OrchestratorMode != ModeFullDelegation || got.ResponseStyle != StylePlain {
+		t.Fatalf("import must preserve both mode and style, got %+v", got)
+	}
+
+	// Import with omitted response_style remains valid.
+	omittedPath := filepath.Join(t.TempDir(), "omitted.json")
+	omitted := `{"kind":"` + ProfileExportKind + `","version":1,"name":"s-omit","roles":{"gentle-ai-worker":{"model":"m"}},"workflow":{"orchestratorMode":"organic"}}`
+	must(os.WriteFile(omittedPath, []byte(omitted), 0o644), "write omitted export")
+	must(RunCLI([]string{"import", "--in", omittedPath}), "import omitted response_style")
+	if got := load().Workflow["s-omit"]; got.OrchestratorMode != ModeOrganic || got.ResponseStyle != "" {
+		t.Fatalf("import omitted response_style unexpected: %+v", got)
+	}
+
+	// Import with invalid response_style fails cleanly.
+	badPath := filepath.Join(t.TempDir(), "bad-style.json")
+	bad := `{"kind":"` + ProfileExportKind + `","version":1,"name":"s-bad","roles":{"gentle-ai-worker":{"model":"m"}},"workflow":{"orchestratorMode":"organic","response_style":"technical"}}`
+	must(os.WriteFile(badPath, []byte(bad), 0o644), "write bad style export")
+	if err := RunCLI([]string{"import", "--in", badPath}); err == nil {
+		t.Error("import with invalid response_style must fail")
+	}
+	if _, ok := load().Profiles["s-bad"]; ok {
+		t.Error("rejected import must not create profile s-bad")
+	}
+
+	must(RunCLI([]string{"delete", "s-gamma"}), "delete s-gamma")
+	if _, ok := load().Workflow["s-gamma"]; ok {
+		t.Error("delete must remove workflow entry")
+	}
+}
+
+func TestResolveEffectiveStyleZeroGitSubprocesses(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	for _, k := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"} {
+		orig, had := os.LookupEnv(k)
+		_ = os.Unsetenv(k)
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(k, orig)
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		})
+	}
+
+	repo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+		{"add", "."},
+		{"commit", "-m", "chore: init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	wt := filepath.Join(t.TempDir(), "wt-linked-style")
+	cmd := exec.Command("git", "worktree", "add", "-b", "feat/wt-style", wt)
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add failed: %v\n%s", err, string(out))
+	}
+
+	if err := RunCLI([]string{"create", "pinned-plain", "--style", StylePlain}); err != nil {
+		t.Fatalf("create profile failed: %v", err)
+	}
+	if err := RunCLI([]string{"pin", "pinned-plain", "--cwd", repo}); err != nil {
+		t.Fatalf("pin profile failed: %v", err)
+	}
+
+	nested := filepath.Join(repo, "nested", "dir")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", "")
+
+	for _, dir := range []string{repo, nested, wt} {
+		got, err := ResolveEffectiveStyle(dir)
+		if err != nil || got.Style != StylePlain || got.Profile != "pinned-plain" || got.Source != "profile:pinned-plain" {
+			t.Fatalf("ResolveEffectiveStyle(%q) without PATH = (%+v, %v), want Style=%q Profile=%q Source=%q", dir, got, err, StylePlain, "pinned-plain", "profile:pinned-plain")
+		}
+	}
+
+	if err := SetRepoStyle(wt, StyleNormal); err != nil {
+		t.Fatalf("SetRepoStyle(%q) without PATH failed: %v", wt, err)
+	}
+	for _, dir := range []string{repo, nested, wt} {
+		got, err := ResolveEffectiveStyle(dir)
+		if err != nil || got.Style != StyleNormal || got.Profile != "pinned-plain" || got.Source != "repo" {
+			t.Fatalf("ResolveEffectiveStyle(%q) with repo style override and no PATH = (%+v, %v)", dir, got, err)
+		}
+	}
+}

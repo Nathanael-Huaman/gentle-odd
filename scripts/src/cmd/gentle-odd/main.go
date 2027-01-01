@@ -93,7 +93,7 @@ Usage:
   gentle-odd split [--cwd <dir>] [--width <38-64>] [--ratio <20-50>] [--session <id>] [--scope <id>] [--print-only] [--no-color]
   gentle-odd statusline [--cwd <dir>] [--lang <en|es>] [--json] [--no-color]
   gentle-odd hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>
-  gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role|duplicate|rename|delete|export|import> [--pretty|--json] [flags]
+  gentle-odd profile <list|show|create|use|pin|unpin|mode|style|set-role|duplicate|rename|delete|export|import> [--pretty|--json] [flags]
   gentle-odd agent <run|run-parallel|roles> [--pretty|--json] [flags]
   gentle-odd rdd <mode|backend|status|assess|freeze|record-lens|ack|recover|reset|abandon> [--pretty|--json] [flags]
   gentle-odd design <mcp|serve|list|status> [flags]
