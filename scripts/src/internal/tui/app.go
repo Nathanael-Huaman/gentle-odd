@@ -66,10 +66,13 @@ type App struct {
 	ProfileNames  []string
 	ActiveProfile string
 	ProfileSource string
-	RepoPinned    string
-	RepoMode      string
-	EffectiveMode profiles.ResolvedMode
-	RDDState      rdd.RDDModeState
+	RepoPinned     string
+	RepoMode       string
+	EffectiveMode  profiles.ResolvedMode
+	RepoStyle      string
+	RepoStyleSet   bool
+	EffectiveStyle profiles.ResolvedStyle
+	RDDState       rdd.RDDModeState
 	EngramStatus  string
 	Models        []string
 	ModelsLive    bool
@@ -150,6 +153,18 @@ func (a *App) Refresh() {
 	a.RepoPinned = profiles.ReadRepoPin(a.Cwd)
 	a.RepoMode = profiles.ReadRepoMode(a.Cwd)
 	a.EffectiveMode = profiles.ResolveEffectiveMode(a.Cwd)
+	if repoStyle, repoStyleSet, repoStyleErr := profiles.ReadRepoStyle(a.Cwd); repoStyleErr != nil {
+		a.RepoStyle = ""
+		a.RepoStyleSet = false
+	} else {
+		a.RepoStyle = repoStyle
+		a.RepoStyleSet = repoStyleSet
+	}
+	effStyle, styleErr := profiles.ResolveEffectiveStyle(a.Cwd)
+	if styleErr != nil && effStyle.Style == "" {
+		effStyle = profiles.ResolvedStyle{Style: profiles.StyleNormal, Source: "default", Profile: a.ActiveProfile}
+	}
+	a.EffectiveStyle = effStyle
 	a.RDDState = rdd.ResolveMode(a.Cwd)
 	a.EngramStatus = pingEngram()
 	a.ActiveTasks = scanODDTasks(a.Cwd)
@@ -245,7 +260,7 @@ func (a *App) FallbackCursor() int {
 func (a *App) maxRows() int {
 	switch a.Tab {
 	case TabModes:
-		return 7 // 5 settings + Pin/Unpin + Create Profile (+ duplicate/rename/delete keys)
+		return 9 // 7 settings + Pin/Unpin + Create Profile (+ duplicate/rename/delete keys)
 	case TabRoles:
 		return len(profiles.ValidRoles)
 	default:
@@ -443,12 +458,16 @@ func (a *App) handleModesKey(k Key) {
 		a.Refresh()
 
 	case 1: // Orchestrator Mode (Profile)
-		cur := a.Profiles.Workflow[a.ActiveProfile].OrchestratorMode
+		if a.Profiles.Workflow == nil {
+			a.Profiles.Workflow = map[string]profiles.ProfileWorkflow{}
+		}
+		wf := a.Profiles.Workflow[a.ActiveProfile]
 		next := profiles.ModeFullDelegation
-		if cur == profiles.ModeFullDelegation {
+		if wf.OrchestratorMode == profiles.ModeFullDelegation {
 			next = profiles.ModeOrganic
 		}
-		a.Profiles.Workflow[a.ActiveProfile] = profiles.ProfileWorkflow{OrchestratorMode: next}
+		wf.OrchestratorMode = next
+		a.Profiles.Workflow[a.ActiveProfile] = wf
 		if err := profiles.SaveProfiles(a.Profiles); err != nil {
 			a.Refresh()
 			a.setToast(err.Error(), true)
@@ -476,7 +495,56 @@ func (a *App) handleModesKey(k Key) {
 		a.setToast("This repo orchestrator mode -> "+lbl, false)
 		a.Refresh()
 
-	case 3: // RDD Switch (This Repo)
+	case 3: // Response Style (Profile)
+		if a.Profiles.Workflow == nil {
+			a.Profiles.Workflow = map[string]profiles.ProfileWorkflow{}
+		}
+		cur := profiles.EffectiveProfileStyle(*a.Profiles, a.ActiveProfile)
+		next := profiles.StylePlain
+		if cur == profiles.StylePlain {
+			next = profiles.StyleNormal
+		}
+		wf := a.Profiles.Workflow[a.ActiveProfile]
+		wf.ResponseStyle = next
+		a.Profiles.Workflow[a.ActiveProfile] = wf
+		if err := profiles.SaveProfiles(a.Profiles); err != nil {
+			a.Refresh()
+			a.setToast(err.Error(), true)
+			return
+		}
+		a.setToast(fmt.Sprintf("Profile %q style -> %s", a.ActiveProfile, next), false)
+		a.Refresh()
+
+	case 4: // Response Style (This Repo)
+		if !a.IsGitRepo {
+			a.setToast("Repo override requires a git repository", true)
+			return
+		}
+		opts := []string{"", profiles.StylePlain, profiles.StyleNormal}
+		cur := ""
+		if a.RepoStyleSet {
+			cur = a.RepoStyle
+		}
+		idx := max(0, indexOf(opts, cur))
+		next := opts[(idx+delta+len(opts))%len(opts)]
+		var err error
+		if next == "" {
+			err = profiles.ClearRepoStyle(a.Cwd)
+		} else {
+			err = profiles.SetRepoStyle(a.Cwd, next)
+		}
+		if err != nil {
+			a.setToast(err.Error(), true)
+			return
+		}
+		lbl := next
+		if lbl == "" {
+			lbl = "inherit"
+		}
+		a.setToast("This repo response style -> "+lbl, false)
+		a.Refresh()
+
+	case 5: // RDD Switch (This Repo)
 		if !a.IsGitRepo {
 			a.setToast("Repo RDD switch requires a git repository", true)
 			return
@@ -493,7 +561,7 @@ func (a *App) handleModesKey(k Key) {
 		a.setToast(fmt.Sprintf("Repo RDD -> %s (effective: %s via %s)", next, st.Mode, st.Source), false)
 		a.Refresh()
 
-	case 4: // RDD Switch (Global)
+	case 6: // RDD Switch (Global)
 		next := "off"
 		if a.RDDState.Mode == "off" && a.RDDState.Source == "global" {
 			next = "on"
@@ -506,7 +574,7 @@ func (a *App) handleModesKey(k Key) {
 		a.setToast(fmt.Sprintf("Global RDD -> %s (effective: %s via %s)", next, st.Mode, st.Source), false)
 		a.Refresh()
 
-	case 5: // Pin / Unpin active profile to this repo (visible action row)
+	case 7: // Pin / Unpin active profile to this repo (visible action row)
 		if !a.IsGitRepo {
 			a.setToast("Pinning requires a git repository", true)
 			return
@@ -527,7 +595,7 @@ func (a *App) handleModesKey(k Key) {
 		}
 		a.Refresh()
 
-	case 6: // Create new profile (visible action row -> opens clean modal)
+	case 8: // Create new profile (visible action row -> opens clean modal)
 		a.NewProfileInput = ""
 		a.NewProfileMode = profiles.ModeFullDelegation
 		a.Overlay = OverlayNewProfile
@@ -601,7 +669,12 @@ func (a *App) handleOverlayKey(k Key) {
 				}
 			}
 			a.Profiles.Profiles[name] = cloned
-			a.Profiles.Workflow[name] = profiles.ProfileWorkflow{OrchestratorMode: a.NewProfileMode}
+			if a.Profiles.Workflow == nil {
+				a.Profiles.Workflow = map[string]profiles.ProfileWorkflow{}
+			}
+			wf := a.Profiles.Workflow[a.ActiveProfile]
+			wf.OrchestratorMode = a.NewProfileMode
+			a.Profiles.Workflow[name] = wf
 			a.Profiles.Active = name
 			if err := profiles.SaveProfiles(a.Profiles); err != nil {
 				a.Refresh()

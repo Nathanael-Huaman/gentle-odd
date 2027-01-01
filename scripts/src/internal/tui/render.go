@@ -137,13 +137,29 @@ func (a *App) Render() string {
 	if a.EngramStatus == "offline" {
 		engColor = ansiAmber
 	}
-	statusLine := fmt.Sprintf("Mode: %s%s%s  ·  Profile: %s%s%s  ·  RDD: %s%s%s  ·  Engram: %s%s%s",
+	styleVal := a.EffectiveStyle.Style
+	if styleVal == "" {
+		styleVal = profiles.StyleNormal
+	}
+	styleColor := ansiGreen
+	if styleVal == profiles.StylePlain {
+		styleColor = ansiCyan
+	}
+	styleLabel := styleVal
+	if a.EffectiveStyle.Source != "" {
+		styleLabel = fmt.Sprintf("%s (%s)", styleVal, a.EffectiveStyle.Source)
+	}
+	modeStyleLine := fmt.Sprintf("Mode: %s%s%s  ·  Style: %s%s%s",
 		modeColor+ansiBold, a.EffectiveMode.Mode, ansiReset,
+		styleColor+ansiBold, styleLabel, ansiReset,
+	)
+	metaLine := fmt.Sprintf("Profile: %s%s%s  ·  RDD: %s%s%s  ·  Engram: %s%s%s",
 		ansiCyan+ansiBold, a.ActiveProfile, ansiReset,
 		rddColor+ansiBold, a.RDDState.Mode, ansiReset,
 		engColor, a.EngramStatus, ansiReset,
 	)
-	b.WriteString(boxLine(statusLine, w))
+	b.WriteString(boxLine(modeStyleLine, w))
+	b.WriteString(boxLine(metaLine, w))
 	b.WriteString(boxBottom(w))
 
 	// If an overlay is open, render the clean focused modal instead of cluttering the screen
@@ -185,6 +201,7 @@ func (a *App) renderModesTab(b *strings.Builder, w int) {
 	if profMode == "" {
 		profMode = profiles.ModeOrganic
 	}
+	profStyle := profiles.EffectiveProfileStyle(*a.Profiles, a.ActiveProfile)
 	repoRDDOn := !(a.RDDState.Mode == "off" && a.RDDState.Source == "repo")
 	globalRDDOn := !(a.RDDState.Mode == "off" && a.RDDState.Source == "global")
 
@@ -214,6 +231,16 @@ func (a *App) renderModesTab(b *strings.Builder, w int) {
 			"This Repo Mode",
 			pill("inherit", a.RepoMode == "") + " " + pill("organic", a.RepoMode == profiles.ModeOrganic) + " " + pill("full-delegation", a.RepoMode == profiles.ModeFullDelegation),
 			"Override orchestrator mode for THIS repository only without changing your global profile.",
+		},
+		{
+			"Profile Style",
+			pill("normal", profStyle == profiles.StyleNormal) + "  " + pill("plain", profStyle == profiles.StylePlain),
+			"normal: standard technical responses. plain: everyday non-technical language with discreet links and plain-language risk summary.",
+		},
+		{
+			"This Repo Style",
+			pill("inherit", !a.RepoStyleSet) + " " + pill("plain", a.RepoStyleSet && a.RepoStyle == profiles.StylePlain) + " " + pill("normal", a.RepoStyleSet && a.RepoStyle == profiles.StyleNormal),
+			"Override response style for THIS repository only without changing your global profile.",
 		},
 		{
 			"RDD (This Repo)",

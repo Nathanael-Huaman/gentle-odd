@@ -73,17 +73,19 @@ func TestRedesignedTUIPillsModalsAndSearchablePicker(t *testing.T) {
 		t.Fatalf("expected repo organic override, got %+v", app.EffectiveMode)
 	}
 
-	// Row 3: toggle Repo RDD -> off
-	app.HandleKey(KeyDown)
+	// Row 5: toggle Repo RDD -> off
+	app.HandleKey(KeyDown) // row 3: Profile Style
+	app.HandleKey(KeyDown) // row 4: This Repo Style
+	app.HandleKey(KeyDown) // row 5: RDD (This Repo)
 	app.HandleKey(KeyEnter)
 	if app.RDDState.Mode != "off" || app.RDDState.Source != "repo" {
 		t.Fatalf("expected repo RDD off, got %+v", app.RDDState)
 	}
 
-	// Navigate to visible Row 6 (+ Create new profile) and open New Profile modal
-	app.HandleKey(KeyDown) // row 4: RDD Global
-	app.HandleKey(KeyDown) // row 5: Pin
-	app.HandleKey(KeyDown) // row 6: + Create new profile
+	// Navigate to visible Row 8 (+ Create new profile) and open New Profile modal
+	app.HandleKey(KeyDown) // row 6: RDD Global
+	app.HandleKey(KeyDown) // row 7: Pin
+	app.HandleKey(KeyDown) // row 8: + Create new profile
 	app.HandleKey(KeyEnter)
 	if app.Overlay != OverlayNewProfile {
 		t.Fatalf("expected OverlayNewProfile, got %v", app.Overlay)
@@ -96,7 +98,7 @@ func TestRedesignedTUIPillsModalsAndSearchablePicker(t *testing.T) {
 		t.Fatalf("expected new profile 'fast' active, got overlay=%v profile=%q", app.Overlay, app.ActiveProfile)
 	}
 
-	// Row 5 (Pin) pins 'fast' to this repo
+	// Row 7 (Pin) pins 'fast' to this repo
 	app.HandleKey(KeyUp)
 	app.HandleKey(KeyEnter)
 	if app.RepoPinned != "fast" {
@@ -469,7 +471,7 @@ func TestTUINewProfileRejectsInvalidName(t *testing.T) {
 		t.Fatalf("expected Modes tab, got %d", app.Tab)
 	}
 	// Open the New Profile overlay via the create row.
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 8; i++ {
 		app.HandleKey(KeyDown)
 	}
 	app.HandleKey(KeyEnter)
@@ -708,4 +710,206 @@ func TestTUIDuplicateLongNameBoundedTo64(t *testing.T) {
 			t.Errorf("profile name %q exceeds 64 chars", name)
 		}
 	}
+}
+
+func TestTUIResponseStyleControls(t *testing.T) {
+	catalog := []string{"model-a"}
+
+	t.Run("header and tab 1 render style controls", func(t *testing.T) {
+		app, _ := newTUIApp(t, catalog)
+		rendered := app.Render()
+		for _, want := range []string{"Style:", "normal (default)", "Profile Style", "This Repo Style"} {
+			if !strings.Contains(rendered, want) {
+				t.Errorf("expected %q in TUI render:\n%s", want, rendered)
+			}
+		}
+	})
+
+	t.Run("toggle profile style preserves orchestrator mode and vice versa", func(t *testing.T) {
+		app, _ := newTUIApp(t, catalog)
+		// Row 1: switch Profile Mode organic -> full-delegation
+		app.HandleKey(KeyDown)
+		app.HandleKey(KeyEnter)
+		if got := app.Profiles.Workflow["default"].OrchestratorMode; got != profiles.ModeFullDelegation {
+			t.Fatalf("expected profile mode full-delegation, got %q", got)
+		}
+
+		// Row 3: switch Profile Style normal -> plain, preserving OrchestratorMode
+		app.HandleKey(KeyDown) // row 2: This Repo Mode
+		app.HandleKey(KeyDown) // row 3: Profile Style
+		app.HandleKey(KeyEnter)
+		if got := app.Profiles.Workflow["default"].ResponseStyle; got != profiles.StylePlain {
+			t.Fatalf("expected profile style plain, got %q", got)
+		}
+		if got := app.Profiles.Workflow["default"].OrchestratorMode; got != profiles.ModeFullDelegation {
+			t.Fatalf("toggling Profile Style clobbered OrchestratorMode: got %q", got)
+		}
+		if app.EffectiveStyle.Style != profiles.StylePlain || app.EffectiveStyle.Source != "profile:default" {
+			t.Fatalf("unexpected EffectiveStyle after toggle: %+v", app.EffectiveStyle)
+		}
+		if !strings.Contains(app.Render(), "plain (profile:default)") {
+			t.Errorf("expected header to reflect plain (profile:default):\n%s", app.Render())
+		}
+
+		// Verify persisted to disk
+		pf, _, err := profiles.LoadProfiles()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wf := pf.Workflow["default"]; wf.ResponseStyle != profiles.StylePlain || wf.OrchestratorMode != profiles.ModeFullDelegation {
+			t.Fatalf("unexpected persisted workflow: %+v", wf)
+		}
+
+		// Row 1: toggle Profile Mode full-delegation -> organic, preserving ResponseStyle
+		app.HandleKey(KeyUp) // row 2: This Repo Mode
+		app.HandleKey(KeyUp) // row 1: Profile Mode
+		app.HandleKey(KeySpace)
+		if got := app.Profiles.Workflow["default"].OrchestratorMode; got != profiles.ModeOrganic {
+			t.Fatalf("expected profile mode organic, got %q", got)
+		}
+		if got := app.Profiles.Workflow["default"].ResponseStyle; got != profiles.StylePlain {
+			t.Fatalf("toggling Profile Mode clobbered ResponseStyle: got %q", got)
+		}
+
+		// Row 3: toggle Profile Style back plain -> normal via Left key
+		app.HandleKey(KeyDown) // row 2
+		app.HandleKey(KeyDown) // row 3
+		app.HandleKey(KeyLeft)
+		if got := app.Profiles.Workflow["default"].ResponseStyle; got != profiles.StyleNormal {
+			t.Fatalf("expected profile style normal, got %q", got)
+		}
+		if got := app.Profiles.Workflow["default"].OrchestratorMode; got != profiles.ModeOrganic {
+			t.Fatalf("toggling Profile Style back clobbered OrchestratorMode: got %q", got)
+		}
+	})
+
+	t.Run("cycle this repo style writes and clears response-style.json", func(t *testing.T) {
+		app, repo := newTUIApp(t, catalog)
+		stylePath := filepath.Join(repo, ".git", "gentle-odd", "response-style.json")
+
+		// Move to row 4: This Repo Style
+		for i := 0; i < 4; i++ {
+			app.HandleKey(KeyDown)
+		}
+
+		// "" (inherit) -> plain
+		app.HandleKey(KeyRight)
+		if !app.RepoStyleSet || app.RepoStyle != profiles.StylePlain {
+			t.Fatalf("expected repo style plain, got set=%v style=%q", app.RepoStyleSet, app.RepoStyle)
+		}
+		if app.EffectiveStyle.Style != profiles.StylePlain || app.EffectiveStyle.Source != "repo" {
+			t.Fatalf("unexpected EffectiveStyle: %+v", app.EffectiveStyle)
+		}
+		data, err := os.ReadFile(stylePath)
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", stylePath, err)
+		}
+		if !strings.Contains(string(data), `"plain"`) {
+			t.Fatalf("expected plain in %s, got %s", stylePath, string(data))
+		}
+		if !strings.Contains(app.Render(), "plain (repo)") {
+			t.Errorf("expected header to reflect plain (repo):\n%s", app.Render())
+		}
+
+		// plain -> normal
+		app.HandleKey(KeyEnter)
+		if !app.RepoStyleSet || app.RepoStyle != profiles.StyleNormal {
+			t.Fatalf("expected repo style normal, got set=%v style=%q", app.RepoStyleSet, app.RepoStyle)
+		}
+		data, err = os.ReadFile(stylePath)
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", stylePath, err)
+		}
+		if !strings.Contains(string(data), `"normal"`) {
+			t.Fatalf("expected normal in %s, got %s", stylePath, string(data))
+		}
+
+		// normal -> "" (inherit), file removed
+		app.HandleKey(KeySpace)
+		if app.RepoStyleSet || app.RepoStyle != "" {
+			t.Fatalf("expected repo style cleared, got set=%v style=%q", app.RepoStyleSet, app.RepoStyle)
+		}
+		if _, err := os.Stat(stylePath); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed after cycling back to inherit, err=%v", stylePath, err)
+		}
+		if app.EffectiveStyle.Source == "repo" {
+			t.Fatalf("expected EffectiveStyle not sourced from repo after clear, got %+v", app.EffectiveStyle)
+		}
+
+		// Reverse cycle: "" (inherit) -> normal via Left key
+		app.HandleKey(KeyLeft)
+		if !app.RepoStyleSet || app.RepoStyle != profiles.StyleNormal {
+			t.Fatalf("expected reverse cycle to normal, got set=%v style=%q", app.RepoStyleSet, app.RepoStyle)
+		}
+	})
+
+	t.Run("this repo style outside git repo reports error", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/unreachable")
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		nonGit := t.TempDir()
+		app := NewApp(nonGit, catalog, true)
+		for i := 0; i < 4; i++ {
+			app.HandleKey(KeyDown)
+		}
+		app.HandleKey(KeyEnter)
+		if !app.ToastIsError || !strings.Contains(app.StatusToast, "git repository") {
+			t.Fatalf("expected git repository error toast, got %q err=%v", app.StatusToast, app.ToastIsError)
+		}
+	})
+
+	t.Run("new profile overlay preserves active response style", func(t *testing.T) {
+		app, _ := newTUIApp(t, catalog)
+		if err := profiles.SetProfileStyle("default", profiles.StylePlain); err != nil {
+			t.Fatal(err)
+		}
+		app.Refresh()
+		if app.EffectiveStyle.Style != profiles.StylePlain {
+			t.Fatalf("expected refreshed style plain, got %+v", app.EffectiveStyle)
+		}
+		for i := 0; i < 8; i++ {
+			app.HandleKey(KeyDown)
+		}
+		app.HandleKey(KeyEnter)
+		if app.Overlay != OverlayNewProfile {
+			t.Fatalf("expected OverlayNewProfile, got %v", app.Overlay)
+		}
+		for _, ch := range []Key{"p", "l", "a", "i", "n", "p"} {
+			app.HandleKey(ch)
+		}
+		app.HandleKey(KeyEnter)
+		if app.ActiveProfile != "plainp" {
+			t.Fatalf("expected active profile plainp, got %q (toast %q)", app.ActiveProfile, app.StatusToast)
+		}
+		if got := app.Profiles.Workflow["plainp"].ResponseStyle; got != profiles.StylePlain {
+			t.Fatalf("new profile must preserve ResponseStyle plain, got %q", got)
+		}
+	})
+
+	t.Run("save failure on profile style restores disk state", func(t *testing.T) {
+		stateDir := t.TempDir()
+		t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+		t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/unreachable")
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		repo := initTUIRepo(t)
+		app := NewApp(repo, catalog, true)
+		if err := profiles.SaveProfiles(app.Profiles); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(stateDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
+
+		for i := 0; i < 3; i++ {
+			app.HandleKey(KeyDown)
+		}
+		app.HandleKey(KeyEnter)
+		if !app.ToastIsError {
+			t.Fatalf("expected error toast on save failure, got %q", app.StatusToast)
+		}
+		if got := app.Profiles.Workflow["default"].ResponseStyle; got != "" {
+			t.Fatalf("expected ResponseStyle restored from disk on save failure, got %q", got)
+		}
+	})
 }
