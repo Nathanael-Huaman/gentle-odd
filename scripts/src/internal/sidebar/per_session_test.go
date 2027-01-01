@@ -646,8 +646,19 @@ func TestRenderWidthsAndHeaderSanitization(t *testing.T) {
 				t.Fatalf("unsanitized control sequence leaked at width=%d color=%v:\n%q", width, color, out)
 			}
 			plain := cliout.StripANSI(out)
-			if !strings.Contains(plain, "v view · s chat") {
-				t.Fatalf("footer missing 'v view · s chat' at width=%d:\n%s", width, plain)
+			switch {
+			case width >= 54:
+				if !strings.Contains(plain, "v view · s chat · l lang · t") {
+					t.Fatalf("footer missing 'v view · s chat · l lang · t' at width=%d:\n%s", width, plain)
+				}
+			case width >= 50:
+				if !strings.Contains(plain, "v · s chat · l · t") {
+					t.Fatalf("footer missing 'v · s chat · l · t' at width=%d:\n%s", width, plain)
+				}
+			default:
+				if !strings.Contains(plain, "v · s · l · t") {
+					t.Fatalf("footer missing compact 'v · s · l · t' hints at width=%d:\n%s", width, plain)
+				}
 			}
 			if !strings.Contains(plain, "session · abcd1234 (1/3)") {
 				t.Fatalf("header missing sanitized session indicator at width=%d:\n%s", width, plain)

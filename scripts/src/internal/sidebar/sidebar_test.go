@@ -279,7 +279,7 @@ func TestRenderSectionOrderAndUsageLayout(t *testing.T) {
 		"CHANGES & REVIEW",
 		"MODEL USAGE · 5 runs · ~$2.22 · hit 77%",
 		"QUOTA · agy usage (",
-		"1-6 fold · v view · s chat · r · q quit",
+		"1-6 fold · v · s chat · l · t normal · r · q",
 	}
 
 	lastIdx := -1
@@ -423,7 +423,7 @@ func TestRenderSectionDividersBetweenBlocks(t *testing.T) {
 			"CHANGES & REVIEW",
 			"MODEL USAGE · 5 runs",
 			"QUOTA · agy usage (",
-			"1-6 fold · v view · s chat · r · q quit",
+			"1-6 fold · v · s chat · l · t normal · r · q",
 		})
 	})
 
@@ -438,7 +438,7 @@ func TestRenderSectionDividersBetweenBlocks(t *testing.T) {
 			"CHANGES & REVIEW",
 			"MODEL USAGE · 5 runs",
 			"QUOTA · agy usage (",
-			"1-6 fold · v view · s chat · r · q quit",
+			"1-6 fold · v · s chat · l · t normal · r · q",
 		})
 	})
 }
@@ -1589,17 +1589,21 @@ func TestRenderSpanishSidebarAndAllRDDStatuses(t *testing.T) {
 		"semanal",
 		"reinicio",
 		"hace 15s",
-		"1-6 plegar · v vista · s chat · l idioma · r · q salir",
+		"1-6 plegar · v vista · s chat · l · t normal · r · q",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("Spanish sidebar missing %q:\n%s", want, out)
 		}
 	}
 
-	// Verify EN footer includes l lang at width >= 54 while keeping width 50 unchanged.
-	outENWide := Render(snap, ViewState{Width: 54, Lang: LangEN}, false)
-	if !strings.Contains(outENWide, "1-6 fold · v view · s chat · l lang · r · q quit") {
-		t.Errorf("wide EN sidebar missing 'l lang' footer:\n%s", outENWide)
+	// Verify EN footer includes l and t hints at width 54 and full l lang at width 64.
+	outEN54 := Render(snap, ViewState{Width: 54, Lang: LangEN}, false)
+	if !strings.Contains(outEN54, "1-6 fold · v view · s chat · l · t normal · r · q") {
+		t.Errorf("width 54 EN sidebar missing 'l · t normal' footer:\n%s", outEN54)
+	}
+	outENWide := Render(snap, ViewState{Width: 64, Lang: LangEN}, false)
+	if !strings.Contains(outENWide, "1-6 fold · v view · s chat · l lang · t normal · r · q quit") {
+		t.Errorf("wide EN sidebar missing 'l lang · t normal' footer:\n%s", outENWide)
 	}
 
 	// Verify all Spanish RDD status strings

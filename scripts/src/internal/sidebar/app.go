@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/telemetry"
 )
 
@@ -54,6 +55,7 @@ func RunCLI(args []string) error {
 		fmt.Fprintf(out, "  v                Toggle session/project view\n")
 		fmt.Fprintf(out, "  s                Cycle repository sessions/chats\n")
 		fmt.Fprintf(out, "  l                Toggle UI language (en/es) and persist preference\n")
+		fmt.Fprintf(out, "  t                Toggle response style (normal/plain) and persist\n")
 		fmt.Fprintf(out, "  j/k, up/down     Scroll down/up one line\n")
 		fmt.Fprintf(out, "  g/G              Jump to top/bottom\n")
 		fmt.Fprintf(out, "  r                Force refresh (slow probes + quota)\n")
@@ -282,14 +284,17 @@ func runWatch(cwd string, widthOverride int, initialLang string, initialOpts Col
 	fmt.Print("\x1b[?1049h\x1b[?25l")
 
 	repoRoot := resolveRepoRoot(ctx, cwd)
+	view.RepoRoot = repoRoot
 
 	var slowMu sync.RWMutex
 	slowSnap := SlowSnapshot{
-		Mode:       "organic",
-		Git:        GitSummary{RepoName: "workspace"},
-		RDDMode:    "on",
-		RDDBackend: "native",
-		RDDStatus:  "loading",
+		Mode:                "organic",
+		ResponseStyle:       profiles.StyleNormal,
+		ResponseStyleSource: "default",
+		Git:                 GitSummary{RepoName: "workspace"},
+		RDDMode:             "on",
+		RDDBackend:          "native",
+		RDDStatus:           "loading",
 	}
 
 	probeDoneCh := make(chan struct{}, 4)
@@ -399,10 +404,13 @@ func runWatch(cwd string, widthOverride int, initialLang string, initialOpts Col
 		snap := &Snapshot{
 			CollectedAt:       now,
 			RepoRoot:          repoRoot,
-			Mode:              slow.Mode,
-			Profile:           slow.Profile,
-			ProfileSource:     slow.ProfileSource,
-			Lang:              view.Lang,
+			Mode:                 slow.Mode,
+			Profile:              slow.Profile,
+			ProfileSource:        slow.ProfileSource,
+			ResponseStyle:        slow.ResponseStyle,
+			ResponseStyleSource:  slow.ResponseStyleSource,
+			ResponseStyleProfile: slow.ResponseStyleProfile,
+			Lang:                 view.Lang,
 			Git:               slow.Git,
 			RDDMode:           slow.RDDMode,
 			RDDBackend:        slow.RDDBackend,
@@ -474,6 +482,23 @@ func runWatch(cwd string, widthOverride int, initialLang string, initialOpts Col
 				return nil
 			}
 			if refresh {
+				if k == "t" || k == "T" {
+					if eff, err := profiles.ResolveEffectiveStyle(repoRoot); err == nil {
+						slowMu.Lock()
+						if eff.Style != "" {
+							slowSnap.ResponseStyle = eff.Style
+						} else {
+							slowSnap.ResponseStyle = profiles.StyleNormal
+						}
+						if eff.Source != "" {
+							slowSnap.ResponseStyleSource = eff.Source
+						} else {
+							slowSnap.ResponseStyleSource = "default"
+						}
+						slowSnap.ResponseStyleProfile = eff.Profile
+						slowMu.Unlock()
+					}
+				}
 				slowTrigger.Signal(false)
 				if k == "r" || k == "R" {
 					quotaTrigger.Signal(true)
@@ -576,6 +601,9 @@ func applyWatchKey(view *ViewState, key string, maxScroll int) (quit bool, refre
 		view.Lang = ToggleLang(view.Lang)
 		_ = telemetry.SaveUILang(view.Lang)
 		return false, false
+	case "t", "T":
+		toggleResponseStyle(view.RepoRoot)
+		return false, true
 	case "1", "2", "3", "4", "5", "6":
 		idx := int(key[0] - '1')
 		view.Folded[idx] = !view.Folded[idx]
@@ -594,6 +622,48 @@ func applyWatchKey(view *ViewState, key string, maxScroll int) (quit bool, refre
 		view.ScrollOffset = maxScroll
 	}
 	return false, false
+}
+
+func toggleResponseStyle(repoRoot string) string {
+	resolved, err := profiles.ResolveEffectiveStyle(repoRoot)
+	cur := profiles.StyleNormal
+	source := "default"
+	profileName := ""
+	if err == nil {
+		if resolved.Style != "" {
+			cur = resolved.Style
+		}
+		source = resolved.Source
+		profileName = resolved.Profile
+	}
+
+	next := profiles.StylePlain
+	if cur == profiles.StylePlain {
+		next = profiles.StyleNormal
+	}
+
+	if source == "repo" {
+		if strings.TrimSpace(repoRoot) != "" {
+			if err := profiles.SetRepoStyle(repoRoot, next); err == nil {
+				return next
+			}
+		}
+		return cur
+	}
+
+	if profileName == "" {
+		if pName, _, _, pErr := profiles.ResolveEffectiveProfile(repoRoot); pErr == nil && pName != "" {
+			profileName = pName
+		} else if pf, _, lErr := profiles.LoadProfiles(); lErr == nil && pf != nil && pf.Active != "" {
+			profileName = pf.Active
+		} else {
+			profileName = "default"
+		}
+	}
+	if err := profiles.SetProfileStyle(profileName, next); err == nil {
+		return next
+	}
+	return cur
 }
 
 func cycleWatchSession(view *ViewState) {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/telemetry"
 )
 
@@ -469,26 +470,51 @@ func formatRDDStatusTextForLang(snap *Snapshot, lang string, color bool) string 
 	}
 }
 
+// ResponseStyleLabel returns the localized display label for a response style.
+func ResponseStyleLabel(lang, style string) string {
+	if strings.EqualFold(strings.TrimSpace(style), profiles.StylePlain) {
+		if effectiveLang(lang) == LangES {
+			return "simple"
+		}
+		return "plain"
+	}
+	return "normal"
+}
+
 func footerTextForLang(innerW int, lang string) string {
+	return footerTextForLangStyle(innerW, lang, "")
+}
+
+func footerTextForLangStyle(innerW int, lang, style string) string {
+	styleLbl := ResponseStyleLabel(lang, style)
+	var candidates []string
 	if effectiveLang(lang) == LangES {
-		if innerW >= 54 {
-			return "1-6 plegar · v vista · s chat · l idioma · r · q salir"
+		candidates = []string{
+			"1-6 plegar · v vista · s chat · l idioma · t " + styleLbl + " · r · q",
+			"1-6 plegar · v vista · s chat · l · t " + styleLbl + " · r · q",
+			"1-6 plegar · v · s · l ES · t " + styleLbl + " · r · q",
+			"1-6 · v · s · l · t " + styleLbl + " · r · q",
+			"1-6 · v · s · l · t · r · q",
+			"l · t · r · q",
 		}
-		if innerW >= 44 {
-			return "1-6 plegar · v vista · s chat · l ES · r · q"
+	} else {
+		candidates = []string{
+			"1-6 fold · v view · s chat · l lang · t " + styleLbl + " · r · q quit",
+			"1-6 fold · v view · s chat · l · t " + styleLbl + " · r · q quit",
+			"1-6 fold · v view · s chat · l · t " + styleLbl + " · r · q",
+			"1-6 fold · v · s chat · l · t " + styleLbl + " · r · q",
+			"1-6 fold · v · s · l · t " + styleLbl + " · r · q",
+			"1-6 · v · s · l · t " + styleLbl + " · r · q",
+			"1-6 · v · s · l · t · r · q",
+			"l · t · r · q",
 		}
-		return "1-6 plegar · v · s · l ES · r · q"
 	}
-	if innerW >= 50 {
-		return "1-6 fold · v view · s chat · l lang · r · q quit"
+	for _, cand := range candidates {
+		if cliout.VisibleLen(cand) <= innerW {
+			return cand
+		}
 	}
-	if innerW >= 47 {
-		return "1-6 fold · v view · s chat · r refresh · q quit"
-	}
-	if innerW >= 39 {
-		return "1-6 fold · v view · s chat · r · q quit"
-	}
-	return "1-6 fold · v view · s chat · r · q"
+	return candidates[len(candidates)-1]
 }
 
 func formatStatuslineRDDBadgeLabel(rddStatus, lang string) string {

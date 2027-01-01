@@ -100,10 +100,13 @@ type CollectOptions struct {
 type Snapshot struct {
 	CollectedAt       time.Time                  `json:"collected_at"`
 	RepoRoot          string                     `json:"repo_root"`
-	Mode              string                     `json:"mode"`
-	Profile           string                     `json:"profile"`
-	ProfileSource     string                     `json:"profile_source"`
-	Lang              string                     `json:"lang,omitempty"`
+	Mode                 string                     `json:"mode"`
+	Profile              string                     `json:"profile"`
+	ProfileSource        string                     `json:"profile_source"`
+	ResponseStyle        string                     `json:"response_style,omitempty"`
+	ResponseStyleSource  string                     `json:"response_style_source,omitempty"`
+	ResponseStyleProfile string                     `json:"response_style_profile,omitempty"`
+	Lang                 string                     `json:"lang,omitempty"`
 	ViewMode          string                     `json:"view_mode"`
 	ScopeID           string                     `json:"scope_id,omitempty"`
 	SessionID         string                     `json:"session_id,omitempty"`
@@ -130,10 +133,13 @@ type Snapshot struct {
 // SlowSnapshot holds the slower repository/process probes that can be cached briefly across 1s ticks.
 type SlowSnapshot struct {
 	CollectedAt       time.Time
-	Mode              string
-	Profile           string
-	ProfileSource     string
-	Git               GitSummary
+	Mode                 string
+	Profile              string
+	ProfileSource        string
+	ResponseStyle        string
+	ResponseStyleSource  string
+	ResponseStyleProfile string
+	Git                  GitSummary
 	RDDMode           string
 	RDDBackend        string
 	RDDBackendVersion string
@@ -162,10 +168,13 @@ func CollectSnapshot(ctx context.Context, cwd string, opts CollectOptions) *Snap
 	snap := &Snapshot{
 		CollectedAt:       now,
 		RepoRoot:          root,
-		Mode:              slow.Mode,
-		Profile:           slow.Profile,
-		ProfileSource:     slow.ProfileSource,
-		Git:               slow.Git,
+		Mode:                 slow.Mode,
+		Profile:              slow.Profile,
+		ProfileSource:        slow.ProfileSource,
+		ResponseStyle:        slow.ResponseStyle,
+		ResponseStyleSource:  slow.ResponseStyleSource,
+		ResponseStyleProfile: slow.ResponseStyleProfile,
+		Git:                  slow.Git,
 		RDDMode:           slow.RDDMode,
 		RDDBackend:        slow.RDDBackend,
 		RDDBackendVersion: slow.RDDBackendVersion,
@@ -194,10 +203,13 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 	var (
 		gitSum     GitSummary
 		rddSum     rddStatusSummary
-		mode       string
-		profile    string
-		profSource string
-		engOK      bool
+		mode          string
+		profile       string
+		profSource    string
+		respStyle     string
+		respStyleSrc  string
+		respStyleProf string
+		engOK         bool
 		engVer     string
 		engMode    string
 		wg         sync.WaitGroup
@@ -223,6 +235,21 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 				profSource = pSrc
 			}
 		}
+		if effStyle, err := profiles.ResolveEffectiveStyle(repoRoot); err == nil {
+			respStyle = effStyle.Style
+			if respStyle == "" {
+				respStyle = profiles.StyleNormal
+			}
+			respStyleSrc = effStyle.Source
+			if respStyleSrc == "" {
+				respStyleSrc = "default"
+			}
+			respStyleProf = effStyle.Profile
+		} else {
+			respStyle = profiles.StyleNormal
+			respStyleSrc = "default"
+			respStyleProf = profile
+		}
 	}()
 	go func() {
 		defer wg.Done()
@@ -232,10 +259,13 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 
 	return SlowSnapshot{
 		CollectedAt:       now,
-		Mode:              mode,
-		Profile:           profile,
-		ProfileSource:     profSource,
-		Git:               gitSum,
+		Mode:                 mode,
+		Profile:              profile,
+		ProfileSource:        profSource,
+		ResponseStyle:        respStyle,
+		ResponseStyleSource:  respStyleSrc,
+		ResponseStyleProfile: respStyleProf,
+		Git:                  gitSum,
 		RDDMode:           rddSum.Mode,
 		RDDBackend:        rddSum.Backend,
 		RDDBackendVersion: rddSum.BackendVersion,

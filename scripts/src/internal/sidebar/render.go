@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"gentle-odd/internal/cliout"
+	"gentle-odd/internal/profiles"
 	"gentle-odd/internal/telemetry"
 )
 
@@ -25,6 +26,7 @@ type ViewState struct {
 	Folded          [6]bool
 	ScrollOffset    int
 	Lang            string
+	RepoRoot        string
 	ViewMode        string
 	ScopeID         string
 	SessionID       string
@@ -241,19 +243,43 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 	if mode == "" {
 		mode = "organic"
 	}
-	titlePlain := "✿ Gentle ODD · " + mode
+	rawStyle := sanitizeSingleLine(snap.ResponseStyle)
+	styleLabel := ResponseStyleLabel(lang, rawStyle)
+	styleColor := cliout.Dim
+	if strings.EqualFold(strings.TrimSpace(rawStyle), profiles.StylePlain) {
+		styleColor = cliout.Amber + cliout.Bold
+	}
+
 	maxTitleLen := w - 6
 	if maxTitleLen < 4 {
 		maxTitleLen = 4
 	}
-	if cliout.VisibleLen(titlePlain) > maxTitleLen {
-		titlePlain = truncateANSI(titlePlain, maxTitleLen)
+	buildTitle := func(m string) string {
+		return cliout.Style("✿ Gentle ODD", cliout.Pink+cliout.Bold, color) +
+			cliout.Style(" · ", cliout.Dim, color) +
+			cliout.Style(m, cliout.Cyan, color) +
+			cliout.Style(" · ", cliout.Dim, color) +
+			cliout.Style(styleLabel, styleColor, color)
 	}
-	titleStyled := cliout.Style("✿ Gentle ODD", cliout.Pink+cliout.Bold, color) +
-		cliout.Style(" · ", cliout.Dim, color) +
-		cliout.Style(mode, cliout.Cyan, color)
+	titleStyled := buildTitle(mode)
 	if cliout.VisibleLen(titleStyled) > maxTitleLen {
-		titleStyled = cliout.Style(titlePlain, cliout.Pink+cliout.Bold, color)
+		compactMode := mode
+		if compactMode == profiles.ModeFullDelegation {
+			compactMode = "full"
+		}
+		if cand := buildTitle(compactMode); cliout.VisibleLen(cand) <= maxTitleLen {
+			titleStyled = cand
+		} else {
+			prefixLen := cliout.VisibleLen("✿ Gentle ODD · ")
+			suffixLen := cliout.VisibleLen(" · " + styleLabel)
+			modeBudget := maxTitleLen - prefixLen - suffixLen
+			if modeBudget >= 4 {
+				titleStyled = buildTitle(truncateANSI(mode, modeBudget))
+			} else {
+				titlePlain := "✿ Gentle ODD · " + mode + " · " + styleLabel
+				titleStyled = cliout.Style(truncateANSI(titlePlain, maxTitleLen), cliout.Pink+cliout.Bold, color)
+			}
+		}
 	}
 	rightBorderLen := w - 5 - cliout.VisibleLen(titleStyled)
 	if rightBorderLen < 1 {
@@ -330,7 +356,7 @@ func RenderFrame(snap *Snapshot, state ViewState, color bool) (string, int) {
 		b.WriteString(dividerLine())
 	}
 
-	footerText := footerTextForLang(innerW, lang)
+	footerText := footerTextForLangStyle(innerW, lang, snap.ResponseStyle)
 	b.WriteString(frameLine(cliout.Style(footerText, cliout.Dim, color)))
 	b.WriteString(border("╰"+strings.Repeat("─", w-2)+"╯") + "\n")
 

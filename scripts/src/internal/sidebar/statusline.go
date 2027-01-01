@@ -66,9 +66,10 @@ func isLiveRDDReceiptStatus(status string) bool {
 
 // StatuslineData represents the structured statusline output emitted by `gentle-odd statusline --json`.
 type StatuslineData struct {
-	RepoRoot   string `json:"repo_root"`
-	Mode       string `json:"mode"`
-	Lang       string `json:"lang,omitempty"`
+	RepoRoot      string `json:"repo_root"`
+	Mode          string `json:"mode"`
+	ResponseStyle string `json:"response_style,omitempty"`
+	Lang          string `json:"lang,omitempty"`
 	Model      string `json:"model,omitempty"`
 	ShortModel string `json:"short_model,omitempty"`
 	ContextPct int    `json:"context_pct"`
@@ -186,12 +187,18 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 		mode = "organic"
 	}
 
+	responseStyle := profiles.StyleNormal
+	if effStyle, err := profiles.ResolveEffectiveStyle(repoRoot); err == nil && effStyle.Style != "" {
+		responseStyle = effStyle.Style
+	}
+
 	rddStatus := resolveFastRDDStatus(repoRoot)
 
 	data := StatuslineData{
-		RepoRoot:   repoRoot,
-		Mode:       mode,
-		Lang:       lang,
+		RepoRoot:      repoRoot,
+		Mode:          mode,
+		ResponseStyle: responseStyle,
+		Lang:          lang,
 		Model:      parsed.Model,
 		ShortModel: ShortModelName(parsed.Model),
 		ContextPct: parsed.ContextPct,
@@ -471,6 +478,14 @@ func renderStatuslineForLang(data StatuslineData, color bool, lang string) strin
 
 	if mode := sanitizeSingleLine(strings.TrimSpace(data.Mode)); mode != "" {
 		parts = append(parts, cliout.Style(mode, cliout.Rose, color))
+	}
+	if rawStyle := sanitizeSingleLine(strings.TrimSpace(data.ResponseStyle)); rawStyle != "" {
+		styleLabel := ResponseStyleLabel(lang, rawStyle)
+		styleColor := cliout.Dim
+		if strings.EqualFold(rawStyle, profiles.StylePlain) {
+			styleColor = cliout.Amber + cliout.Bold
+		}
+		parts = append(parts, cliout.Style(styleLabel, styleColor, color))
 	}
 	if shortModel := sanitizeSingleLine(strings.TrimSpace(data.ShortModel)); shortModel != "" {
 		parts = append(parts, cliout.Style(shortModel, cliout.Cyan, color))
