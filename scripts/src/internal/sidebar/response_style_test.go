@@ -361,3 +361,202 @@ func TestRunStatuslineResponseStyleJSONAndRendered(t *testing.T) {
 		t.Fatalf("ES rendered statusline missing 'organic · normal': %q", data.Rendered)
 	}
 }
+
+func TestCorruptRepoResponseStylePreservesProfileFallbackAndFailClosedToggle(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+
+	repo := initTestGitRepoForStyle(t)
+
+	// Configure active profile with full-delegation and plain style.
+	pf := profiles.DefaultProfiles()
+	pf.Workflow["default"] = profiles.ProfileWorkflow{
+		OrchestratorMode: profiles.ModeFullDelegation,
+		ResponseStyle:    profiles.StylePlain,
+	}
+	if err := profiles.SaveProfiles(pf); err != nil {
+		t.Fatal(err)
+	}
+
+	profilesPath := filepath.Join(stateDir, "profiles.json")
+	profilesBefore, err := os.ReadFile(profilesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write corrupt repo response-style.json override.
+	overridePath := filepath.Join(repo, ".git", "gentle-odd", "response-style.json")
+	if err := os.MkdirAll(filepath.Dir(overridePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	corruptData := []byte("{not valid json")
+	if err := os.WriteFile(overridePath, corruptData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Shared resolver preserves profile fallback (plain) while still returning err.
+	resolved, err := resolveNormalizedResponseStyle(repo)
+	if err == nil {
+		t.Fatal("expected resolveNormalizedResponseStyle to return error on corrupt response-style.json")
+	}
+	if resolved.Style != profiles.StylePlain || resolved.Source != "profile:default" || resolved.Profile != "default" {
+		t.Fatalf("resolveNormalizedResponseStyle fallback = %+v, want plain from profile:default", resolved)
+	}
+
+	// 2) CollectSlowSnapshot preserves plain fallback (not normal).
+	slow := CollectSlowSnapshot(context.Background(), repo, time.Now().UTC())
+	if slow.ResponseStyle != profiles.StylePlain {
+		t.Fatalf("CollectSlowSnapshot ResponseStyle = %q, want %q", slow.ResponseStyle, profiles.StylePlain)
+	}
+	if slow.ResponseStyleSource != "profile:default" {
+		t.Fatalf("CollectSlowSnapshot ResponseStyleSource = %q, want %q", slow.ResponseStyleSource, "profile:default")
+	}
+	if slow.ResponseStyleProfile != "default" {
+		t.Fatalf("CollectSlowSnapshot ResponseStyleProfile = %q, want %q", slow.ResponseStyleProfile, "default")
+	}
+
+	// 3) RunStatuslineCLI preserves plain fallback in both JSON and rendered text.
+	var buf bytes.Buffer
+	if err := RunStatuslineCLI([]string{"--cwd", repo, "--lang", "en", "--json", "--no-color"}, strings.NewReader("{}"), &buf); err != nil {
+		t.Fatalf("RunStatuslineCLI --json failed: %v", err)
+	}
+	var data StatuslineData
+	if err := json.Unmarshal(buf.Bytes(), &data); err != nil {
+		t.Fatalf("invalid statusline json %q: %v", buf.String(), err)
+	}
+	if data.ResponseStyle != profiles.StylePlain {
+		t.Fatalf("statusline ResponseStyle = %q, want %q", data.ResponseStyle, profiles.StylePlain)
+	}
+	if !strings.Contains(data.Rendered, "full-delegation · plain") {
+		t.Fatalf("statusline rendered missing 'full-delegation · plain': %q", data.Rendered)
+	}
+
+	// 4) Pressing t/T must fail closed: refresh=false, no mutation to profiles.json or response-style.json.
+	view := ViewState{RepoRoot: repo}
+	for _, key := range []string{"t", "T"} {
+		quit, refresh, toggled := applyWatchKeyWithStyle(&view, key, 0)
+		if quit || refresh || toggled != nil {
+			t.Fatalf("key %q on corrupt override: got quit=%v refresh=%v toggled=%v, want false/false/nil", key, quit, refresh, toggled)
+		}
+		if q, r := applyWatchKey(&view, key, 0); q || r {
+			t.Fatalf("applyWatchKey(%q) on corrupt override: got quit=%v refresh=%v, want false/false", key, q, r)
+		}
+	}
+
+	profilesAfter, err := os.ReadFile(profilesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(profilesBefore, profilesAfter) {
+		t.Fatalf("profiles.json was mutated on corrupt override:\nbefore: %s\nafter:  %s", profilesBefore, profilesAfter)
+	}
+	overrideAfter, err := os.ReadFile(overridePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(corruptData, overrideAfter) {
+		t.Fatalf("response-style.json was mutated on corrupt override: got %q, want %q", overrideAfter, corruptData)
+	}
+}
+
+func TestToggleResponseStyleNonDefaultActiveProfilePreservesMode(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	repo := initTestGitRepoForStyle(t)
+
+	pf := profiles.DefaultProfiles()
+	pf.Profiles["work"] = map[string]profiles.RoleRouting{
+		"gentle-ai-worker": {Model: "gemini-4-neon-high", Effort: "high"},
+	}
+	pf.Workflow["default"] = profiles.ProfileWorkflow{
+		OrchestratorMode: profiles.ModeOrganic,
+		ResponseStyle:    profiles.StyleNormal,
+	}
+	pf.Workflow["work"] = profiles.ProfileWorkflow{
+		OrchestratorMode: profiles.ModeFullDelegation,
+		ResponseStyle:    profiles.StyleNormal,
+	}
+	pf.Active = "work"
+	if err := profiles.SaveProfiles(pf); err != nil {
+		t.Fatal(err)
+	}
+
+	view := ViewState{RepoRoot: repo}
+
+	quit, refresh, toggled := applyWatchKeyWithStyle(&view, "t", 0)
+	if quit || !refresh || toggled == nil {
+		t.Fatalf("expected 't' to succeed: quit=%v refresh=%v toggled=%v", quit, refresh, toggled)
+	}
+	if toggled.Style != profiles.StylePlain || toggled.Source != "profile:work" || toggled.Profile != "work" {
+		t.Fatalf("toggled = %+v, want plain from profile:work", *toggled)
+	}
+
+	pfAfter, _, err := profiles.LoadProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pfAfter.Workflow["work"].ResponseStyle != profiles.StylePlain {
+		t.Fatalf("work ResponseStyle = %q, want %q", pfAfter.Workflow["work"].ResponseStyle, profiles.StylePlain)
+	}
+	if pfAfter.Workflow["work"].OrchestratorMode != profiles.ModeFullDelegation {
+		t.Fatalf("work OrchestratorMode = %q, want %q", pfAfter.Workflow["work"].OrchestratorMode, profiles.ModeFullDelegation)
+	}
+	if pfAfter.Workflow["default"].ResponseStyle != profiles.StyleNormal {
+		t.Fatalf("default ResponseStyle mutated to %q, want %q", pfAfter.Workflow["default"].ResponseStyle, profiles.StyleNormal)
+	}
+
+	// Toggle back plain -> normal on non-default active profile.
+	quit, refresh, toggled = applyWatchKeyWithStyle(&view, "T", 0)
+	if quit || !refresh || toggled == nil {
+		t.Fatalf("expected 'T' to succeed: quit=%v refresh=%v toggled=%v", quit, refresh, toggled)
+	}
+	if toggled.Style != profiles.StyleNormal || toggled.Source != "profile:work" || toggled.Profile != "work" {
+		t.Fatalf("second toggled = %+v, want normal from profile:work", *toggled)
+	}
+	if mode := profiles.ResolveEffectiveMode(repo); mode.Mode != profiles.ModeFullDelegation {
+		t.Fatalf("work OrchestratorMode after second toggle = %+v, want %q", mode, profiles.ModeFullDelegation)
+	}
+}
+
+func TestMergeSlowProbeResultPreservesToggledStyleAcrossStaleProbe(t *testing.T) {
+	dst := SlowSnapshot{
+		Mode:                 profiles.ModeOrganic,
+		ResponseStyle:        profiles.StylePlain,
+		ResponseStyleSource:  "profile:work",
+		ResponseStyleProfile: "work",
+		Git:                  GitSummary{RepoName: "old"},
+	}
+
+	// Stale probe started at gen 0 before a toggle bumped gen to 1.
+	staleProbe := SlowSnapshot{
+		Mode:                 profiles.ModeFullDelegation,
+		ResponseStyle:        profiles.StyleNormal,
+		ResponseStyleSource:  "default",
+		ResponseStyleProfile: "default",
+		Git:                  GitSummary{RepoName: "fresh"},
+	}
+	mergeSlowProbeResult(&dst, staleProbe, 1, 0)
+	if dst.ResponseStyle != profiles.StylePlain || dst.ResponseStyleSource != "profile:work" || dst.ResponseStyleProfile != "work" {
+		t.Fatalf("stale probe overwrote toggled style: %+v", dst)
+	}
+	if dst.Git.RepoName != "fresh" || dst.Mode != profiles.ModeFullDelegation {
+		t.Fatalf("stale probe should still refresh non-style fields: %+v", dst)
+	}
+
+	// Fresh probe started at gen 1 updates everything including style.
+	freshProbe := SlowSnapshot{
+		Mode:                 profiles.ModeFullDelegation,
+		ResponseStyle:        profiles.StyleNormal,
+		ResponseStyleSource:  "repo",
+		ResponseStyleProfile: "work",
+		Git:                  GitSummary{RepoName: "newest"},
+	}
+	mergeSlowProbeResult(&dst, freshProbe, 1, 1)
+	if dst.ResponseStyle != profiles.StyleNormal || dst.ResponseStyleSource != "repo" || dst.ResponseStyleProfile != "work" {
+		t.Fatalf("fresh probe did not update style: %+v", dst)
+	}
+	if dst.Git.RepoName != "newest" {
+		t.Fatalf("fresh probe did not update git summary: %+v", dst)
+	}
+}

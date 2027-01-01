@@ -286,7 +286,10 @@ func runWatch(cwd string, widthOverride int, initialLang string, initialOpts Col
 	repoRoot := resolveRepoRoot(ctx, cwd)
 	view.RepoRoot = repoRoot
 
-	var slowMu sync.RWMutex
+	var (
+		slowMu         sync.RWMutex
+		styleToggleGen uint64
+	)
 	slowSnap := SlowSnapshot{
 		Mode:                "organic",
 		ResponseStyle:       profiles.StyleNormal,
@@ -325,9 +328,12 @@ func runWatch(cwd string, widthOverride int, initialLang string, initialOpts Col
 					break
 				}
 				now := time.Now().UTC()
+				slowMu.RLock()
+				probeGen := styleToggleGen
+				slowMu.RUnlock()
 				res := CollectSlowSnapshot(ctx, repoRoot, now)
 				slowMu.Lock()
-				slowSnap = res
+				mergeSlowProbeResult(&slowSnap, res, styleToggleGen, probeGen)
 				slowMu.Unlock()
 				notifyRender()
 			}
@@ -402,8 +408,8 @@ func runWatch(cwd string, widthOverride int, initialLang string, initialOpts Col
 		slowMu.RUnlock()
 
 		snap := &Snapshot{
-			CollectedAt:       now,
-			RepoRoot:          repoRoot,
+			CollectedAt:          now,
+			RepoRoot:             repoRoot,
 			Mode:                 slow.Mode,
 			Profile:              slow.Profile,
 			ProfileSource:        slow.ProfileSource,
@@ -411,17 +417,17 @@ func runWatch(cwd string, widthOverride int, initialLang string, initialOpts Col
 			ResponseStyleSource:  slow.ResponseStyleSource,
 			ResponseStyleProfile: slow.ResponseStyleProfile,
 			Lang:                 view.Lang,
-			Git:               slow.Git,
-			RDDMode:           slow.RDDMode,
-			RDDBackend:        slow.RDDBackend,
-			RDDBackendVersion: slow.RDDBackendVersion,
-			RDDStatus:         slow.RDDStatus,
-			RDDLineage:        slow.RDDLineage,
-			RDDReviewDue:      slow.RDDReviewDue,
-			RDDTier:           slow.RDDTier,
-			EngramOK:          slow.EngramOK,
-			EngramVersion:     slow.EngramVersion,
-			EngramMode:        slow.EngramMode,
+			Git:                  slow.Git,
+			RDDMode:              slow.RDDMode,
+			RDDBackend:           slow.RDDBackend,
+			RDDBackendVersion:    slow.RDDBackendVersion,
+			RDDStatus:            slow.RDDStatus,
+			RDDLineage:           slow.RDDLineage,
+			RDDReviewDue:         slow.RDDReviewDue,
+			RDDTier:              slow.RDDTier,
+			EngramOK:             slow.EngramOK,
+			EngramVersion:        slow.EngramVersion,
+			EngramMode:           slow.EngramMode,
 		}
 		MergeFastState(ctx, snap, repoRoot, CollectOptions{
 			CacheOnlyQuota: true,
@@ -475,29 +481,20 @@ func runWatch(cwd string, widthOverride int, initialLang string, initialOpts Col
 			renderNow()
 
 		case k := <-keyCh:
-			quit, refresh := applyWatchKey(&view, k, lastMaxScroll)
+			quit, refresh, toggledStyle := applyWatchKeyWithStyle(&view, k, lastMaxScroll)
 			if quit {
 				cancel()
 				restore()
 				return nil
 			}
 			if refresh {
-				if k == "t" || k == "T" {
-					if eff, err := profiles.ResolveEffectiveStyle(repoRoot); err == nil {
-						slowMu.Lock()
-						if eff.Style != "" {
-							slowSnap.ResponseStyle = eff.Style
-						} else {
-							slowSnap.ResponseStyle = profiles.StyleNormal
-						}
-						if eff.Source != "" {
-							slowSnap.ResponseStyleSource = eff.Source
-						} else {
-							slowSnap.ResponseStyleSource = "default"
-						}
-						slowSnap.ResponseStyleProfile = eff.Profile
-						slowMu.Unlock()
-					}
+				if toggledStyle != nil {
+					slowMu.Lock()
+					styleToggleGen++
+					slowSnap.ResponseStyle = toggledStyle.Style
+					slowSnap.ResponseStyleSource = toggledStyle.Source
+					slowSnap.ResponseStyleProfile = toggledStyle.Profile
+					slowMu.Unlock()
 				}
 				slowTrigger.Signal(false)
 				if k == "r" || k == "R" {
@@ -578,12 +575,26 @@ func frameDigest(frame string) uint64 {
 	return h.Sum64()
 }
 
+func mergeSlowProbeResult(dst *SlowSnapshot, res SlowSnapshot, curGen, probeGen uint64) {
+	if curGen != probeGen {
+		res.ResponseStyle = dst.ResponseStyle
+		res.ResponseStyleSource = dst.ResponseStyleSource
+		res.ResponseStyleProfile = dst.ResponseStyleProfile
+	}
+	*dst = res
+}
+
 func applyWatchKey(view *ViewState, key string, maxScroll int) (quit bool, refresh bool) {
+	quit, refresh, _ = applyWatchKeyWithStyle(view, key, maxScroll)
+	return quit, refresh
+}
+
+func applyWatchKeyWithStyle(view *ViewState, key string, maxScroll int) (quit bool, refresh bool, toggledStyle *profiles.ResolvedStyle) {
 	switch key {
 	case "q", "Q", "ctrl+c":
-		return true, false
+		return true, false, nil
 	case "r", "R":
-		return false, true
+		return false, true, nil
 	case "v", "V":
 		if strings.EqualFold(strings.TrimSpace(view.ViewMode), ViewProject) {
 			view.ViewMode = ViewSession
@@ -592,18 +603,21 @@ func applyWatchKey(view *ViewState, key string, maxScroll int) (quit bool, refre
 			view.ViewMode = ViewProject
 		}
 		view.ScrollOffset = 0
-		return false, true
+		return false, true, nil
 	case "s", "S":
 		cycleWatchSession(view)
 		view.ScrollOffset = 0
-		return false, true
+		return false, true, nil
 	case "l", "L":
 		view.Lang = ToggleLang(view.Lang)
 		_ = telemetry.SaveUILang(view.Lang)
-		return false, false
+		return false, false, nil
 	case "t", "T":
-		toggleResponseStyle(view.RepoRoot)
-		return false, true
+		updated, ok := toggleResponseStyle(view.RepoRoot)
+		if !ok {
+			return false, false, nil
+		}
+		return false, true, &updated
 	case "1", "2", "3", "4", "5", "6":
 		idx := int(key[0] - '1')
 		view.Folded[idx] = !view.Folded[idx]
@@ -621,36 +635,32 @@ func applyWatchKey(view *ViewState, key string, maxScroll int) (quit bool, refre
 	case "G":
 		view.ScrollOffset = maxScroll
 	}
-	return false, false
+	return false, false, nil
 }
 
-func toggleResponseStyle(repoRoot string) string {
-	resolved, err := profiles.ResolveEffectiveStyle(repoRoot)
-	cur := profiles.StyleNormal
-	source := "default"
-	profileName := ""
-	if err == nil {
-		if resolved.Style != "" {
-			cur = resolved.Style
-		}
-		source = resolved.Source
-		profileName = resolved.Profile
+func toggleResponseStyle(repoRoot string) (profiles.ResolvedStyle, bool) {
+	resolved, err := resolveNormalizedResponseStyle(repoRoot)
+	if err != nil {
+		return resolved, false
 	}
 
 	next := profiles.StylePlain
-	if cur == profiles.StylePlain {
+	if resolved.Style == profiles.StylePlain {
 		next = profiles.StyleNormal
 	}
 
-	if source == "repo" {
-		if strings.TrimSpace(repoRoot) != "" {
-			if err := profiles.SetRepoStyle(repoRoot, next); err == nil {
-				return next
-			}
+	if resolved.Source == "repo" {
+		if strings.TrimSpace(repoRoot) == "" {
+			return resolved, false
 		}
-		return cur
+		if err := profiles.SetRepoStyle(repoRoot, next); err != nil {
+			return resolved, false
+		}
+		resolved.Style = next
+		return resolved, true
 	}
 
+	profileName := resolved.Profile
 	if profileName == "" {
 		if pName, _, _, pErr := profiles.ResolveEffectiveProfile(repoRoot); pErr == nil && pName != "" {
 			profileName = pName
@@ -660,10 +670,13 @@ func toggleResponseStyle(repoRoot string) string {
 			profileName = "default"
 		}
 	}
-	if err := profiles.SetProfileStyle(profileName, next); err == nil {
-		return next
+	if err := profiles.SetProfileStyle(profileName, next); err != nil {
+		return resolved, false
 	}
-	return cur
+	resolved.Style = next
+	resolved.Source = "profile:" + profileName
+	resolved.Profile = profileName
+	return resolved, true
 }
 
 func cycleWatchSession(view *ViewState) {

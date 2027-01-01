@@ -98,8 +98,8 @@ type CollectOptions struct {
 
 // Snapshot holds all aggregated state rendered by the sidebar.
 type Snapshot struct {
-	CollectedAt       time.Time                  `json:"collected_at"`
-	RepoRoot          string                     `json:"repo_root"`
+	CollectedAt          time.Time                  `json:"collected_at"`
+	RepoRoot             string                     `json:"repo_root"`
 	Mode                 string                     `json:"mode"`
 	Profile              string                     `json:"profile"`
 	ProfileSource        string                     `json:"profile_source"`
@@ -107,32 +107,32 @@ type Snapshot struct {
 	ResponseStyleSource  string                     `json:"response_style_source,omitempty"`
 	ResponseStyleProfile string                     `json:"response_style_profile,omitempty"`
 	Lang                 string                     `json:"lang,omitempty"`
-	ViewMode          string                     `json:"view_mode"`
-	ScopeID           string                     `json:"scope_id,omitempty"`
-	SessionID         string                     `json:"session_id,omitempty"`
-	SessionCount      int                        `json:"session_count,omitempty"`
-	Sessions          []telemetry.SessionSummary `json:"sessions,omitempty"`
-	Git               GitSummary                 `json:"git"`
-	Live              *telemetry.RepoLiveState   `json:"live"`
-	ModelCostUSD      map[string]float64       `json:"model_cost_usd,omitempty"`
-	TotalCostUSD      *float64                 `json:"total_cost_usd,omitempty"`
-	Quota             *telemetry.QuotaSnapshot `json:"quota,omitempty"`
-	Tasks             *FeatureTasks            `json:"tasks,omitempty"`
-	RDDMode           string                   `json:"rdd_mode"`
-	RDDBackend        string                   `json:"rdd_backend"`
-	RDDBackendVersion string                   `json:"rdd_backend_version,omitempty"`
-	RDDStatus         string                   `json:"rdd_status"`
-	RDDLineage        string                   `json:"rdd_lineage,omitempty"`
-	RDDReviewDue      bool                     `json:"rdd_review_due"`
-	RDDTier           string                   `json:"rdd_tier,omitempty"`
-	EngramOK          bool                     `json:"engram_ok"`
-	EngramVersion     string                   `json:"engram_version,omitempty"`
-	EngramMode        string                   `json:"engram_mode,omitempty"` // "", EngramModeHTTP ("http"), or EngramModeMCP ("mcp")
+	ViewMode             string                     `json:"view_mode"`
+	ScopeID              string                     `json:"scope_id,omitempty"`
+	SessionID            string                     `json:"session_id,omitempty"`
+	SessionCount         int                        `json:"session_count,omitempty"`
+	Sessions             []telemetry.SessionSummary `json:"sessions,omitempty"`
+	Git                  GitSummary                 `json:"git"`
+	Live                 *telemetry.RepoLiveState   `json:"live"`
+	ModelCostUSD         map[string]float64         `json:"model_cost_usd,omitempty"`
+	TotalCostUSD         *float64                   `json:"total_cost_usd,omitempty"`
+	Quota                *telemetry.QuotaSnapshot   `json:"quota,omitempty"`
+	Tasks                *FeatureTasks              `json:"tasks,omitempty"`
+	RDDMode              string                     `json:"rdd_mode"`
+	RDDBackend           string                     `json:"rdd_backend"`
+	RDDBackendVersion    string                     `json:"rdd_backend_version,omitempty"`
+	RDDStatus            string                     `json:"rdd_status"`
+	RDDLineage           string                     `json:"rdd_lineage,omitempty"`
+	RDDReviewDue         bool                       `json:"rdd_review_due"`
+	RDDTier              string                     `json:"rdd_tier,omitempty"`
+	EngramOK             bool                       `json:"engram_ok"`
+	EngramVersion        string                     `json:"engram_version,omitempty"`
+	EngramMode           string                     `json:"engram_mode,omitempty"` // "", EngramModeHTTP ("http"), or EngramModeMCP ("mcp")
 }
 
 // SlowSnapshot holds the slower repository/process probes that can be cached briefly across 1s ticks.
 type SlowSnapshot struct {
-	CollectedAt       time.Time
+	CollectedAt          time.Time
 	Mode                 string
 	Profile              string
 	ProfileSource        string
@@ -140,16 +140,30 @@ type SlowSnapshot struct {
 	ResponseStyleSource  string
 	ResponseStyleProfile string
 	Git                  GitSummary
-	RDDMode           string
-	RDDBackend        string
-	RDDBackendVersion string
-	RDDStatus         string
-	RDDLineage        string
-	RDDReviewDue      bool
-	RDDTier           string
-	EngramOK          bool
-	EngramVersion     string
-	EngramMode        string // "", EngramModeHTTP ("http"), or EngramModeMCP ("mcp")
+	RDDMode              string
+	RDDBackend           string
+	RDDBackendVersion    string
+	RDDStatus            string
+	RDDLineage           string
+	RDDReviewDue         bool
+	RDDTier              string
+	EngramOK             bool
+	EngramVersion        string
+	EngramMode           string // "", EngramModeHTTP ("http"), or EngramModeMCP ("mcp")
+}
+
+// resolveNormalizedResponseStyle resolves the effective response style while
+// preserving any non-empty fallback returned by profiles.ResolveEffectiveStyle
+// even when an error occurs (e.g. corrupt repo override file).
+func resolveNormalizedResponseStyle(repoRoot string) (profiles.ResolvedStyle, error) {
+	eff, err := profiles.ResolveEffectiveStyle(repoRoot)
+	if strings.TrimSpace(eff.Style) == "" {
+		eff.Style = profiles.StyleNormal
+	}
+	if strings.TrimSpace(eff.Source) == "" {
+		eff.Source = "default"
+	}
+	return eff, err
 }
 
 // CollectSnapshot gathers live telemetry, quota, feature tasks, git summary, RDD, and Engram health.
@@ -166,8 +180,8 @@ func CollectSnapshot(ctx context.Context, cwd string, opts CollectOptions) *Snap
 	slow := CollectSlowSnapshot(ctx, root, now)
 
 	snap := &Snapshot{
-		CollectedAt:       now,
-		RepoRoot:          root,
+		CollectedAt:          now,
+		RepoRoot:             root,
 		Mode:                 slow.Mode,
 		Profile:              slow.Profile,
 		ProfileSource:        slow.ProfileSource,
@@ -175,16 +189,16 @@ func CollectSnapshot(ctx context.Context, cwd string, opts CollectOptions) *Snap
 		ResponseStyleSource:  slow.ResponseStyleSource,
 		ResponseStyleProfile: slow.ResponseStyleProfile,
 		Git:                  slow.Git,
-		RDDMode:           slow.RDDMode,
-		RDDBackend:        slow.RDDBackend,
-		RDDBackendVersion: slow.RDDBackendVersion,
-		RDDStatus:         slow.RDDStatus,
-		RDDLineage:        slow.RDDLineage,
-		RDDReviewDue:      slow.RDDReviewDue,
-		RDDTier:           slow.RDDTier,
-		EngramOK:          slow.EngramOK,
-		EngramVersion:     slow.EngramVersion,
-		EngramMode:        slow.EngramMode,
+		RDDMode:              slow.RDDMode,
+		RDDBackend:           slow.RDDBackend,
+		RDDBackendVersion:    slow.RDDBackendVersion,
+		RDDStatus:            slow.RDDStatus,
+		RDDLineage:           slow.RDDLineage,
+		RDDReviewDue:         slow.RDDReviewDue,
+		RDDTier:              slow.RDDTier,
+		EngramOK:             slow.EngramOK,
+		EngramVersion:        slow.EngramVersion,
+		EngramMode:           slow.EngramMode,
 	}
 
 	MergeFastState(ctx, snap, root, opts, now)
@@ -201,8 +215,8 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 	}
 
 	var (
-		gitSum     GitSummary
-		rddSum     rddStatusSummary
+		gitSum        GitSummary
+		rddSum        rddStatusSummary
 		mode          string
 		profile       string
 		profSource    string
@@ -210,9 +224,9 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 		respStyleSrc  string
 		respStyleProf string
 		engOK         bool
-		engVer     string
-		engMode    string
-		wg         sync.WaitGroup
+		engVer        string
+		engMode       string
+		wg            sync.WaitGroup
 	)
 
 	wg.Add(3)
@@ -235,19 +249,11 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 				profSource = pSrc
 			}
 		}
-		if effStyle, err := profiles.ResolveEffectiveStyle(repoRoot); err == nil {
-			respStyle = effStyle.Style
-			if respStyle == "" {
-				respStyle = profiles.StyleNormal
-			}
-			respStyleSrc = effStyle.Source
-			if respStyleSrc == "" {
-				respStyleSrc = "default"
-			}
-			respStyleProf = effStyle.Profile
-		} else {
-			respStyle = profiles.StyleNormal
-			respStyleSrc = "default"
+		effStyle, _ := resolveNormalizedResponseStyle(repoRoot)
+		respStyle = effStyle.Style
+		respStyleSrc = effStyle.Source
+		respStyleProf = effStyle.Profile
+		if respStyleProf == "" {
 			respStyleProf = profile
 		}
 	}()
@@ -258,7 +264,7 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 	wg.Wait()
 
 	return SlowSnapshot{
-		CollectedAt:       now,
+		CollectedAt:          now,
 		Mode:                 mode,
 		Profile:              profile,
 		ProfileSource:        profSource,
@@ -266,16 +272,16 @@ func CollectSlowSnapshot(ctx context.Context, repoRoot string, now time.Time) Sl
 		ResponseStyleSource:  respStyleSrc,
 		ResponseStyleProfile: respStyleProf,
 		Git:                  gitSum,
-		RDDMode:           rddSum.Mode,
-		RDDBackend:        rddSum.Backend,
-		RDDBackendVersion: rddSum.BackendVersion,
-		RDDStatus:         rddSum.Status,
-		RDDLineage:        rddSum.Lineage,
-		RDDReviewDue:      rddSum.ReviewDue,
-		RDDTier:           rddSum.Tier,
-		EngramOK:          engOK,
-		EngramVersion:     engVer,
-		EngramMode:        engMode,
+		RDDMode:              rddSum.Mode,
+		RDDBackend:           rddSum.Backend,
+		RDDBackendVersion:    rddSum.BackendVersion,
+		RDDStatus:            rddSum.Status,
+		RDDLineage:           rddSum.Lineage,
+		RDDReviewDue:         rddSum.ReviewDue,
+		RDDTier:              rddSum.Tier,
+		EngramOK:             engOK,
+		EngramVersion:        engVer,
+		EngramMode:           engMode,
 	}
 }
 

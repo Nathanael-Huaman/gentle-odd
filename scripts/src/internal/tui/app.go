@@ -55,17 +55,17 @@ var effortOrder = []string{"", "low", "medium", "high", "xhigh", "max"}
 
 // App holds the complete pure interactive state for `gentle-odd`.
 type App struct {
-	Cwd           string
-	Width         int
-	Height        int
-	IsGitRepo     bool
-	Tab           int
-	Cursor        [3]int
-	Overlay       Overlay
-	Profiles      *profiles.ProfilesFile
-	ProfileNames  []string
-	ActiveProfile string
-	ProfileSource string
+	Cwd            string
+	Width          int
+	Height         int
+	IsGitRepo      bool
+	Tab            int
+	Cursor         [3]int
+	Overlay        Overlay
+	Profiles       *profiles.ProfilesFile
+	ProfileNames   []string
+	ActiveProfile  string
+	ProfileSource  string
 	RepoPinned     string
 	RepoMode       string
 	EffectiveMode  profiles.ResolvedMode
@@ -73,16 +73,16 @@ type App struct {
 	RepoStyleSet   bool
 	EffectiveStyle profiles.ResolvedStyle
 	RDDState       rdd.RDDModeState
-	EngramStatus  string
-	Models        []string
-	ModelsLive    bool
-	Assessment    *rdd.Assessment
-	AssessErr     string
-	ActiveTasks   []string
-	CommitSlice   string
-	StatusToast   string
-	ToastIsError  bool
-	Quit          bool
+	EngramStatus   string
+	Models         []string
+	ModelsLive     bool
+	Assessment     *rdd.Assessment
+	AssessErr      string
+	ActiveTasks    []string
+	CommitSlice    string
+	StatusToast    string
+	ToastIsError   bool
+	Quit           bool
 
 	// Overlay state
 	PickerCursor     int
@@ -153,18 +153,23 @@ func (a *App) Refresh() {
 	a.RepoPinned = profiles.ReadRepoPin(a.Cwd)
 	a.RepoMode = profiles.ReadRepoMode(a.Cwd)
 	a.EffectiveMode = profiles.ResolveEffectiveMode(a.Cwd)
-	if repoStyle, repoStyleSet, repoStyleErr := profiles.ReadRepoStyle(a.Cwd); repoStyleErr != nil {
+	var repoStyleErr error
+	if repoStyle, repoStyleSet, err := profiles.ReadRepoStyle(a.Cwd); err != nil {
+		repoStyleErr = err
 		a.RepoStyle = ""
 		a.RepoStyleSet = false
 	} else {
 		a.RepoStyle = repoStyle
 		a.RepoStyleSet = repoStyleSet
 	}
-	effStyle, styleErr := profiles.ResolveEffectiveStyle(a.Cwd)
-	if styleErr != nil && effStyle.Style == "" {
+	effStyle, _ := profiles.ResolveEffectiveStyle(a.Cwd)
+	if effStyle.Style == "" {
 		effStyle = profiles.ResolvedStyle{Style: profiles.StyleNormal, Source: "default", Profile: a.ActiveProfile}
 	}
 	a.EffectiveStyle = effStyle
+	if repoStyleErr != nil && !a.ToastIsError {
+		a.setToast(fmt.Sprintf("Warning: ignoring repo response-style override (%v)", repoStyleErr), false)
+	}
 	a.RDDState = rdd.ResolveMode(a.Cwd)
 	a.EngramStatus = pingEngram()
 	a.ActiveTasks = scanODDTasks(a.Cwd)
@@ -496,31 +501,25 @@ func (a *App) handleModesKey(k Key) {
 		a.Refresh()
 
 	case 3: // Response Style (Profile)
-		if a.Profiles.Workflow == nil {
-			a.Profiles.Workflow = map[string]profiles.ProfileWorkflow{}
-		}
 		cur := profiles.EffectiveProfileStyle(*a.Profiles, a.ActiveProfile)
 		next := profiles.StylePlain
 		if cur == profiles.StylePlain {
 			next = profiles.StyleNormal
 		}
-		wf := a.Profiles.Workflow[a.ActiveProfile]
-		wf.ResponseStyle = next
-		a.Profiles.Workflow[a.ActiveProfile] = wf
-		if err := profiles.SaveProfiles(a.Profiles); err != nil {
+		if err := profiles.SetProfileStyle(a.ActiveProfile, next); err != nil {
 			a.Refresh()
 			a.setToast(err.Error(), true)
 			return
 		}
-		a.setToast(fmt.Sprintf("Profile %q style -> %s", a.ActiveProfile, next), false)
 		a.Refresh()
+		a.setToast(fmt.Sprintf("Profile %q style -> %s", a.ActiveProfile, next), false)
 
 	case 4: // Response Style (This Repo)
 		if !a.IsGitRepo {
 			a.setToast("Repo override requires a git repository", true)
 			return
 		}
-		opts := []string{"", profiles.StylePlain, profiles.StyleNormal}
+		opts := []string{"", profiles.StyleNormal, profiles.StylePlain}
 		cur := ""
 		if a.RepoStyleSet {
 			cur = a.RepoStyle
@@ -672,15 +671,19 @@ func (a *App) handleOverlayKey(k Key) {
 			if a.Profiles.Workflow == nil {
 				a.Profiles.Workflow = map[string]profiles.ProfileWorkflow{}
 			}
+			mode := a.NewProfileMode
+			if mode != profiles.ModeOrganic && mode != profiles.ModeFullDelegation {
+				mode = profiles.ModeOrganic
+			}
 			wf := a.Profiles.Workflow[a.ActiveProfile]
-			wf.OrchestratorMode = a.NewProfileMode
+			wf.OrchestratorMode = mode
 			a.Profiles.Workflow[name] = wf
 			a.Profiles.Active = name
 			if err := profiles.SaveProfiles(a.Profiles); err != nil {
 				a.Refresh()
 				a.setToast(err.Error(), true)
 			} else {
-				a.setToast(fmt.Sprintf("Created & activated %q (%s)", name, a.NewProfileMode), false)
+				a.setToast(fmt.Sprintf("Created & activated %q (%s)", name, mode), false)
 				a.Refresh()
 			}
 			a.Overlay = OverlayNone

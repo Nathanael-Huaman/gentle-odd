@@ -239,7 +239,7 @@ func (a *App) renderModesTab(b *strings.Builder, w int) {
 		},
 		{
 			"This Repo Style",
-			pill("inherit", !a.RepoStyleSet) + " " + pill("plain", a.RepoStyleSet && a.RepoStyle == profiles.StylePlain) + " " + pill("normal", a.RepoStyleSet && a.RepoStyle == profiles.StyleNormal),
+			pill("inherit", !a.RepoStyleSet) + " " + pill("normal", a.RepoStyleSet && a.RepoStyle == profiles.StyleNormal) + " " + pill("plain", a.RepoStyleSet && a.RepoStyle == profiles.StylePlain),
 			"Override response style for THIS repository only without changing your global profile.",
 		},
 		{

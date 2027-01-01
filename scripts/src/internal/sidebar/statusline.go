@@ -70,14 +70,14 @@ type StatuslineData struct {
 	Mode          string `json:"mode"`
 	ResponseStyle string `json:"response_style,omitempty"`
 	Lang          string `json:"lang,omitempty"`
-	Model      string `json:"model,omitempty"`
-	ShortModel string `json:"short_model,omitempty"`
-	ContextPct int    `json:"context_pct"`
-	ContextBar string `json:"context_bar,omitempty"`
-	Branch     string `json:"branch,omitempty"`
-	RDDStatus  string `json:"rdd_status,omitempty"`
-	RDDLabel   string `json:"rdd_label,omitempty"`
-	Rendered   string `json:"rendered"`
+	Model         string `json:"model,omitempty"`
+	ShortModel    string `json:"short_model,omitempty"`
+	ContextPct    int    `json:"context_pct"`
+	ContextBar    string `json:"context_bar,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	RDDStatus     string `json:"rdd_status,omitempty"`
+	RDDLabel      string `json:"rdd_label,omitempty"`
+	Rendered      string `json:"rendered"`
 }
 
 type statuslineInput struct {
@@ -187,10 +187,8 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 		mode = "organic"
 	}
 
-	responseStyle := profiles.StyleNormal
-	if effStyle, err := profiles.ResolveEffectiveStyle(repoRoot); err == nil && effStyle.Style != "" {
-		responseStyle = effStyle.Style
-	}
+	effStyle, _ := resolveNormalizedResponseStyle(repoRoot)
+	responseStyle := effStyle.Style
 
 	rddStatus := resolveFastRDDStatus(repoRoot)
 
@@ -199,12 +197,12 @@ func RunStatuslineCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 		Mode:          mode,
 		ResponseStyle: responseStyle,
 		Lang:          lang,
-		Model:      parsed.Model,
-		ShortModel: ShortModelName(parsed.Model),
-		ContextPct: parsed.ContextPct,
-		Branch:     branch,
-		RDDStatus:  rddStatus,
-		RDDLabel:   formatStatuslineRDDBadgeLabel(rddStatus, lang),
+		Model:         parsed.Model,
+		ShortModel:    ShortModelName(parsed.Model),
+		ContextPct:    parsed.ContextPct,
+		Branch:        branch,
+		RDDStatus:     rddStatus,
+		RDDLabel:      formatStatuslineRDDBadgeLabel(rddStatus, lang),
 	}
 	if data.ContextPct >= 0 {
 		data.ContextBar = RenderHBar(float64(data.ContextPct), 10, false, "ctx")
@@ -473,7 +471,7 @@ func renderStatusline(data StatuslineData, color bool) string {
 
 func renderStatuslineForLang(data StatuslineData, color bool, lang string) string {
 	sep := cliout.Style(" · ", cliout.Dim, color)
-	parts := make([]string, 0, 6)
+	parts := make([]string, 0, 7)
 	parts = append(parts, cliout.Style("✿ Gentle ODD", cliout.Pink+cliout.Bold, color))
 
 	if mode := sanitizeSingleLine(strings.TrimSpace(data.Mode)); mode != "" {

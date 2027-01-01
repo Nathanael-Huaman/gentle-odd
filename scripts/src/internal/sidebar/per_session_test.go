@@ -647,7 +647,7 @@ func TestRenderWidthsAndHeaderSanitization(t *testing.T) {
 			}
 			plain := cliout.StripANSI(out)
 			switch {
-			case width >= 54:
+			case width >= 63:
 				if !strings.Contains(plain, "v view · s chat · l lang · t") {
 					t.Fatalf("footer missing 'v view · s chat · l lang · t' at width=%d:\n%s", width, plain)
 				}
