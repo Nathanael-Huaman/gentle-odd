@@ -2845,3 +2845,66 @@ func TestCollectSlowSnapshotConcurrentProbes(t *testing.T) {
 		t.Fatalf("CollectSlowSnapshot probes ran sequentially (elapsed=%v), expected concurrent execution", elapsed)
 	}
 }
+
+func TestDefaultIsGitAncestor(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Tester")
+
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.txt")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.txt")
+	runGit("commit", "-m", "child")
+	childSHA := runGit("rev-parse", "HEAD")
+
+	// Create a diverged branch from baseSHA so divergedSHA is not an ancestor of childSHA.
+	runGit("checkout", "-b", "diverged", baseSHA)
+	if err := os.WriteFile(filepath.Join(repo, "b.txt"), []byte("div\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "b.txt")
+	runGit("commit", "-m", "diverged")
+	divergedSHA := runGit("rev-parse", "HEAD")
+
+	cases := []struct {
+		name     string
+		ancestor string
+		head     string
+		want     bool
+	}{
+		{name: "strict_ancestor", ancestor: baseSHA, head: childSHA, want: true},
+		{name: "diverged_commit", ancestor: divergedSHA, head: childSHA, want: false},
+		{name: "option_injection_ancestor", ancestor: "--help", head: childSHA, want: false},
+		{name: "option_injection_head", ancestor: baseSHA, head: "--help", want: false},
+		{name: "empty_ancestor", ancestor: "", head: childSHA, want: false},
+		{name: "empty_head", ancestor: baseSHA, head: "", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := defaultIsGitAncestor(repo, tc.ancestor, tc.head); got != tc.want {
+				t.Fatalf("defaultIsGitAncestor(%q, %q) = %v, want %v", tc.ancestor, tc.head, got, tc.want)
+			}
+		})
+	}
+}

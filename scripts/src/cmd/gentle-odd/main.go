@@ -88,9 +88,10 @@ func printUsage() {
 Usage:
   gentle-odd [ui|tui] [--cwd <dir>] [--snapshot]
   gentle-odd start [--cwd <dir>] [--width <38-64>] [--ratio <20-50>] [--keep-sidebar] [--no-sidebar] [--print-only] [--no-color] [-- <agy args...>]
-  gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--view <session|project>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]
+  gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--view <session|project>] [--lang <en|es>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]
+  gentle-odd sidebar lang [status|set <en|es>] [--json]
   gentle-odd split [--cwd <dir>] [--width <38-64>] [--ratio <20-50>] [--session <id>] [--scope <id>] [--print-only] [--no-color]
-  gentle-odd statusline [--cwd <dir>] [--json] [--no-color]
+  gentle-odd statusline [--cwd <dir>] [--lang <en|es>] [--json] [--no-color]
   gentle-odd hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>
   gentle-odd profile <list|show|create|use|pin|unpin|mode|set-role|duplicate|rename|delete|export|import> [--pretty|--json] [flags]
   gentle-odd agent <run|run-parallel|roles> [--pretty|--json] [flags]

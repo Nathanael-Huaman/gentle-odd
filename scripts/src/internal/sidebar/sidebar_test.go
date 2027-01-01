@@ -1622,6 +1622,7 @@ func TestRenderSpanishSidebarAndAllRDDStatuses(t *testing.T) {
 		{"off", "", "", "○ desactivada"},
 		{"no git", "", "", "— sin repositorio git"},
 		{"unavailable", "", "", "⚠ no disponible"},
+		{"loading", "", "", "○ cargando..."},
 	}
 	for _, tc := range rddCases {
 		s := sampleSnapshot(now)
@@ -1632,6 +1633,25 @@ func TestRenderSpanishSidebarAndAllRDDStatuses(t *testing.T) {
 		if !strings.Contains(rendered, tc.want) {
 			t.Errorf("Spanish RDD(%q/%q) missing %q in:\n%s", tc.status, tc.tier, tc.want, rendered)
 		}
+	}
+
+	// Verify loading statusline label translation (ES vs EN) and dim styling.
+	if got := formatStatuslineRDDBadgeLabel("loading", LangES); got != "cargando..." {
+		t.Errorf("ES statusline loading label = %q, want %q", got, "cargando...")
+	}
+	if got := formatStatuslineRDDBadgeLabel("loading", LangEN); got != "loading" {
+		t.Errorf("EN statusline loading label = %q, want %q", got, "loading")
+	}
+	if got := formatStatuslineRDDBadgeForLang("loading", LangES, true); got != cliout.Style("cargando...", cliout.Dim, true) {
+		t.Errorf("ES colored statusline loading badge = %q, want dim cargando...", got)
+	}
+	slES := renderStatuslineForLang(StatuslineData{Mode: "organic", RDDStatus: "loading"}, false, LangES)
+	if !strings.Contains(slES, "cargando...") {
+		t.Errorf("ES rendered statusline missing cargando...: %q", slES)
+	}
+	slEN := renderStatuslineForLang(StatuslineData{Mode: "organic", RDDStatus: "loading"}, false, LangEN)
+	if !strings.Contains(slEN, "RDD loading") {
+		t.Errorf("EN rendered statusline missing RDD loading: %q", slEN)
 	}
 }
 
@@ -1712,6 +1732,16 @@ func TestRunCLISidebarLangSubcommand(t *testing.T) {
 	// Invalid subcommand returns error
 	if err := RunCLI([]string{"lang", "bogus"}); err == nil {
 		t.Fatalf("expected error for invalid lang subcommand")
+	}
+	// Extra trailing positional argument returns error and leaves saved lang unchanged
+	if err := RunCLI([]string{"lang", "set", "es", "extra"}); err == nil {
+		t.Fatalf("expected error for extra trailing positional argument in lang set")
+	}
+	if err := RunCLI([]string{"lang", "set", "en", "extra"}); err == nil {
+		t.Fatalf("expected error for extra trailing positional argument in lang set en")
+	}
+	if got := telemetry.LoadUILang(); got != "es" {
+		t.Fatalf("rejected lang set mutated saved UI lang: got %q, want %q", got, "es")
 	}
 }
 

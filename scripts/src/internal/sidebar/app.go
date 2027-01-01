@@ -177,6 +177,11 @@ func runLangCLI(args []string) error {
 		}
 		if target == "" && fs.NArg() > 0 {
 			target = fs.Arg(0)
+			if fs.NArg() > 1 {
+				return fmt.Errorf("unexpected extra arguments %q: usage: gentle-odd sidebar lang set <es|en> [--json]", strings.Join(fs.Args()[1:], " "))
+			}
+		} else if fs.NArg() > 0 {
+			return fmt.Errorf("unexpected extra arguments %q: usage: gentle-odd sidebar lang set <es|en> [--json]", strings.Join(fs.Args(), " "))
 		}
 		if strings.TrimSpace(target) == "" {
 			return fmt.Errorf("usage: gentle-odd sidebar lang set <es|en> [--json]")

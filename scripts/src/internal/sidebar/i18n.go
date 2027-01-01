@@ -460,6 +460,8 @@ func formatRDDStatusTextForLang(snap *Snapshot, lang string, color bool) string 
 		return cliout.Style("— sin repositorio git", cliout.Dim, color)
 	case "unavailable":
 		return cliout.Style("⚠ no disponible", cliout.Amber, color)
+	case "loading":
+		return cliout.Style("○ cargando...", cliout.Dim, color)
 	case "up to date", "already_reviewed", "":
 		return cliout.Style("✓ al día", cliout.Green, color)
 	default:
@@ -516,6 +518,8 @@ func formatStatuslineRDDBadgeLabel(rddStatus, lang string) string {
 			return "no disponible"
 		case "no git":
 			return "sin git"
+		case "loading":
+			return "cargando..."
 		default:
 			return clean
 		}
@@ -541,7 +545,7 @@ func formatStatuslineRDDBadgeForLang(rddStatus, lang string, color bool) string 
 			return cliout.Style(label, cliout.Amber, color)
 		case "correction_required", "escalated":
 			return cliout.Style(label, cliout.Red, color)
-		case "off", "unavailable", "no git":
+		case "off", "unavailable", "no git", "loading":
 			return cliout.Style(label, cliout.Dim, color)
 		default:
 			return cliout.StatusBadge(clean, color)

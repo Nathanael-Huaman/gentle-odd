@@ -382,7 +382,7 @@ func resolveFastRDDStatus(repoRoot string) string {
 	curHead := strings.TrimSpace(rdd.ReadGitHeadSHA(repoRoot))
 	if curHead != "" {
 		if cached, ok := telemetry.LoadRDDVerdict(repoRoot); ok && strings.EqualFold(strings.TrimSpace(cached.HeadSHA), curHead) {
-			if st := sanitizeSingleLine(strings.TrimSpace(cached.Status)); st != "" && st != "unavailable" {
+			if st := sanitizeSingleLine(strings.TrimSpace(cached.Status)); st != "" && !strings.EqualFold(st, "unavailable") {
 				return st
 			}
 		}
