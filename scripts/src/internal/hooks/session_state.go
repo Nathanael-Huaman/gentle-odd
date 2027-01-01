@@ -13,16 +13,16 @@ import (
 
 // SessionState tracks per-conversation ephemeral ODD metrics in os.TempDir().
 type SessionState struct {
-	LastUserInput         string   `json:"lastUserInput,omitempty"`
-	DiscoveryCalls        int      `json:"discoveryCalls"`
-	SeenDiscoveryPaths    []string `json:"seenDiscoveryPaths,omitempty"`
-	BudgetWarned          bool     `json:"budgetWarned"`
-	MutatedFiles          bool     `json:"mutatedFiles"`
-	RanVerification       bool     `json:"ranVerification"`
-	RanVerifier           bool     `json:"ran_verifier,omitempty"`
-	VerifierReminded      bool     `json:"verifier_reminded,omitempty"`
-	StopChecked           bool     `json:"stopChecked"`
-	LastCommitSliceHead   string   `json:"lastCommitSliceHead,omitempty"`
+	LastUserInput             string   `json:"lastUserInput,omitempty"`
+	DiscoveryCalls            int      `json:"discoveryCalls"`
+	SeenDiscoveryPaths        []string `json:"seenDiscoveryPaths,omitempty"`
+	BudgetWarned              bool     `json:"budgetWarned"`
+	MutatedFiles              bool     `json:"mutatedFiles"`
+	RanVerification           bool     `json:"ranVerification"`
+	RanVerifier               bool     `json:"ran_verifier,omitempty"`
+	VerifierReminded          bool     `json:"verifier_reminded,omitempty"`
+	StopChecked               bool     `json:"stopChecked"`
+	LastCommitSliceHead       string   `json:"lastCommitSliceHead,omitempty"`
 	SliceOverBudgetWarned     bool     `json:"sliceOverBudgetWarned,omitempty"`
 	PendingNotices            []string `json:"pendingNotices,omitempty"`
 	LastInjectedResponseStyle string   `json:"last_injected_response_style,omitempty"`

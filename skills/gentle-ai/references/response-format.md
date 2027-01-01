@@ -127,13 +127,13 @@ User-owned response style switch mirroring `organic` / `full-delegation`. Defaul
 
 Precedence: per-repo override (`source: "repo"`, stored at `<git-common-dir>/gentle-odd/response-style.json`) → active profile (`source: "profile:<name>"`) → `"normal"` (`source: "default"`).
 
-- **CLI**: `gentle-odd profile style status|set <normal|plain>|clear [--scope profile|repo] [--cwd <dir>] [--json|--pretty]` (also accepts aliases `non-technical`, `nontechnical`, and `simple` → `plain`).
+- **CLI**: `gentle-odd profile style status [--cwd <dir>] [--json|--pretty]`, `set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--json|--pretty]`, or `clear [--scope repo] [--cwd <dir>] [--json|--pretty]` (also accepts aliases `non-technical`, `nontechnical`, and `simple` → `plain`).
 - **TUI**: `gentle-odd tui` → Tab 1 (`Modes & Profile`) shows the active style and lets you edit both `Profile Style` and `This Repo Style` (`(inherit)` / `normal` / `plain`).
 - **Sidebar**: press `t` / `T` to toggle `normal ↔ plain` immediately (updates the repo override if one is active, otherwise updates the active profile). Sidebar and statusline display the active indicator (`EN`: `normal` / `plain`, `ES`: `normal` / `simple`).
 - **Hook injection**: `SessionStart` injects `Response style: <style> (<source>)` for the parent coordinator only (never child subagents). Mid-session `PreInvocation` emits a one-time transition notice when the style changes between turns, taking effect immediately with zero steady-state noise.
 - **Never switch silently**: only the user changes the persisted switch. If the user asks for technical detail in a single message while `plain` is active, answer technically for that turn without changing the saved setting.
 
-### Plain-Mode Contract (A2)
+### Plain-Mode Contract
 
 When `plain` is active, write every user-facing reply in calm, everyday language:
 
@@ -161,7 +161,7 @@ When `plain` is active, write every user-facing reply in calm, everyday language
 **English**
 
 - `normal`:
-  > Finished `T2` (`a1b2c3d`): `HandlePreInvocation` in `session_state.go` now tracks `LastInjectedResponseStyle` and emits a one-time notice on mid-session switch. `go test -race ./...` `PASS`.
+  > Finished `T2` (`a1b2c3d`): `HandlePreInvocation` in `handlers.go` now tracks `LastInjectedResponseStyle` on `SessionState` (`session_state.go`) and emits a one-time notice on mid-session switch. `go test -race ./...` `PASS`.
   > Risk: item 3 (shared hook invocation path)
 - `plain`:
   > Ready — you can now switch between normal and plain replies in the middle of a conversation, and the change takes effect on the next message without restarting. Automated checks passed. See [handlers.go](file:///repo/scripts/src/internal/hooks/handlers.go) if you want to inspect the change.

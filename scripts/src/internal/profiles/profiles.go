@@ -400,6 +400,9 @@ func SetProfileStyle(profileName, style string) error {
 		pf.Workflow = map[string]ProfileWorkflow{}
 	}
 	wf := pf.Workflow[profileName]
+	if wf.OrchestratorMode == "" {
+		wf.OrchestratorMode = ModeOrganic
+	}
 	wf.ResponseStyle = normalized
 	pf.Workflow[profileName] = wf
 	return SaveProfiles(pf)
@@ -424,7 +427,11 @@ func resolveProfileStyle(pf *ProfilesFile, profileName string) ResolvedStyle {
 }
 
 // ResolveEffectiveStyle resolves normal vs plain read-only with precedence:
-// repo override ("repo") -> active/pinned profile ("profile:<name>") -> default ("normal").
+// repo override ("repo") -> active/pinned profile ("profile:<name>") ->
+// built-in normal ("default"). When an error is returned (such as a corrupt
+// profiles.json or repo response-style.json), the returned ResolvedStyle is
+// still a usable fallback ("default" normal when profile loading fails, or the
+// resolved profile/"default" style when only the repo override fails).
 func ResolveEffectiveStyle(cwd string) (ResolvedStyle, error) {
 	gdir := repoGitCommonDir(cwd)
 	profileName, _, pf, err := resolveEffectiveProfileWithCommonDir(gdir)
@@ -1472,9 +1479,21 @@ func runModeCLI(args []string) error {
 	return fmt.Errorf("usage: gentle-odd profile mode <status|set>")
 }
 
+func printEffectiveStyle(dir string, pretty bool) error {
+	st, err := ResolveEffectiveStyle(dir)
+	if err != nil {
+		return err
+	}
+	if pretty {
+		printResponseStyle(st)
+		return nil
+	}
+	return printJSON(st)
+}
+
 func runStyleCLI(args []string) error {
 	if len(args) > 0 && (isHelpArg(args[0]) || args[0] == "help") {
-		fmt.Println("usage: gentle-odd profile style <status|set <normal|plain>|clear> [--scope profile|repo] [--cwd <dir>] [--json|--pretty]")
+		fmt.Println("usage: gentle-odd profile style <status|set <normal|plain>|clear> [--scope profile|repo] [--cwd <dir>] [--pretty|--json]")
 		return nil
 	}
 	if len(args) == 0 || args[0] == "status" {
@@ -1486,29 +1505,21 @@ func runStyleCLI(args []string) error {
 				return err
 			}
 			if fs.NArg() != 0 {
-				return fmt.Errorf("usage: gentle-odd profile style status [--cwd <dir>] [--json|--pretty]: unexpected arguments %v", fs.Args())
+				return fmt.Errorf("usage: gentle-odd profile style status [--cwd <dir>] [--pretty|--json]: unexpected arguments %v", fs.Args())
 			}
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
 		if err != nil {
 			return err
 		}
-		st, err := ResolveEffectiveStyle(resolveCWD(*cwd))
-		if err != nil {
-			return err
-		}
-		if pretty {
-			printResponseStyle(st)
-			return nil
-		}
-		return printJSON(st)
+		return printEffectiveStyle(resolveCWD(*cwd), pretty)
 	}
 	if args[0] == "set" {
 		if len(args) < 2 {
-			return fmt.Errorf("usage: gentle-odd profile style set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--json|--pretty]")
+			return fmt.Errorf("usage: gentle-odd profile style set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--pretty|--json]")
 		}
 		if isHelpArg(args[1]) {
-			fmt.Println("usage: gentle-odd profile style set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--json|--pretty]")
+			fmt.Println("usage: gentle-odd profile style set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--pretty|--json]")
 			return nil
 		}
 		normalized, err := NormalizeResponseStyle(args[1])
@@ -1523,7 +1534,7 @@ func runStyleCLI(args []string) error {
 			return err
 		}
 		if fs.NArg() != 0 {
-			return fmt.Errorf("usage: gentle-odd profile style set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--json|--pretty]: unexpected arguments %v", fs.Args())
+			return fmt.Errorf("usage: gentle-odd profile style set <normal|plain> [--scope profile|repo] [--cwd <dir>] [--pretty|--json]: unexpected arguments %v", fs.Args())
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
 		if err != nil {
@@ -1536,25 +1547,19 @@ func runStyleCLI(args []string) error {
 				return err
 			}
 		case "profile":
-			profileName, _, _, err := ResolveEffectiveProfile(dir)
+			// Fail before mutating profiles.json if resolving the effective style
+			// would error (for example, due to a corrupt repo response-style.json).
+			st, err := ResolveEffectiveStyle(dir)
 			if err != nil {
 				return err
 			}
-			if err := SetProfileStyle(profileName, normalized); err != nil {
+			if err := SetProfileStyle(st.Profile, normalized); err != nil {
 				return err
 			}
 		default:
 			return fmt.Errorf("invalid scope %q (use profile or repo)", *scope)
 		}
-		st, err := ResolveEffectiveStyle(dir)
-		if err != nil {
-			return err
-		}
-		if pretty {
-			printResponseStyle(st)
-			return nil
-		}
-		return printJSON(st)
+		return printEffectiveStyle(dir, pretty)
 	}
 	if args[0] == "clear" {
 		fs := flag.NewFlagSet("profile style clear", flag.ContinueOnError)
@@ -1565,7 +1570,7 @@ func runStyleCLI(args []string) error {
 			return err
 		}
 		if fs.NArg() != 0 {
-			return fmt.Errorf("usage: gentle-odd profile style clear [--scope repo] [--cwd <dir>] [--json|--pretty]: unexpected arguments %v", fs.Args())
+			return fmt.Errorf("usage: gentle-odd profile style clear [--scope repo] [--cwd <dir>] [--pretty|--json]: unexpected arguments %v", fs.Args())
 		}
 		pretty, err := cliout.ResolveMode(fs, *prettyFlag)
 		if err != nil {
@@ -1577,15 +1582,7 @@ func runStyleCLI(args []string) error {
 			if err := ClearRepoStyle(dir); err != nil {
 				return err
 			}
-			st, err := ResolveEffectiveStyle(dir)
-			if err != nil {
-				return err
-			}
-			if pretty {
-				printResponseStyle(st)
-				return nil
-			}
-			return printJSON(st)
+			return printEffectiveStyle(dir, pretty)
 		case "profile":
 			return fmt.Errorf("profile style clear only supports --scope repo (use 'gentle-odd profile style set normal --scope profile' to reset the profile default)")
 		default:

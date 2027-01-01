@@ -442,7 +442,7 @@ const plainLanguageResponseStyleDirective = "PLAIN-LANGUAGE RESPONSE STYLE ACTIV
 
 func resolveEffectiveStyleNonFatal(cwd string) profiles.ResolvedStyle {
 	resolved, err := profiles.ResolveEffectiveStyle(cwd)
-	if err != nil {
+	if err != nil && strings.TrimSpace(resolved.Style) == "" {
 		return profiles.ResolvedStyle{Style: profiles.StyleNormal, Source: "default"}
 	}
 	if resolved.Style != profiles.StylePlain {
@@ -1569,17 +1569,19 @@ func HandlePreInvocation(in PreInvocationInput) InjectStepsOutput {
 
 	cwd := resolveWorkingDir(in.CommonInput)
 	resolvedStyle := resolveEffectiveStyleNonFatal(cwd)
-	if st.LastInjectedResponseStyle == "" {
-		if resolvedStyle.Style == profiles.StylePlain {
-			msgs = append(msgs, fmt.Sprintf("Response style: %s (%s). %s", resolvedStyle.Style, resolvedStyle.Source, plainLanguageResponseStyleDirective))
-		}
-		st.LastInjectedResponseStyle = resolvedStyle.Style
-		changed = true
-	} else if resolvedStyle.Style != st.LastInjectedResponseStyle {
-		if resolvedStyle.Style == profiles.StylePlain {
-			msgs = append(msgs, fmt.Sprintf("Response style switched mid-session: normal -> plain (%s). %s", resolvedStyle.Source, plainLanguageResponseStyleDirective))
+	prevStyle := st.LastInjectedResponseStyle
+	if prevStyle != profiles.StyleNormal && prevStyle != profiles.StylePlain {
+		prevStyle = ""
+	}
+	if resolvedStyle.Style != prevStyle {
+		if prevStyle == "" {
+			if resolvedStyle.Style == profiles.StylePlain {
+				msgs = append(msgs, fmt.Sprintf("Response style: %s (%s). %s", resolvedStyle.Style, resolvedStyle.Source, plainLanguageResponseStyleDirective))
+			}
+		} else if resolvedStyle.Style == profiles.StylePlain {
+			msgs = append(msgs, fmt.Sprintf("Response style switched mid-session: %s -> %s (%s). %s", prevStyle, resolvedStyle.Style, resolvedStyle.Source, plainLanguageResponseStyleDirective))
 		} else {
-			msgs = append(msgs, fmt.Sprintf("Response style switched mid-session: plain -> normal (%s). Normal technical-executive response style restored.", resolvedStyle.Source))
+			msgs = append(msgs, fmt.Sprintf("Response style switched mid-session: %s -> %s (%s). Normal technical-executive response style restored.", prevStyle, resolvedStyle.Style, resolvedStyle.Source))
 		}
 		st.LastInjectedResponseStyle = resolvedStyle.Style
 		changed = true

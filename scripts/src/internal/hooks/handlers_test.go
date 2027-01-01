@@ -6198,18 +6198,155 @@ func TestSessionStartResponseStyleParentAndChild(t *testing.T) {
 		t.Errorf("native child SessionStart must not contain response style header/directive, got: %s", msgNative)
 	}
 
-	// 7. Corrupt response-style.json falls back non-fatally to normal (default).
+	// 7. Corrupt response-style.json preserves the valid profile fallback (normal (profile:default)).
 	stylePath := filepath.Join(repo, ".git", "gentle-odd", "response-style.json")
 	if err := os.WriteFile(stylePath, []byte("{not-valid-json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ssFallback := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv})
 	msgFallback := ssFallback.InjectSteps[0].SystemMessage.SystemMessage
-	if !strings.Contains(msgFallback, "Response style: normal (default)") {
-		t.Errorf("expected non-fatal fallback to normal (default), got: %s", msgFallback)
+	if !strings.Contains(msgFallback, "Response style: normal (profile:default)") {
+		t.Errorf("expected non-fatal fallback to normal (profile:default), got: %s", msgFallback)
 	}
 	if strings.Contains(msgFallback, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
 		t.Errorf("fallback normal must not inject plain directive, got: %s", msgFallback)
+	}
+}
+
+func TestCorruptRepoStylePreservesPlainProfileFallback(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+	conv := "conv-corrupt-plain-fallback"
+
+	if err := profiles.SetProfileStyle("default", profiles.StylePlain); err != nil {
+		t.Fatal(err)
+	}
+	stylePath := filepath.Join(repo, ".git", "gentle-odd", "response-style.json")
+	if err := os.MkdirAll(filepath.Dir(stylePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stylePath, []byte("{not-valid-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// SessionStart must preserve plain (profile:default) rather than falling back to normal (default).
+	ss := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: conv})
+	if len(ss.InjectSteps) != 1 || ss.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SystemMessage, got %+v", ss)
+	}
+	ssMsg := ss.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(ssMsg, "Response style: plain (profile:default)") {
+		t.Errorf("expected plain (profile:default) on corrupt repo override, got: %s", ssMsg)
+	}
+	if !strings.Contains(ssMsg, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
+		t.Errorf("expected plain directive preserved on corrupt repo override, got: %s", ssMsg)
+	}
+	if got := loadSessionState(conv).LastInjectedResponseStyle; got != profiles.StylePlain {
+		t.Fatalf("expected LastInjectedResponseStyle=%q, got %q", profiles.StylePlain, got)
+	}
+
+	// PreInvocation must also stay in plain and emit ZERO spurious plain -> normal switch notices.
+	pre := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: conv, LastUserInput: "turn 1"}})
+	if len(pre.InjectSteps) != 0 {
+		t.Fatalf("expected zero switch notices on corrupt repo override with plain profile, got: %+v", pre)
+	}
+	if got := loadSessionState(conv).LastInjectedResponseStyle; got != profiles.StylePlain {
+		t.Fatalf("expected LastInjectedResponseStyle to remain %q, got %q", profiles.StylePlain, got)
+	}
+
+	// Fresh PreInvocation (no prior SessionStart) must also preserve plain (profile:default).
+	convFresh := "conv-corrupt-plain-fresh"
+	preFresh := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: convFresh, LastUserInput: "start"}})
+	if len(preFresh.InjectSteps) != 1 || preFresh.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected plain activation notice on fresh conv with corrupt repo override, got %+v", preFresh)
+	}
+	preFreshMsg := preFresh.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(preFreshMsg, "Response style: plain (profile:default)") {
+		t.Errorf("expected plain (profile:default) in fresh PreInvocation, got: %s", preFreshMsg)
+	}
+	if strings.Contains(preFreshMsg, "plain -> normal") {
+		t.Errorf("fresh PreInvocation emitted spurious plain -> normal notice: %s", preFreshMsg)
+	}
+
+	// Corrupt profiles.json with no valid fallback still falls back non-fatally to normal (default).
+	corruptProfiles := filepath.Join(profiles.GlobalStateDir(), "profiles.json")
+	if err := os.WriteFile(corruptProfiles, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ssBadProfiles := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: "conv-bad-profiles"})
+	badMsg := ssBadProfiles.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(badMsg, "Response style: normal (default)") {
+		t.Errorf("expected normal (default) when profiles.json is corrupt, got: %s", badMsg)
+	}
+}
+
+func TestPreInvocationUnknownLastInjectedStyleAndNativeChildRootEnv(t *testing.T) {
+	t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_SESSION_DIR", t.TempDir())
+	t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+	t.Setenv("GENTLE_ODD_ENGRAM_HEALTH_URL", "http://127.0.0.1:1/health")
+	clearChildEnv(t)
+
+	repo := initHookRepo(t)
+
+	// 1. Corrupt/unknown non-empty LastInjectedResponseStyle with effective normal -> silent, normalized to normal.
+	convNormal := "conv-unknown-prev-normal"
+	if err := saveSessionState(convNormal, &SessionState{LastInjectedResponseStyle: "bogus"}); err != nil {
+		t.Fatal(err)
+	}
+	preNorm := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: convNormal, LastUserInput: "turn 1"}})
+	if len(preNorm.InjectSteps) != 0 {
+		t.Fatalf("expected zero switch notice for unknown prev style with normal effective style, got %+v", preNorm)
+	}
+	if got := loadSessionState(convNormal).LastInjectedResponseStyle; got != profiles.StyleNormal {
+		t.Fatalf("expected LastInjectedResponseStyle normalized to %q, got %q", profiles.StyleNormal, got)
+	}
+
+	// 2. Corrupt/unknown non-empty LastInjectedResponseStyle with effective plain -> activation notice (no bogus transition).
+	if err := profiles.SetRepoStyle(repo, profiles.StylePlain); err != nil {
+		t.Fatal(err)
+	}
+	convPlain := "conv-unknown-prev-plain"
+	if err := saveSessionState(convPlain, &SessionState{LastInjectedResponseStyle: "bogus"}); err != nil {
+		t.Fatal(err)
+	}
+	prePlain := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: convPlain, LastUserInput: "turn 1"}})
+	if len(prePlain.InjectSteps) != 1 || prePlain.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected activation notice for unknown prev style with plain effective style, got %+v", prePlain)
+	}
+	plainMsg := prePlain.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(plainMsg, "Response style: plain (repo).") || !strings.Contains(plainMsg, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
+		t.Errorf("expected plain activation notice (not transition), got: %s", plainMsg)
+	}
+	if strings.Contains(plainMsg, "bogus") || strings.Contains(plainMsg, "switched mid-session") {
+		t.Errorf("must not emit bogus transition from unknown prev style, got: %s", plainMsg)
+	}
+	if got := loadSessionState(convPlain).LastInjectedResponseStyle; got != profiles.StylePlain {
+		t.Fatalf("expected LastInjectedResponseStyle normalized to %q, got %q", profiles.StylePlain, got)
+	}
+
+	// 3. ANTIGRAVITY_ROOT_CONVERSATION_ID mismatch isolates native child for both SessionStart and PreInvocation.
+	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "root-parent-conv")
+	childConv := "native-child-via-env"
+	ssChild := HandleSessionStart(CommonInput{Cwd: repo, ConversationID: childConv})
+	if len(ssChild.InjectSteps) != 1 || ssChild.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 SystemMessage for native child via env, got %+v", ssChild)
+	}
+	childSSMsg := ssChild.InjectSteps[0].SystemMessage.SystemMessage
+	if strings.Contains(childSSMsg, "Response style:") || strings.Contains(childSSMsg, "PLAIN-LANGUAGE RESPONSE STYLE ACTIVE") {
+		t.Errorf("native child via ANTIGRAVITY_ROOT_CONVERSATION_ID must not receive response style header/directive, got: %s", childSSMsg)
+	}
+	if got := loadSessionState(childConv).LastInjectedResponseStyle; got != "" {
+		t.Errorf("native child SessionStart must not persist LastInjectedResponseStyle, got %q", got)
+	}
+	preChild := HandlePreInvocation(PreInvocationInput{CommonInput: CommonInput{Cwd: repo, ConversationID: childConv, LastUserInput: "turn 1"}})
+	if len(preChild.InjectSteps) != 0 {
+		t.Errorf("native child via ANTIGRAVITY_ROOT_CONVERSATION_ID must emit nothing in PreInvocation, got %+v", preChild)
 	}
 }
 

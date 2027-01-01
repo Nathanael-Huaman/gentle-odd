@@ -1025,6 +1025,9 @@ func TestProfileStyleCLIAndValidation(t *testing.T) {
 			t.Errorf("RunCLI(%v) returned %v, want nil", args, err)
 		}
 	}
+	if err := RunCLI([]string{"style", "set"}); err == nil || !strings.Contains(err.Error(), "[--pretty|--json]") {
+		t.Errorf("expected style set usage error with [--pretty|--json], got %v", err)
+	}
 }
 
 func TestResponseStylePreservedAcrossLifecycleAndExportImport(t *testing.T) {
@@ -1160,5 +1163,107 @@ func TestResolveEffectiveStyleZeroGitSubprocesses(t *testing.T) {
 		if err != nil || got.Style != StyleNormal || got.Profile != "pinned-plain" || got.Source != "repo" {
 			t.Fatalf("ResolveEffectiveStyle(%q) with repo style override and no PATH = (%+v, %v)", dir, got, err)
 		}
+	}
+}
+
+func TestSetProfileStyleInitializesMissingWorkflowForExportRoundTrip(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+
+	// Seed a legacy profiles.json lacking any "workflow" entry for "legacy".
+	legacy := `{
+  "kind": "` + ProfilesKind + `",
+  "version": 1,
+  "active": "legacy",
+  "profiles": {
+    "legacy": {
+      "gentle-ai-worker": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      }
+    }
+  }
+}
+`
+	if err := os.WriteFile(profilesPath(), []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write legacy profiles.json: %v", err)
+	}
+
+	if err := SetProfileStyle("legacy", StylePlain); err != nil {
+		t.Fatalf("SetProfileStyle on legacy profile failed: %v", err)
+	}
+
+	// Verify persisted JSON explicitly carries orchestratorMode: "organic".
+	raw, err := os.ReadFile(profilesPath())
+	if err != nil {
+		t.Fatalf("read profiles.json: %v", err)
+	}
+	var disk ProfilesFile
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatalf("decode profiles.json: %v", err)
+	}
+	wf, ok := disk.Workflow["legacy"]
+	if !ok {
+		t.Fatalf("expected workflow entry for legacy profile, got %+v", disk.Workflow)
+	}
+	if wf.OrchestratorMode != ModeOrganic || wf.ResponseStyle != StylePlain {
+		t.Fatalf("legacy workflow = %+v, want {OrchestratorMode:%q ResponseStyle:%q}", wf, ModeOrganic, StylePlain)
+	}
+
+	// Verify BuildExportPayload -> JSON -> ParseExportPayload round-trip succeeds.
+	payload, err := BuildExportPayload(&disk, "legacy")
+	if err != nil {
+		t.Fatalf("BuildExportPayload failed: %v", err)
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal export payload: %v", err)
+	}
+	parsed, err := ParseExportPayload(encoded)
+	if err != nil {
+		t.Fatalf("ParseExportPayload failed after SetProfileStyle on legacy profile: %v\n%s", err, string(encoded))
+	}
+	if parsed.Workflow == nil || parsed.Workflow.OrchestratorMode != ModeOrganic || parsed.Workflow.ResponseStyle != StylePlain {
+		t.Fatalf("round-tripped workflow = %+v, want organic + plain", parsed.Workflow)
+	}
+}
+
+func TestProfileStyleSetProfileFailsBeforeMutateOnCorruptRepo(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("GENTLE_ODD_STATE_DIR", stateDir)
+	repo := initTestRepo(t)
+
+	// Seed profiles.json with an explicit normal profile style.
+	if _, err := captureStdoutProfiles(t, func() error {
+		return RunCLI([]string{"style", "set", StyleNormal, "--scope", "profile", "--cwd", repo})
+	}); err != nil {
+		t.Fatalf("seed profile style failed: %v", err)
+	}
+	storePath := profilesPath()
+	before, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read profiles.json before corrupt repo test: %v", err)
+	}
+
+	// Corrupt repo response-style.json.
+	repoStyleDir := filepath.Join(repo, ".git", "gentle-odd")
+	if err := os.MkdirAll(repoStyleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	repoStylePath := filepath.Join(repoStyleDir, "response-style.json")
+	if err := os.WriteFile(repoStylePath, []byte(`{"style":"corrupt"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := RunCLI([]string{"style", "set", StylePlain, "--scope", "profile", "--cwd", repo}); err == nil {
+		t.Fatal("expected style set --scope profile to fail with corrupt repo response-style.json")
+	}
+
+	after, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read profiles.json after corrupt repo test: %v", err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("corrupt repo response-style.json must fail BEFORE mutating profiles.json;\nbefore:\n%s\nafter:\n%s", string(before), string(after))
 	}
 }
