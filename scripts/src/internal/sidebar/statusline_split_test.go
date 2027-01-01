@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"gentle-odd/internal/cliout"
@@ -1362,6 +1363,33 @@ func TestRenderStatuslineStaleWarningColor(t *testing.T) {
 	}
 }
 
+func seedNativeRDDReceipt(t *testing.T, repoDir, lineageID, status, headSHA string, committedOnly bool) {
+	t.Helper()
+	rdir := filepath.Join(repoDir, ".git", "gentle-odd", "receipts")
+	if err := os.MkdirAll(rdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{
+		"backend":          "native",
+		"lineage_id":       lineageID,
+		"created_at":       time.Now().UTC().Format(time.RFC3339),
+		"status":           status,
+		"head_sha":         headSHA,
+		"committed_only":   committedOnly,
+		"candidate_sha256": "deadbeef",
+		"lenses":           []string{"review-risk"},
+		"lenses_reason":    "test",
+		"recorded_lenses":  map[string]any{},
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rdir, lineageID+".json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestResolveFastRDDStatus_UsesVerdictCacheAndRespectsOff(t *testing.T) {
 	isolateStatuslineEnv(t)
 	repoDir := initTestGitRepoForStatusline(t, "feat/sync")
@@ -1373,6 +1401,9 @@ func TestResolveFastRDDStatus_UsesVerdictCacheAndRespectsOff(t *testing.T) {
 		t.Fatalf("git rev-parse HEAD failed: %v", err)
 	}
 	headSHA := strings.TrimSpace(string(out))
+
+	// Seed prior-HEAD acknowledged receipt so rdd.FastStatus reports "stale" for current HEAD.
+	seedNativeRDDReceipt(t, repoDir, "lin-0000000000000001", "acknowledged", "1111111111111111111111111111111111111111", true)
 
 	// 1. Cached verdict matching current HEAD overrides stale fast status.
 	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
@@ -1387,15 +1418,15 @@ func TestResolveFastRDDStatus_UsesVerdictCacheAndRespectsOff(t *testing.T) {
 		t.Fatalf("resolveFastRDDStatus (cache hit) = %q, want %q", got, "up to date")
 	}
 
-	// 2. When HEAD advances past cached verdict, cache is ignored and falls back to FastStatus/mode.
+	// 2. When HEAD advances past cached verdict, cache is ignored and falls back to FastStatus/stale.
 	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
 		HeadSHA: "0000000000000000000000000000000000000000",
 		Status:  "up to date",
 	}); err != nil {
 		t.Fatalf("SaveRDDVerdict stale failed: %v", err)
 	}
-	if got := resolveFastRDDStatus(repoDir); got == "up to date" {
-		t.Fatalf("expected stale cache for old HEAD to be ignored, got %q", got)
+	if got := resolveFastRDDStatus(repoDir); got != "stale" {
+		t.Fatalf("expected stale cache for old HEAD to fall back to 'stale', got %q", got)
 	}
 
 	// 3. RDD mode off takes precedence over cached verdict.
@@ -1417,6 +1448,162 @@ func TestResolveFastRDDStatus_UsesVerdictCacheAndRespectsOff(t *testing.T) {
 	}
 }
 
+func TestResolveFastRDDStatus_LiveReceiptsOverrideCache(t *testing.T) {
+	liveStatuses := []string{
+		"correction_required",
+		"escalated",
+		"frozen",
+		"approved",
+		"acknowledged",
+	}
+	for _, st := range liveStatuses {
+		t.Run(st, func(t *testing.T) {
+			isolateStatuslineEnv(t)
+			repoDir := initTestGitRepoForStatusline(t, "feat/live-precedence")
+			cmd := exec.Command("git", "rev-parse", "HEAD")
+			cmd.Dir = repoDir
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			headSHA := strings.TrimSpace(string(out))
+
+			seedNativeRDDReceipt(t, repoDir, "lin-1111111111111111", st, headSHA, true)
+			if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
+				HeadSHA:   headSHA,
+				Status:    "up to date",
+				UpdatedAt: time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			got := resolveFastRDDStatus(repoDir)
+			if got != st {
+				t.Fatalf("resolveFastRDDStatus with live %q receipt = %q, want %q (cached 'up to date' must not shadow live receipt)", st, got, st)
+			}
+		})
+	}
+}
+
+func TestResolveFastRDDStatus_CacheTTLExpiration(t *testing.T) {
+	isolateStatuslineEnv(t)
+	repoDir := initTestGitRepoForStatusline(t, "feat/ttl")
+	cmd := exec.Command("git", "rev-parse", "HEAD")
+	cmd.Dir = repoDir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSHA := strings.TrimSpace(string(out))
+
+	seedNativeRDDReceipt(t, repoDir, "lin-2222222222222222", "acknowledged", "1111111111111111111111111111111111111111", true)
+
+	// Expired (>5m old) cache must be ignored and fall back to "stale".
+	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
+		HeadSHA:   headSHA,
+		Status:    "up to date",
+		UpdatedAt: time.Now().UTC().Add(-6 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveFastRDDStatus(repoDir); got != "stale" {
+		t.Fatalf("resolveFastRDDStatus (expired 6m cache) = %q, want %q", got, "stale")
+	}
+
+	// Future clock skew (>1m ahead) cache must be ignored and fall back to "stale".
+	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
+		HeadSHA:   headSHA,
+		Status:    "up to date",
+		UpdatedAt: time.Now().UTC().Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveFastRDDStatus(repoDir); got != "stale" {
+		t.Fatalf("resolveFastRDDStatus (future +2m cache) = %q, want %q", got, "stale")
+	}
+
+	// Fresh (4m old) cache is accepted.
+	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
+		HeadSHA:   headSHA,
+		Status:    "up to date",
+		UpdatedAt: time.Now().UTC().Add(-4 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveFastRDDStatus(repoDir); got != "up to date" {
+		t.Fatalf("resolveFastRDDStatus (fresh 4m cache) = %q, want %q", got, "up to date")
+	}
+}
+
+func TestResolveFastRDDStatus_TrackedDirtyGuard(t *testing.T) {
+	isolateStatuslineEnv(t)
+	repoDir := initTestGitRepoForStatusline(t, "feat/dirty-guard")
+	cmd := exec.Command("git", "rev-parse", "HEAD")
+	cmd.Dir = repoDir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSHA := strings.TrimSpace(string(out))
+
+	seedNativeRDDReceipt(t, repoDir, "lin-3333333333333333", "acknowledged", "1111111111111111111111111111111111111111", true)
+	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
+		HeadSHA:   headSHA,
+		Status:    "up to date",
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Untracked-only file must still allow cached "up to date" verdict.
+	mcpDir := filepath.Join(repoDir, ".playwright-mcp")
+	if err := os.MkdirAll(mcpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mcpDir, "trace.log"), []byte("noise\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveFastRDDStatus(repoDir); got != "up to date" {
+		t.Fatalf("resolveFastRDDStatus (untracked only) = %q, want %q", got, "up to date")
+	}
+
+	// Tracked modified file must invalidate cached "up to date" verdict and fall back to "stale".
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("modified\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveFastRDDStatus(repoDir); got != "stale" {
+		t.Fatalf("resolveFastRDDStatus (tracked dirty) = %q, want %q", got, "stale")
+	}
+
+	// defaultStatuslineHasTrackedDirty must fail closed (true) on git errors (non-git directory).
+	if !defaultStatuslineHasTrackedDirty(t.TempDir()) {
+		t.Fatalf("defaultStatuslineHasTrackedDirty on non-git dir returned false, want true (fail closed)")
+	}
+
+	// Injected statuslineTrackedDirtyFn and statuslineNowFn are respected cleanly under statuslineProbeMu.
+	statuslineProbeMu.Lock()
+	origNow := statuslineNowFn
+	origDirty := statuslineTrackedDirtyFn
+	statuslineNowFn = func() time.Time { return time.Now().UTC() }
+	statuslineTrackedDirtyFn = func(string) bool { return false }
+	statuslineProbeMu.Unlock()
+	t.Cleanup(func() {
+		statuslineProbeMu.Lock()
+		statuslineNowFn = origNow
+		statuslineTrackedDirtyFn = origDirty
+		statuslineProbeMu.Unlock()
+	})
+	if got := resolveFastRDDStatus(repoDir); got != "up to date" {
+		t.Fatalf("resolveFastRDDStatus with clean injected probe = %q, want %q", got, "up to date")
+	}
+	statuslineProbeMu.Lock()
+	statuslineTrackedDirtyFn = func(string) bool { return true }
+	statuslineProbeMu.Unlock()
+	if got := resolveFastRDDStatus(repoDir); got != "stale" {
+		t.Fatalf("resolveFastRDDStatus with dirty injected probe = %q, want %q", got, "stale")
+	}
+}
+
 func TestRunStatuslineCLI_SpanishAndLangPrecedence(t *testing.T) {
 	isolateStatuslineEnv(t)
 	repoDir := initTestGitRepoForStatusline(t, "feat/i18n")
@@ -1427,6 +1614,7 @@ func TestRunStatuslineCLI_SpanishAndLangPrecedence(t *testing.T) {
 		t.Fatal(err)
 	}
 	headSHA := strings.TrimSpace(string(outSHA))
+	seedNativeRDDReceipt(t, repoDir, "lin-4444444444444444", "acknowledged", "1111111111111111111111111111111111111111", true)
 	if err := telemetry.SaveRDDVerdict(repoDir, telemetry.RDDVerdict{
 		HeadSHA: headSHA,
 		Status:  "up to date",

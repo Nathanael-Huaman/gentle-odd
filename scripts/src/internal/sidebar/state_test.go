@@ -2490,14 +2490,26 @@ func TestCollectRDDStatusRetriesCommittedOnlyOnUntrackedError(t *testing.T) {
 }
 
 func TestCollectRDDStatusUsesAcknowledgedAncestorAsBaseRef(t *testing.T) {
+	rddProbeMu.Lock()
 	origStatus := rddStatusFn
 	origAssess := rddAssessFn
 	origAncestor := gitAncestorFn
+	rddProbeMu.Unlock()
 	t.Cleanup(func() {
+		rddProbeMu.Lock()
 		rddStatusFn = origStatus
 		rddAssessFn = origAssess
 		gitAncestorFn = origAncestor
+		rddProbeMu.Unlock()
 	})
+
+	setProbes := func(anc func(string, string, string) bool, st func(string, string) (*rdd.StatusReport, error), as func(rdd.AssessOptions) (*rdd.Assessment, error)) {
+		rddProbeMu.Lock()
+		gitAncestorFn = anc
+		rddStatusFn = st
+		rddAssessFn = as
+		rddProbeMu.Unlock()
+	}
 
 	t.Run("ancestor_true_passes_base_ref_and_up_to_date_persists_verdict", func(t *testing.T) {
 		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
@@ -2505,31 +2517,34 @@ func TestCollectRDDStatusUsesAcknowledgedAncestorAsBaseRef(t *testing.T) {
 		repo := t.TempDir()
 
 		var seenOpts []rdd.AssessOptions
-		gitAncestorFn = func(repoRoot, ancestorSHA, headSHA string) bool {
-			return ancestorSHA == "c53bee1" && headSHA == "74cd965"
-		}
-		rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
-			return &rdd.StatusReport{
-				LatestReceipt: &rdd.Receipt{
-					LineageID:       "review-ack-base",
-					Status:          "acknowledged",
-					HeadSHA:         "c53bee1",
-					CandidateSHA256: "oldhash",
-				},
-			}, nil
-		}
-		rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
-			seenOpts = append(seenOpts, opts)
-			if !opts.CommittedOnly {
-				return nil, errors.New("cannot assess working tree with untracked files; re-run with --committed-only")
-			}
-			return &rdd.Assessment{
-				HeadSHA:         "74cd965",
-				CandidateSHA256: "newhash",
-				Tier:            "low",
-				ReviewDue:       false,
-			}, nil
-		}
+		setProbes(
+			func(repoRoot, ancestorSHA, headSHA string) bool {
+				return ancestorSHA == "c53bee1" && headSHA == "74cd965"
+			},
+			func(cwd, lineageID string) (*rdd.StatusReport, error) {
+				return &rdd.StatusReport{
+					LatestReceipt: &rdd.Receipt{
+						LineageID:       "review-ack-base",
+						Status:          "acknowledged",
+						HeadSHA:         "c53bee1",
+						CommittedOnly:   true,
+						CandidateSHA256: "oldhash",
+					},
+				}, nil
+			},
+			func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+				seenOpts = append(seenOpts, opts)
+				if !opts.CommittedOnly {
+					return nil, errors.New("cannot assess working tree with untracked files; re-run with --committed-only")
+				}
+				return &rdd.Assessment{
+					HeadSHA:         "74cd965",
+					CandidateSHA256: "newhash",
+					Tier:            "low",
+					ReviewDue:       false,
+				}, nil
+			},
+		)
 
 		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 1, HeadSHA: "74cd965"})
 		if len(seenOpts) != 2 {
@@ -2560,24 +2575,27 @@ func TestCollectRDDStatusUsesAcknowledgedAncestorAsBaseRef(t *testing.T) {
 		repo := t.TempDir()
 
 		var seenBaseRef string
-		gitAncestorFn = func(repoRoot, ancestorSHA, headSHA string) bool { return true }
-		rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
-			return &rdd.StatusReport{
-				LatestReceipt: &rdd.Receipt{
-					LineageID: "review-ack-base",
-					Status:    "acknowledged",
-					HeadSHA:   "c53bee1",
-				},
-			}, nil
-		}
-		rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
-			seenBaseRef = opts.BaseRef
-			return &rdd.Assessment{
-				HeadSHA:   "74cd965",
-				Tier:      "high_risk",
-				ReviewDue: true,
-			}, nil
-		}
+		setProbes(
+			func(repoRoot, ancestorSHA, headSHA string) bool { return true },
+			func(cwd, lineageID string) (*rdd.StatusReport, error) {
+				return &rdd.StatusReport{
+					LatestReceipt: &rdd.Receipt{
+						LineageID:     "review-ack-base",
+						Status:        "acknowledged",
+						HeadSHA:       "c53bee1",
+						CommittedOnly: true,
+					},
+				}, nil
+			},
+			func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+				seenBaseRef = opts.BaseRef
+				return &rdd.Assessment{
+					HeadSHA:   "74cd965",
+					Tier:      "high_risk",
+					ReviewDue: true,
+				}, nil
+			},
+		)
 
 		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0, HeadSHA: "74cd965"})
 		if seenBaseRef != "c53bee1" {
@@ -2599,24 +2617,27 @@ func TestCollectRDDStatusUsesAcknowledgedAncestorAsBaseRef(t *testing.T) {
 		repo := t.TempDir()
 
 		var seenBaseRef string
-		gitAncestorFn = func(repoRoot, ancestorSHA, headSHA string) bool { return false }
-		rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
-			return &rdd.StatusReport{
-				LatestReceipt: &rdd.Receipt{
-					LineageID: "review-rebased",
-					Status:    "acknowledged",
-					HeadSHA:   "deadbee",
-				},
-			}, nil
-		}
-		rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
-			seenBaseRef = opts.BaseRef
-			return &rdd.Assessment{
-				HeadSHA:   "74cd965",
-				Tier:      "high_risk",
-				ReviewDue: true,
-			}, nil
-		}
+		setProbes(
+			func(repoRoot, ancestorSHA, headSHA string) bool { return false },
+			func(cwd, lineageID string) (*rdd.StatusReport, error) {
+				return &rdd.StatusReport{
+					LatestReceipt: &rdd.Receipt{
+						LineageID:     "review-rebased",
+						Status:        "acknowledged",
+						HeadSHA:       "deadbee",
+						CommittedOnly: true,
+					},
+				}, nil
+			},
+			func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+				seenBaseRef = opts.BaseRef
+				return &rdd.Assessment{
+					HeadSHA:   "74cd965",
+					Tier:      "high_risk",
+					ReviewDue: true,
+				}, nil
+			},
+		)
 
 		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0, HeadSHA: "74cd965"})
 		if seenBaseRef != "" {
@@ -2627,18 +2648,157 @@ func TestCollectRDDStatusUsesAcknowledgedAncestorAsBaseRef(t *testing.T) {
 		}
 	})
 
+	t.Run("symbolic_head_rejected_as_base_ref", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		repo := t.TempDir()
+
+		var seenBaseRef string
+		setProbes(
+			func(repoRoot, ancestorSHA, headSHA string) bool { return true },
+			func(cwd, lineageID string) (*rdd.StatusReport, error) {
+				return &rdd.StatusReport{
+					LatestReceipt: &rdd.Receipt{
+						LineageID:     "review-sym-head",
+						Status:        "acknowledged",
+						HeadSHA:       "HEAD",
+						CommittedOnly: true,
+					},
+				}, nil
+			},
+			func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+				seenBaseRef = opts.BaseRef
+				return &rdd.Assessment{
+					HeadSHA:   "74cd965",
+					Tier:      "low",
+					ReviewDue: false,
+				}, nil
+			},
+		)
+
+		_ = collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0, HeadSHA: "74cd965"})
+		if seenBaseRef != "" {
+			t.Fatalf("expected empty BaseRef for symbolic HEAD, got %q", seenBaseRef)
+		}
+	})
+
+	t.Run("non_committed_only_ack_rejected_as_base_ref", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		repo := t.TempDir()
+
+		var seenBaseRef string
+		setProbes(
+			func(repoRoot, ancestorSHA, headSHA string) bool { return true },
+			func(cwd, lineageID string) (*rdd.StatusReport, error) {
+				return &rdd.StatusReport{
+					LatestReceipt: &rdd.Receipt{
+						LineageID:     "review-wt-ack",
+						Status:        "acknowledged",
+						HeadSHA:       "c53bee1",
+						CommittedOnly: false,
+					},
+				}, nil
+			},
+			func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+				seenBaseRef = opts.BaseRef
+				return &rdd.Assessment{
+					HeadSHA:   "74cd965",
+					Tier:      "low",
+					ReviewDue: false,
+				}, nil
+			},
+		)
+
+		_ = collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0, HeadSHA: "74cd965"})
+		if seenBaseRef != "" {
+			t.Fatalf("expected empty BaseRef for CommittedOnly=false ack receipt, got %q", seenBaseRef)
+		}
+	})
+
+	t.Run("tracked_dirty_skips_verdict_persistence", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		repo := t.TempDir()
+
+		setProbes(
+			func(repoRoot, ancestorSHA, headSHA string) bool { return true },
+			func(cwd, lineageID string) (*rdd.StatusReport, error) {
+				return &rdd.StatusReport{
+					LatestReceipt: &rdd.Receipt{
+						LineageID:     "review-ack-dirty",
+						Status:        "acknowledged",
+						HeadSHA:       "c53bee1",
+						CommittedOnly: true,
+					},
+				}, nil
+			},
+			func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+				if !opts.CommittedOnly {
+					return nil, errors.New("cannot assess working tree with untracked files; re-run with --committed-only")
+				}
+				return &rdd.Assessment{
+					HeadSHA:   "74cd965",
+					Tier:      "low",
+					ReviewDue: false,
+				}, nil
+			},
+		)
+
+		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 1, HasTrackedDirty: true, HeadSHA: "74cd965"})
+		if got.Status != "up to date" {
+			t.Fatalf("got.Status = %q, want up to date", got.Status)
+		}
+		if _, ok := telemetry.LoadRDDVerdict(repo); ok {
+			t.Fatalf("verdict must not be persisted when HasTrackedDirty is true")
+		}
+	})
+
+	t.Run("assess_err_stale_status_not_persisted", func(t *testing.T) {
+		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
+		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
+		repo := t.TempDir()
+
+		setProbes(
+			func(repoRoot, ancestorSHA, headSHA string) bool { return true },
+			func(cwd, lineageID string) (*rdd.StatusReport, error) {
+				return &rdd.StatusReport{
+					LatestReceipt: &rdd.Receipt{
+						LineageID:     "review-ack-stale",
+						Status:        "acknowledged",
+						HeadSHA:       "c53bee1",
+						CommittedOnly: true,
+					},
+				}, nil
+			},
+			func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+				return nil, errors.New("assess transient failure")
+			},
+		)
+
+		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0, HeadSHA: "74cd965"})
+		if got.Status != "stale" {
+			t.Fatalf("got.Status = %q, want stale", got.Status)
+		}
+		if _, ok := telemetry.LoadRDDVerdict(repo); ok {
+			t.Fatalf("stale/error-derived verdict must not be persisted")
+		}
+	})
+
 	t.Run("unavailable_status_not_persisted", func(t *testing.T) {
 		t.Setenv("GENTLE_ODD_GENTLE_AI_BIN", "none")
 		t.Setenv("GENTLE_ODD_STATE_DIR", t.TempDir())
 		repo := t.TempDir()
 
-		gitAncestorFn = func(repoRoot, ancestorSHA, headSHA string) bool { return false }
-		rddStatusFn = func(cwd, lineageID string) (*rdd.StatusReport, error) {
-			return nil, errors.New("status boom")
-		}
-		rddAssessFn = func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
-			return nil, errors.New("assess boom")
-		}
+		setProbes(
+			func(repoRoot, ancestorSHA, headSHA string) bool { return false },
+			func(cwd, lineageID string) (*rdd.StatusReport, error) {
+				return nil, errors.New("status boom")
+			},
+			func(opts rdd.AssessOptions) (*rdd.Assessment, error) {
+				return nil, errors.New("assess boom")
+			},
+		)
 
 		got := collectRDDStatus(repo, GitSummary{IsRepo: true, DirtyCount: 0, HeadSHA: "74cd965"})
 		if got.Status != "unavailable" {
@@ -2906,5 +3066,80 @@ func TestDefaultIsGitAncestor(t *testing.T) {
 				t.Fatalf("defaultIsGitAncestor(%q, %q) = %v, want %v", tc.ancestor, tc.head, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCollectGitSummaryHasTrackedDirty(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("clean\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+
+	// Clean repo
+	sum := collectGitSummary(context.Background(), repo)
+	if sum.DirtyCount != 0 || sum.HasTrackedDirty {
+		t.Fatalf("clean repo: DirtyCount=%d HasTrackedDirty=%v, want 0/false", sum.DirtyCount, sum.HasTrackedDirty)
+	}
+
+	// Untracked odd/ file only
+	if err := os.MkdirAll(filepath.Join(repo, "odd", "tasks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "odd", "tasks", "t.md"), []byte("notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum = collectGitSummary(context.Background(), repo)
+	if sum.DirtyCount != 0 || sum.HasTrackedDirty {
+		t.Fatalf("untracked odd only: DirtyCount=%d HasTrackedDirty=%v, want 0/false", sum.DirtyCount, sum.HasTrackedDirty)
+	}
+
+	// Untracked non-odd file only
+	if err := os.MkdirAll(filepath.Join(repo, ".playwright-mcp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".playwright-mcp", "trace.zip"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum = collectGitSummary(context.Background(), repo)
+	if sum.DirtyCount != 1 || sum.HasTrackedDirty {
+		t.Fatalf("untracked non-odd only: DirtyCount=%d HasTrackedDirty=%v, want 1/false", sum.DirtyCount, sum.HasTrackedDirty)
+	}
+
+	// Tracked modified file
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum = collectGitSummary(context.Background(), repo)
+	if !sum.HasTrackedDirty || sum.DirtyCount != 2 {
+		t.Fatalf("tracked modified: DirtyCount=%d HasTrackedDirty=%v, want 2/true", sum.DirtyCount, sum.HasTrackedDirty)
+	}
+
+	// Reset modification, add staged new file -> HasTrackedDirty must be true
+	runGit("checkout", "--", "README.md")
+	if err := os.WriteFile(filepath.Join(repo, "staged.txt"), []byte("new\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "staged.txt")
+	sum = collectGitSummary(context.Background(), repo)
+	if !sum.HasTrackedDirty {
+		t.Fatalf("staged new file: HasTrackedDirty=%v, want true", sum.HasTrackedDirty)
 	}
 }

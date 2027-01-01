@@ -71,17 +71,18 @@ type FeatureTasks struct {
 
 // GitSummary summarizes repository branch, working tree dirtiness, line diff, and commits ahead.
 type GitSummary struct {
-	IsRepo        bool   `json:"is_repo"`
-	RepoName      string `json:"repo_name"`
-	Branch        string `json:"branch"`
-	HeadSHA       string `json:"head_sha,omitempty"`
-	DirtyCount    int    `json:"dirty_count"`
-	AddedLines    int    `json:"added_lines"`
-	DeletedLines  int    `json:"deleted_lines"`
-	CommitsAhead  int    `json:"commits_ahead"`
-	BranchFiles   int    `json:"branch_files,omitempty"`
-	BranchAdded   int    `json:"branch_added,omitempty"`
-	BranchDeleted int    `json:"branch_deleted,omitempty"`
+	IsRepo          bool   `json:"is_repo"`
+	RepoName        string `json:"repo_name"`
+	Branch          string `json:"branch"`
+	HeadSHA         string `json:"head_sha,omitempty"`
+	DirtyCount      int    `json:"dirty_count"`
+	HasTrackedDirty bool   `json:"has_tracked_dirty,omitempty"`
+	AddedLines      int    `json:"added_lines"`
+	DeletedLines    int    `json:"deleted_lines"`
+	CommitsAhead    int    `json:"commits_ahead"`
+	BranchFiles     int    `json:"branch_files,omitempty"`
+	BranchAdded     int    `json:"branch_added,omitempty"`
+	BranchDeleted   int    `json:"branch_deleted,omitempty"`
 }
 
 // CollectOptions configures Snapshot collection.
@@ -466,7 +467,13 @@ func collectGitSummary(ctx context.Context, repoRoot string) GitSummary {
 
 	if porcelain, pErr := runGitRawTimeout(ctx, repoRoot, "status", "--porcelain"); pErr == nil {
 		for _, line := range strings.Split(strings.TrimRight(porcelain, "\r\n"), "\n") {
-			if line == "" || isUntrackedOddEntry(line) {
+			if line == "" {
+				continue
+			}
+			if !strings.HasPrefix(line, "?? ") {
+				sum.HasTrackedDirty = true
+			}
+			if isUntrackedOddEntry(line) {
 				continue
 			}
 			sum.DirtyCount++
@@ -568,6 +575,22 @@ func currentGitAncestorFn() func(repoRoot, ancestorSHA, headSHA string) bool {
 	return gitAncestorFn
 }
 
+func isHexCommitSHA(s string) bool {
+	if len(s) < 7 || len(s) > 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isDigit := c >= '0' && c <= '9'
+		isLower := c >= 'a' && c <= 'f'
+		isUpper := c >= 'A' && c <= 'F'
+		if !isDigit && !isLower && !isUpper {
+			return false
+		}
+	}
+	return true
+}
+
 func defaultIsGitAncestor(repoRoot, ancestorSHA, headSHA string) bool {
 	anc := strings.TrimSpace(ancestorSHA)
 	head := strings.TrimSpace(headSHA)
@@ -632,9 +655,13 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) rddStatusSummary {
 
 	rep, statusErr := statusFn(repoRoot, "")
 	baseRef := ""
-	if statusErr == nil && rep != nil && rep.LatestReceipt != nil && strings.EqualFold(strings.TrimSpace(rep.LatestReceipt.Status), "acknowledged") {
+	if statusErr == nil && rep != nil && rep.LatestReceipt != nil &&
+		strings.EqualFold(strings.TrimSpace(rep.LatestReceipt.Status), "acknowledged") &&
+		rep.LatestReceipt.CommittedOnly {
 		ackHead := strings.TrimSpace(rep.LatestReceipt.HeadSHA)
-		if ackHead != "" && gitSum.HeadSHA != "" && !strings.EqualFold(ackHead, gitSum.HeadSHA) && currentGitAncestorFn()(repoRoot, ackHead, gitSum.HeadSHA) {
+		if isHexCommitSHA(ackHead) && isHexCommitSHA(gitSum.HeadSHA) &&
+			!strings.EqualFold(ackHead, gitSum.HeadSHA) &&
+			currentGitAncestorFn()(repoRoot, ackHead, gitSum.HeadSHA) {
 			baseRef = ackHead
 		}
 	}
@@ -648,7 +675,10 @@ func collectRDDStatus(repoRoot string, gitSum GitSummary) rddStatusSummary {
 	resolved.Mode = summary.Mode
 	resolved.Backend = summary.Backend
 	resolved.BackendVersion = summary.BackendVersion
-	if gitSum.HeadSHA != "" && resolved.Status != "" && resolved.Status != "unavailable" {
+	if assessErr == nil && committedOnly && !gitSum.HasTrackedDirty &&
+		gitSum.HeadSHA != "" && resolved.Status != "" &&
+		!strings.EqualFold(resolved.Status, "unavailable") &&
+		!strings.EqualFold(resolved.Status, "stale") {
 		_ = telemetry.SaveRDDVerdict(repoRoot, telemetry.RDDVerdict{
 			HeadSHA:   gitSum.HeadSHA,
 			Status:    resolved.Status,

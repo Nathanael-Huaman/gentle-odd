@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"gentle-odd/internal/cliout"
@@ -20,9 +21,48 @@ import (
 )
 
 const (
-	statuslineMaxStdinBytes = 256 * 1024
-	statuslineGitTimeout    = 500 * time.Millisecond
+	statuslineMaxStdinBytes       = 256 * 1024
+	statuslineGitTimeout          = 500 * time.Millisecond
+	statuslineTrackedDirtyTimeout = 300 * time.Millisecond
+	rddVerdictCacheTTL            = 5 * time.Minute
 )
+
+var (
+	statuslineProbeMu        sync.RWMutex
+	statuslineNowFn          = time.Now
+	statuslineTrackedDirtyFn = defaultStatuslineHasTrackedDirty
+)
+
+func currentStatuslineNowFn() func() time.Time {
+	statuslineProbeMu.RLock()
+	defer statuslineProbeMu.RUnlock()
+	return statuslineNowFn
+}
+
+func currentStatuslineTrackedDirtyFn() func(repoRoot string) bool {
+	statuslineProbeMu.RLock()
+	defer statuslineProbeMu.RUnlock()
+	return statuslineTrackedDirtyFn
+}
+
+func defaultStatuslineHasTrackedDirty(repoRoot string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), statuslineTrackedDirtyTimeout)
+	defer cancel()
+	out, err := runGitTimeout(ctx, repoRoot, "status", "--porcelain", "--untracked-files=no")
+	if err != nil {
+		return true
+	}
+	return strings.TrimSpace(out) != ""
+}
+
+func isLiveRDDReceiptStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "correction_required", "escalated", "frozen", "approved", "acknowledged":
+		return true
+	default:
+		return false
+	}
+}
 
 // StatuslineData represents the structured statusline output emitted by `gentle-odd statusline --json`.
 type StatuslineData struct {
@@ -379,16 +419,26 @@ func resolveFastRDDStatus(repoRoot string) string {
 	if strings.EqualFold(mode, "off") {
 		return "off"
 	}
-	curHead := strings.TrimSpace(rdd.ReadGitHeadSHA(repoRoot))
-	if curHead != "" {
-		if cached, ok := telemetry.LoadRDDVerdict(repoRoot); ok && strings.EqualFold(strings.TrimSpace(cached.HeadSHA), curHead) {
-			if st := sanitizeSingleLine(strings.TrimSpace(cached.Status)); st != "" && !strings.EqualFold(st, "unavailable") {
-				return st
+	fast := sanitizeSingleLine(strings.TrimSpace(rdd.FastStatus(repoRoot)))
+	if isLiveRDDReceiptStatus(fast) {
+		return fast
+	}
+	if fast == "" || strings.EqualFold(fast, "stale") {
+		curHead := strings.TrimSpace(rdd.ReadGitHeadSHA(repoRoot))
+		if curHead != "" {
+			if cached, ok := telemetry.LoadRDDVerdict(repoRoot); ok && strings.EqualFold(strings.TrimSpace(cached.HeadSHA), curHead) {
+				st := sanitizeSingleLine(strings.TrimSpace(cached.Status))
+				if st != "" && !strings.EqualFold(st, "unavailable") && !strings.EqualFold(st, "stale") && !cached.UpdatedAt.IsZero() {
+					age := currentStatuslineNowFn()().Sub(cached.UpdatedAt)
+					if age >= -time.Minute && age <= rddVerdictCacheTTL && !currentStatuslineTrackedDirtyFn()(repoRoot) {
+						return st
+					}
+				}
 			}
 		}
 	}
-	if st := sanitizeSingleLine(strings.TrimSpace(rdd.FastStatus(repoRoot))); st != "" {
-		return st
+	if fast != "" {
+		return fast
 	}
 	if mode != "" {
 		return mode

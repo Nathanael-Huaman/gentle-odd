@@ -27,7 +27,7 @@ const (
 )
 
 // RunCLI executes `gentle-odd sidebar [--cwd <dir>] [--width <N>] [--view <session|project>] [--lang <en|es>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]`
-// or `gentle-odd sidebar lang [status|set <es|en>] [--json]`.
+// or `gentle-odd sidebar lang [status|set <en|es>] [--json]`.
 func RunCLI(args []string) error {
 	if len(args) > 0 && args[0] == "lang" {
 		return runLangCLI(args[1:])
@@ -46,7 +46,7 @@ func RunCLI(args []string) error {
 	fs.Usage = func() {
 		out := fs.Output()
 		fmt.Fprintf(out, "Usage: gentle-odd sidebar [--cwd <dir>] [--width <38-64>] [--view <session|project>] [--lang <en|es>] [--session <id>] [--scope <id>] [--snapshot] [--json] [--no-color] [--refresh <ms>]\n")
-		fmt.Fprintf(out, "       gentle-odd sidebar lang [status|set <es|en>] [--json]\n\n")
+		fmt.Fprintf(out, "       gentle-odd sidebar lang [status|set <en|es>] [--json]\n\n")
 		fmt.Fprintf(out, "Flags:\n")
 		fs.PrintDefaults()
 		fmt.Fprintf(out, "\nInteractive watch hotkeys:\n")
@@ -143,6 +143,9 @@ func runLangCLI(args []string) error {
 			}
 			return err
 		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("unexpected extra arguments %q: usage: gentle-odd sidebar lang [status] [--json]", strings.Join(fs.Args(), " "))
+		}
 		lang, src := ResolveLang("")
 		if *jsonFlag {
 			enc := json.NewEncoder(os.Stdout)
@@ -178,13 +181,13 @@ func runLangCLI(args []string) error {
 		if target == "" && fs.NArg() > 0 {
 			target = fs.Arg(0)
 			if fs.NArg() > 1 {
-				return fmt.Errorf("unexpected extra arguments %q: usage: gentle-odd sidebar lang set <es|en> [--json]", strings.Join(fs.Args()[1:], " "))
+				return fmt.Errorf("unexpected extra arguments %q: usage: gentle-odd sidebar lang set <en|es> [--json]", strings.Join(fs.Args()[1:], " "))
 			}
 		} else if fs.NArg() > 0 {
-			return fmt.Errorf("unexpected extra arguments %q: usage: gentle-odd sidebar lang set <es|en> [--json]", strings.Join(fs.Args(), " "))
+			return fmt.Errorf("unexpected extra arguments %q: usage: gentle-odd sidebar lang set <en|es> [--json]", strings.Join(fs.Args(), " "))
 		}
 		if strings.TrimSpace(target) == "" {
-			return fmt.Errorf("usage: gentle-odd sidebar lang set <es|en> [--json]")
+			return fmt.Errorf("usage: gentle-odd sidebar lang set <en|es> [--json]")
 		}
 		norm := telemetry.NormalizeUILang(target)
 		if norm == "" {
@@ -205,7 +208,7 @@ func runLangCLI(args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("unknown lang subcommand %q: expected \"status\" or \"set <es|en>\"", sub)
+		return fmt.Errorf("unknown lang subcommand %q: expected \"status\" or \"set <en|es>\"", sub)
 	}
 }
 

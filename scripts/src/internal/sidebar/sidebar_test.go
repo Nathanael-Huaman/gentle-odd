@@ -1733,6 +1733,10 @@ func TestRunCLISidebarLangSubcommand(t *testing.T) {
 	if err := RunCLI([]string{"lang", "bogus"}); err == nil {
 		t.Fatalf("expected error for invalid lang subcommand")
 	}
+	// Extra trailing positional argument returns error in lang status and leaves saved lang unchanged
+	if err := RunCLI([]string{"lang", "status", "es"}); err == nil {
+		t.Fatalf("expected error for extra positional argument in lang status")
+	}
 	// Extra trailing positional argument returns error and leaves saved lang unchanged
 	if err := RunCLI([]string{"lang", "set", "es", "extra"}); err == nil {
 		t.Fatalf("expected error for extra trailing positional argument in lang set")
@@ -1741,7 +1745,7 @@ func TestRunCLISidebarLangSubcommand(t *testing.T) {
 		t.Fatalf("expected error for extra trailing positional argument in lang set en")
 	}
 	if got := telemetry.LoadUILang(); got != "es" {
-		t.Fatalf("rejected lang set mutated saved UI lang: got %q, want %q", got, "es")
+		t.Fatalf("rejected lang command mutated saved UI lang: got %q, want %q", got, "es")
 	}
 }
 
